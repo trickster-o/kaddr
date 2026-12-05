@@ -1,0 +1,22 @@
+[package]
+name = "kaddr"
+description = "Command-line tool for offline Korean road-name address (도로명주소) lookup and normalization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "kaddr"
+path = "src/main.rs"
+
+[dependencies]
+kaddr-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,832 @@
+//! 주소 문자열 검색 통합 테스트.
+
+use std::path::Path;
+
+use kaddr_core::{AddressDb, Status};
+
+fn sample() -> AddressDb {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample");
+    AddressDb::load_dir(dir).expect("sample data loads")
+}
+
+fn confirmed_mgmt_no(db: &AddressDb, input: &str) -> String {
+    let result = db.search(input);
+    assert_eq!(result.status, Status::Confirmed, "{input}: {result:?}");
+    result.best().unwrap().mgmt_no()
+}
+
+#[test]
+fn every_standard_address_finds_itself() {
+    let db = sample();
+    for entry in db.entries() {
+        let input = entry.road_address();
+        assert_eq!(confirmed_mgmt_no(&db, &input), entry.mgmt_no(), "{input}");
+    }
+}
+
+#[test]
+fn reads_parts_of_the_official_format() {
+    let db = sample();
+    let result = db.search("서울특별시 가상구 가나다로 15-3 (가상동, 가상파크)");
+    assert_eq!(
+        result.explanation,
+        [
+            "괄호 안 무시: (가상동, 가상파크)",
+            "도로명: 가나다로",
+            "건물번호: 15-3",
+            "시도: 서울특별시",
+            "시군구: 가상구",
+        ]
+    );
+    assert_eq!(result.rest, "");
+    assert_eq!(result.reason, None);
+}
+
+#[test]
+fn road_and_number_alone_are_enough_when_unique() {
+    let db = sample();
+    assert_eq!(
+        confirmed_mgmt_no(&db, "가나다로 15-3"),
+        "1199010100100020000000001"
+    );
+}
+
+#[test]
+fn eup_myeon_in_the_body_narrows_the_search() {
+    let db = sample();
+    assert_eq!(
+        confirmed_mgmt_no(&db, "경기도 가상군 가상읍 아자차로 101"),
+        "4199025000100010000000001"
+    );
+    assert_eq!(db.search("다른읍 아자차로 101").status, Status::Confirmed);
+}
+
+#[test]
+fn underground_must_be_written() {
+    let db = sample();
+    assert_eq!(
+        confirmed_mgmt_no(&db, "마바사길 지하 7"),
+        "1199010100100030000000001"
+    );
+    // 공식 표기는 지하 건물에 반드시 "지하"를 적으므로, 빠지면 지상 7번을 찾고 없다고 답한다.
+    let result = db.search("마바사길 7");
+    assert_eq!(result.status, Status::NotFound);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("도로명과 건물번호가 맞는 주소가 없습니다")
+    );
+}
+
+#[test]
+fn keeps_what_follows_the_building_number() {
+    let db = sample();
+    let result = db.search("서울특별시 가상구 가나다로 12 3층 301호");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.rest, "3층 301호");
+    assert_eq!(result.detail.floor, Some(3));
+    assert_eq!(result.detail.ho.as_deref(), Some("301"));
+    assert!(
+        result
+            .explanation
+            .contains(&"상세주소: 3층 301호".to_owned())
+    );
+}
+
+/// 건물번호 뒤를 동·층·호, 건물명, 참고항목으로 분리하고 공식 표기로 재조합한다.
+#[test]
+fn detail_address_is_split_and_written_officially() {
+    let db = sample();
+    let official = "서울특별시 가상구 가나다로 15-3, 101동 1203호 (가상동, 가상파크)";
+    for input in [
+        official,
+        "가나다로 15-3 101동 1203호",
+        "가나다로 15-3 101동1203호",
+        "가나다로 15-3, 101-1203",
+        "가나다로 15-3 가상파크 101동 1203호",
+        "가나다로 15-3 101-1203 가상동",
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.status, Status::Confirmed, "{input}");
+        assert_eq!(result.detail.text(), "101동 1203호", "{input}");
+        assert!(
+            result.detail.other.is_empty(),
+            "{input}: {:?}",
+            result.detail
+        );
+        assert_eq!(result.normalized().as_deref(), Some(official), "{input}");
+    }
+    let result = db.search("가나다로 15-3 가상파크 101동 1203호 가상동");
+    assert_eq!(result.detail.building_name.as_deref(), Some("가상파크"));
+    assert_eq!(result.detail.reference.as_deref(), Some("가상동"));
+
+    // 지하층과 읽지 못한 부분
+    let result = db.search("가나다로 12 지하 1층 상가");
+    assert_eq!(result.detail.text(), "지하1층");
+    assert_eq!(result.detail.other, ["상가"]);
+    assert!(
+        result
+            .explanation
+            .contains(&"상세주소로 읽지 못한 부분: 상가".to_owned()),
+        "{:?}",
+        result.explanation
+    );
+    // 상세주소가 없으면 참고항목까지의 표기와 같다.
+    let result = db.search("가나다로 12");
+    assert!(result.detail.is_empty());
+    assert_eq!(
+        result.normalized(),
+        Some(result.best().unwrap().road_address())
+    );
+    // 찾지 못하면 나누지 않는다.
+    let result = db.search("없는로 1 3층");
+    assert_eq!(result.status, Status::NotFound);
+    assert!(result.detail.is_empty());
+    assert_eq!(result.normalized(), None);
+}
+
+#[test]
+fn ignores_unknown_parts_and_says_so() {
+    let db = sample();
+    let result = db.search("어딘가 가상구 가나다로 12");
+    assert_eq!(result.status, Status::Confirmed);
+    assert!(
+        result
+            .explanation
+            .contains(&"모르는 부분 무시: 어딘가".to_owned())
+    );
+}
+
+#[test]
+fn wrong_region_is_not_found() {
+    let db = sample();
+    assert_eq!(db.search("경기도 가나다로 12").status, Status::NotFound);
+}
+
+#[test]
+fn abolished_addresses_are_not_found() {
+    let db = sample();
+    assert_eq!(db.search("가나다로 99").status, Status::NotFound);
+}
+
+/// 공식 상세주소 표기(건물번호 뒤 쉼표)를 처리한다.
+#[test]
+fn official_detail_address_with_comma() {
+    let db = sample();
+    let result = db.search("서울특별시 가상구 가나다로 15-3, 101동 1203호 (가상동, 가상파크)");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "1199010100100020000000001"
+    );
+    assert_eq!(result.rest, "101동 1203호");
+
+    for input in ["가나다로 12, 3층", "가나다로 12,3층", "가나다로 12 ,3층"] {
+        let result = db.search(input);
+        assert_eq!(result.status, Status::Confirmed, "{input}");
+        assert_eq!(result.rest, "3층", "{input}");
+    }
+}
+
+#[test]
+fn commas_elsewhere_are_only_separators() {
+    let db = sample();
+    let result = db.search("서울특별시, 가상구, 가나다로 12");
+    assert_eq!(result.status, Status::Confirmed);
+    assert!(
+        !result
+            .explanation
+            .iter()
+            .any(|e| e.starts_with("모르는 부분")),
+        "{:?}",
+        result.explanation
+    );
+}
+
+/// 붙여 쓴 도로명과 건물번호를 분리한다.
+#[test]
+fn glued_road_and_number() {
+    let db = sample();
+    for (input, mgmt_no) in [
+        ("가나다로12", "1199010100100010000000001"),
+        (
+            "서울특별시 가상구 가나다로15-3",
+            "1199010100100020000000001",
+        ),
+        ("마바사길지하7", "1199010100100030000000001"),
+        ("마바사길 지하7", "1199010100100030000000001"),
+        (
+            "경기도 가상군 가상읍 아자차로103-2",
+            "4199025000100020000000001",
+        ),
+    ] {
+        assert_eq!(confirmed_mgmt_no(&db, input), mgmt_no, "{input}");
+    }
+
+    let result = db.search("가나다로15-3,3층");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.rest, "3층");
+    assert_eq!(
+        result.explanation[0],
+        "붙여 쓴 부분 나눔: 가나다로15-3 → 가나다로 15-3"
+    );
+}
+
+#[test]
+fn detail_parts_are_not_split() {
+    let db = sample();
+    let result = db.search("가나다로 12 101동 1203호 지하1층");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.rest, "101동 1203호 지하1층");
+    assert!(
+        !result.explanation.iter().any(|e| e.starts_with("붙여 쓴")),
+        "{:?}",
+        result.explanation
+    );
+}
+
+/// 도로명주소로 찾지 못하면 지번주소로 조회한다.
+#[test]
+fn jibun_address_input() {
+    let db = sample();
+    for (input, mgmt_no) in [
+        // 대표지번
+        (
+            "서울특별시 가상구 가상동 123-4",
+            "1199010100100010000000001",
+        ),
+        // 관련지번도 같은 건물을 가리킨다
+        ("가상동 123-5", "1199010100100010000000001"),
+        // 산 지번: 띄어 쓰거나 붙여 써도 된다
+        ("서울특별시 가상구 가상동 산 7", "1199010100100030000000001"),
+        ("가상동 산7", "1199010100100030000000001"),
+        // 법정리가 있으면 법정리 뒤의 번호
+        (
+            "경기도 가상군 가상읍 가상리 456",
+            "4199025000100010000000001",
+        ),
+        ("가상리 460-1", "4199025000100020000000001"),
+        // 세종시는 시군구가 없다
+        ("세종특별자치시 새빛동 77", "3699010100100010000000001"),
+    ] {
+        assert_eq!(confirmed_mgmt_no(&db, input), mgmt_no, "{input}");
+    }
+
+    let result = db.search("서울특별시 가상구 가상동 123-4, 2층");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.rest, "2층");
+    assert_eq!(result.detail.floor, Some(2));
+    assert!(
+        result
+            .explanation
+            .contains(&"도로명주소로 찾지 못해 지번으로 찾음: 가상동 123-4".to_owned()),
+        "{:?}",
+        result.explanation
+    );
+}
+
+#[test]
+fn jibun_must_match_mountain_and_region() {
+    let db = sample();
+    // 산 7은 있지만 대지 7은 없다.
+    let result = db.search("가상동 7");
+    assert_eq!(result.status, Status::NotFound);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("지번이 맞는 주소가 없습니다")
+    );
+    // 가상동 123-4는 가상구에 있다.
+    assert_eq!(
+        db.search("경기도 가상군 가상동 123-4").status,
+        Status::NotFound
+    );
+}
+
+#[test]
+fn road_address_comes_first() {
+    let db = sample();
+    let result = db.search("가나다로 12");
+    assert!(
+        !result
+            .explanation
+            .iter()
+            .any(|e| e.contains("지번으로 찾음"))
+    );
+}
+
+#[test]
+fn not_handled_yet() {
+    let db = sample();
+    for input in [
+        "서울특별시가상구가나다로12", // 전부 붙여 쓰기
+        "가나도로 12",                // 오타
+        "가상동 123-4번지",           // 번지
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.status, Status::NotFound, "{input}");
+        assert!(result.reason.is_some(), "{input}");
+    }
+    assert_eq!(
+        db.search("가나도로 12").reason.as_deref(),
+        Some("도로명을 찾지 못했습니다")
+    );
+    assert_eq!(
+        db.search("가나다로 3층").reason.as_deref(),
+        Some("도로명 '가나다로' 바로 뒤에 건물번호가 없습니다")
+    );
+}
+
+/// 지번 하나를 건물 두 채가 함께 쓰는 가상 DB.
+/// 공유동 5는 12번 건물의 대표지번이고, 10번 건물에는 관련지번이다.
+fn shared_jibun() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "119903000001|공유로|Gongyu-ro|01|가상특별시|Gasang|가상구|Gasang-gu|공유동|Gongyu-dong|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "1199030100100010000000001|119903000001|01|0|10|0|09921||||0
+1199030100100020000000001|119903000001|01|0|12|0|09922||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "1199030100100010000000001|1|1199030100|가상특별시|가상구|공유동||0|4|0|1
+1199030100100010000000001|2|1199030100|가상특별시|가상구|공유동||0|5|0|0
+1199030100100020000000001|1|1199030100|가상특별시|가상구|공유동||0|5|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn shared_jibun_is_ambiguous_with_owner_first() {
+    let db = shared_jibun();
+    let result = db.search("공유동 5");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert_eq!(result.total, 2);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("같은 지번에 건물이 2개 있습니다")
+    );
+    assert_eq!(
+        result.candidates[0].mgmt_no(),
+        "1199030100100020000000001",
+        "대표지번인 건물이 먼저"
+    );
+    assert_eq!(
+        confirmed_mgmt_no(&db, "공유동 4"),
+        "1199030100100010000000001"
+    );
+}
+
+/// 같은 도로명이 두 지역에 있는 가상 DB.
+fn two_central_roads() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119902000001|중앙로|Jungang-ro|01|가상특별시|Gasang|가상구|Gasang-gu|가상동|Gasang-dong|1|101|0||||
+419902000002|중앙로|Jungang-ro|01|나상도|Nasang|나상시|Nasang-si|나상동|Nasang-dong|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199020100100010000000001|119902000001|01|0|10|0|09911||||0
+4199020100100010000000001|419902000002|01|0|10|0|19911||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn same_road_in_two_regions_is_ambiguous() {
+    let db = two_central_roads();
+    let result = db.search("중앙로 10");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert_eq!(result.total, 2);
+    assert_eq!(result.candidates.len(), 2);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("같은 도로명·건물번호가 2곳에 있습니다")
+    );
+    // 후보는 시도 이름순
+    assert_eq!(result.candidates[0].sido(), "가상특별시");
+}
+
+#[test]
+fn region_resolves_the_ambiguity() {
+    let db = two_central_roads();
+    assert_eq!(
+        confirmed_mgmt_no(&db, "나상시 중앙로 10"),
+        "4199020100100010000000001"
+    );
+    assert_eq!(
+        confirmed_mgmt_no(&db, "가상특별시 중앙로 10"),
+        "1199020100100010000000001"
+    );
+}
+
+#[test]
+fn adding_data_rebuilds_the_index() {
+    let mut db = two_central_roads();
+    assert_eq!(db.search("중앙로 20").status, Status::NotFound);
+    db.add_text(
+        "1199020100100020000000001|119902000001|01|0|20|0|09912||||0\n",
+        "more.txt",
+    )
+    .unwrap();
+    assert_eq!(db.search("중앙로 20").status, Status::Confirmed);
+}
+
+/// 시도 약칭·옛 이름을 정규화한다.
+#[test]
+fn sido_short_names_become_official() {
+    let db = sample();
+    let result = db.search("서울 가나다로 12");
+    assert_eq!(result.status, Status::Confirmed);
+    assert!(
+        result
+            .explanation
+            .contains(&"시도: 서울특별시 (입력: 서울)".to_owned()),
+        "{:?}",
+        result.explanation
+    );
+    assert_eq!(
+        confirmed_mgmt_no(&db, "경기 가상군 가상읍 아자차로 101"),
+        "4199025000100010000000001"
+    );
+    // 별칭으로 정한 시도도 걸러 내는 데 쓴다.
+    assert_eq!(db.search("경기 가나다로 12").status, Status::NotFound);
+}
+
+/// 강원·전북에 같은 도로명이 있는 가상 DB. 시도명은 실제 이름, 나머지는 지어낸 이름이다.
+fn two_provinces(gangwon: &str, jeonbuk: &str) -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        &format!(
+            "519904000001|중앙로|Jungang-ro|01|{gangwon}|Gangwon|가상시|Gasang-si|가상동|Gasang-dong|1|101|0||||
+529904000002|중앙로|Jungang-ro|01|{jeonbuk}|Jeonbuk|나상시|Nasang-si|나상동|Nasang-dong|1|101|0||||
+"
+        ),
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "5199040100100010000000001|519904000001|01|0|10|0|29911||||0
+5299040100100010000000001|529904000002|01|0|10|0|59911||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn old_and_short_sido_names_resolve_ambiguity() {
+    let db = two_provinces("강원특별자치도", "전북특별자치도");
+    assert_eq!(db.search("중앙로 10").status, Status::Ambiguous);
+    for (input, mgmt_no) in [
+        ("강원특별자치도 중앙로 10", "5199040100100010000000001"),
+        ("강원도 중앙로 10", "5199040100100010000000001"),
+        ("강원 중앙로 10", "5199040100100010000000001"),
+        ("전라북도 중앙로 10", "5299040100100010000000001"),
+        ("전북 중앙로 10", "5299040100100010000000001"),
+    ] {
+        assert_eq!(confirmed_mgmt_no(&db, input), mgmt_no, "{input}");
+    }
+    // `광주`가 가리킬 시도(전남광주통합특별시·경기도)가 이 DB에 없어서 모르는 부분이 된다.
+    let result = db.search("광주 중앙로 10");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert!(
+        result
+            .explanation
+            .contains(&"모르는 부분 무시: 광주".to_owned())
+    );
+}
+
+#[test]
+fn aliases_follow_the_loaded_db() {
+    // 개편 전 주소DB라면 약칭은 옛 시도명으로 바뀐다.
+    let db = two_provinces("강원도", "전라북도");
+    assert_eq!(
+        confirmed_mgmt_no(&db, "강원 중앙로 10"),
+        "5199040100100010000000001"
+    );
+    assert_eq!(
+        confirmed_mgmt_no(&db, "강원도 중앙로 10"),
+        "5199040100100010000000001"
+    );
+    // 이 DB에 없는 새 이름은 바꿀 곳이 없어서 모르는 부분이 된다.
+    assert_eq!(
+        db.search("강원특별자치도 중앙로 10").status,
+        Status::Ambiguous
+    );
+}
+
+/// 통합·분리된 지역마다 `중앙로 10`이 있는 가상 DB. 시도·시군구명은 실제 이름, 도로와 번호는 지어낸 것이다.
+fn merged_regions(gwangju: &str, jeonnam: &str) -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        &format!(
+            "122109000001|중앙로|Jungang-ro|01|{gwangju}|A|동구|A|가상동|A|1|101|0||||
+121109000002|중앙로|Jungang-ro|01|{jeonnam}|A|목포시|A|나상동|A|1|101|0||||
+416109000003|중앙로|Jungang-ro|01|경기도|A|광주시|A|다상동|A|1|101|0||||
+281259000004|중앙로|Jungang-ro|01|인천광역시|A|제물포구|A|라상동|A|1|101|0||||
+111409000005|중앙로|Jungang-ro|01|서울특별시|A|중구|A|마상동|A|1|101|0||||
+282759000006|중앙로|Jungang-ro|01|인천광역시|A|서해구|A|바상동|A|1|101|0||||
+"
+        ),
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "2921010100100010000000001|122109000001|01|0|10|0|69911||||0
+4611010100100010000000002|121109000002|01|0|10|0|58911||||0
+4161010100100010000000003|416109000003|01|0|10|0|12711||||0
+2811010100100010000000004|281259000004|01|0|10|0|22311||||0
+1114010100100010000000005|111409000005|01|0|10|0|04511||||0
+2826010100100010000000006|282759000006|01|0|10|0|22711||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db
+}
+
+const GWANGJU_DONGGU: &str = "2921010100100010000000001";
+const MOKPO: &str = "4611010100100010000000002";
+const GYEONGGI_GWANGJU: &str = "4161010100100010000000003";
+const JEMULPO: &str = "2811010100100010000000004";
+const SEOUL_JUNGGU: &str = "1114010100100010000000005";
+const SEOHAE: &str = "2826010100100010000000006";
+
+fn candidates(db: &AddressDb, input: &str) -> Vec<String> {
+    db.search(input)
+        .candidates
+        .iter()
+        .map(|e| e.mgmt_no())
+        .collect()
+}
+
+/// 통합된 시도의 옛 이름은 기존 소속 구역만 가리킨다.
+#[test]
+fn old_names_of_a_merged_sido_cover_only_their_part() {
+    let db = merged_regions("전남광주통합특별시", "전남광주통합특별시");
+    assert_eq!(db.search("중앙로 10").total, 6);
+    assert_eq!(
+        confirmed_mgmt_no(&db, "광주광역시 중앙로 10"),
+        GWANGJU_DONGGU
+    );
+    assert_eq!(confirmed_mgmt_no(&db, "전라남도 중앙로 10"), MOKPO);
+    assert_eq!(confirmed_mgmt_no(&db, "전남 중앙로 10"), MOKPO);
+    // 통합특별시의 약칭은 전체를 가리킨다.
+    let mut whole = candidates(&db, "광주특별시 중앙로 10");
+    whole.sort();
+    assert_eq!(whole, [GWANGJU_DONGGU, MOKPO]);
+    // 옛 이름과 맞지 않는 시군구를 함께 적으면 없다.
+    assert_eq!(
+        db.search("광주광역시 목포시 중앙로 10").status,
+        Status::NotFound
+    );
+
+    let result = db.search("광주광역시 중앙로 10");
+    assert!(
+        result.explanation.contains(
+            &"지역: 전남광주통합특별시 동구·서구·남구·북구·광산구 (입력: 광주광역시)".to_owned()
+        ),
+        "{:?}",
+        result.explanation
+    );
+    let result = db.search("전라남도 중앙로 10");
+    assert!(
+        result
+            .explanation
+            .contains(&"지역: 전남광주통합특별시 시군구 22곳 (입력: 전라남도)".to_owned()),
+        "{:?}",
+        result.explanation
+    );
+}
+
+/// `광주` 단독 입력은 옛 광주광역시와 경기도 광주시를 함께 조회한다.
+#[test]
+fn gwangju_alone_may_be_either_gwangju() {
+    let db = merged_regions("전남광주통합특별시", "전남광주통합특별시");
+    let result = db.search("광주 중앙로 10");
+    assert_eq!(result.status, Status::Ambiguous);
+    let mut found = candidates(&db, "광주 중앙로 10");
+    found.sort();
+    assert_eq!(found, [GWANGJU_DONGGU, GYEONGGI_GWANGJU]);
+    // 앞에 적은 시도 안으로 좁힌다.
+    assert_eq!(
+        confirmed_mgmt_no(&db, "경기 광주 중앙로 10"),
+        GYEONGGI_GWANGJU
+    );
+    assert_eq!(
+        confirmed_mgmt_no(&db, "경기도 광주 중앙로 10"),
+        GYEONGGI_GWANGJU
+    );
+    let result = db.search("경기 광주 중앙로 10");
+    assert!(
+        result
+            .explanation
+            .contains(&"지역: 경기도 광주시 (입력: 광주)".to_owned()),
+        "{:?}",
+        result.explanation
+    );
+    // 시군구를 적으면 그쪽으로 정해진다.
+    assert_eq!(
+        confirmed_mgmt_no(&db, "광주 동구 중앙로 10"),
+        GWANGJU_DONGGU
+    );
+    assert_eq!(confirmed_mgmt_no(&db, "광주시 중앙로 10"), GYEONGGI_GWANGJU);
+}
+
+/// 개편 전 주소DB에서는 옛 시도명이 그대로 시도명으로 동작한다.
+#[test]
+fn merged_sido_aliases_follow_the_loaded_db() {
+    let db = merged_regions("광주광역시", "전라남도");
+    assert_eq!(
+        confirmed_mgmt_no(&db, "광주광역시 중앙로 10"),
+        GWANGJU_DONGGU
+    );
+    assert_eq!(confirmed_mgmt_no(&db, "전남 중앙로 10"), MOKPO);
+    let mut found = candidates(&db, "광주 중앙로 10");
+    found.sort();
+    assert_eq!(found, [GWANGJU_DONGGU, GYEONGGI_GWANGJU]);
+}
+
+/// 인천 옛 구 이름은 승계된 현재 구와 타 시도의 동명 구를 함께 조회한다.
+#[test]
+fn incheon_old_gu_names() {
+    let db = merged_regions("전남광주통합특별시", "전남광주통합특별시");
+    assert_eq!(confirmed_mgmt_no(&db, "인천광역시 중구 중앙로 10"), JEMULPO);
+    assert_eq!(confirmed_mgmt_no(&db, "인천 동구 중앙로 10"), JEMULPO);
+    assert_eq!(confirmed_mgmt_no(&db, "인천 서구 중앙로 10"), SEOHAE);
+    assert_eq!(confirmed_mgmt_no(&db, "서울 중구 중앙로 10"), SEOUL_JUNGGU);
+    // 시도 없이 적으면 서울 중구와 옛 인천 중구가 모두 후보다.
+    let mut found = candidates(&db, "중구 중앙로 10");
+    found.sort();
+    assert_eq!(found, [SEOUL_JUNGGU, JEMULPO]);
+
+    let result = db.search("인천광역시 중구 중앙로 10");
+    assert!(
+        result
+            .explanation
+            .contains(&"옛 시군구명으로 봄: 중구 → 인천광역시 제물포구·영종구".to_owned()),
+        "{:?}",
+        result.explanation
+    );
+    // 지금 이름으로 찾았으면 옛 이름 설명을 붙이지 않는다.
+    let result = db.search("서울 중구 중앙로 10");
+    assert!(
+        !result
+            .explanation
+            .iter()
+            .any(|line| line.starts_with("옛 시군구명")),
+        "{:?}",
+        result.explanation
+    );
+}
+
+/// 행정동과 법정동이 엇갈리는 가상 DB.
+///
+/// - 행정동 가람동은 법정동 가람동과 나래동을 함께 맡는다. 가람동 5와 나래동 5가 모두 있다.
+/// - 행정동 다솜1동은 법정동 다솜동을 맡는다 (행정동에만 있는 이름).
+/// - 이음로 7이 가상구 이음동(행정동 이음1동)과 나상구 새말동에 하나씩 있다.
+fn admin_dongs() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119904000001|가람로|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||
+119904000002|나래로|A|01|가상특별시|A|가상구|A|나래동|A|1|101|0||||
+119904000003|다솜로|A|01|가상특별시|A|가상구|A|다솜동|A|1|101|0||||
+119904000004|이음로|A|01|가상특별시|A|가상구|A|이음동|A|1|101|0||||
+119914000005|이음로|A|01|가상특별시|A|나상구|A|새말동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199040100100050000000001|119904000001|01|0|10|0|09941||||0
+1199040200100050000000001|119904000002|01|0|20|0|09942||||0
+1199040200100080000000001|119904000002|01|0|22|0|09943||||0
+1199040300100120000000001|119904000003|01|0|30|0|09944||||0
+1199040400100070000000001|119904000004|01|0|7|0|09945||||0
+1199140100100070000000001|119914000005|01|0|7|0|09946||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199040100100050000000001|1|1199040100|가상특별시|가상구|가람동||0|5|0|1
+1199040200100050000000001|1|1199040200|가상특별시|가상구|나래동||0|5|0|1
+1199040200100080000000001|1|1199040200|가상특별시|가상구|나래동||0|8|0|1
+1199040300100120000000001|1|1199040300|가상특별시|가상구|다솜동||0|12|0|1
+1199040400100070000000001|1|1199040400|가상특별시|가상구|이음동||0|7|0|1
+1199140100100070000000001|1|1199140100|가상특별시|나상구|새말동||0|7|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199040100100050000000001|1199051100|가람동|09941|||||0
+1199040200100050000000001|1199051100|가람동|09942|||||0
+1199040200100080000000001|1199051100|가람동|09943|||||0
+1199040300100120000000001|1199051200|다솜1동|09944|||||0
+1199040400100070000000001|1199051300|이음1동|09945|||||0
+1199140100100070000000001|1199151100|새말동|09946|||||0
+",
+        "extra.txt",
+    )
+    .unwrap();
+    db
+}
+
+const GARAM_5: &str = "1199040100100050000000001";
+const NARAE_5: &str = "1199040200100050000000001";
+const NARAE_8: &str = "1199040200100080000000001";
+const DASOM_12: &str = "1199040300100120000000001";
+const IEUM_7: &str = "1199040400100070000000001";
+const SAEMAL_7: &str = "1199140100100070000000001";
+
+fn has_line(result: &kaddr_core::MatchResult<'_>, line: &str) -> bool {
+    result.explanation.iter().any(|e| e == line)
+}
+
+/// 지번주소의 동 이름을 법정동·행정동 양쪽으로 조회한다.
+#[test]
+fn admin_dong_in_a_jibun_address() {
+    let db = admin_dongs();
+
+    // 행정동에만 있는 이름
+    let result = db.search("가상특별시 가상구 다솜1동 12");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), DASOM_12);
+    assert!(
+        has_line(&result, "행정동으로 읽음: 다솜1동 → 법정동 다솜동"),
+        "{:?}",
+        result.explanation
+    );
+
+    // 법정동 가람동에는 8이 없고, 행정동 가람동 안의 나래동에 있다.
+    let result = db.search("가람동 8");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), NARAE_8);
+    assert!(has_line(&result, "행정동으로 읽음: 가람동 → 법정동 나래동"));
+
+    // 두 읽기가 다른 건물을 가리키면 모호. 공식 표기인 법정동 쪽이 앞이다.
+    let result = db.search("가람동 5");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert_eq!(candidates(&db, "가람동 5"), [GARAM_5, NARAE_5]);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("법정동으로 읽은 건물과 행정동으로 읽은 건물이 모두 있습니다 (2곳)")
+    );
+    assert!(has_line(
+        &result,
+        "행정동으로도 읽음: 가람동 → 법정동 나래동"
+    ));
+
+    // 행정동 이름이 아닌 법정동은 그대로
+    assert_eq!(confirmed_mgmt_no(&db, "나래동 5"), NARAE_5);
+    // 지역이 맞지 않으면 행정동으로도 찾지 않는다.
+    assert_eq!(db.search("나상구 다솜1동 12").status, Status::NotFound);
+}
+
+/// 도로명 앞의 동 이름으로 후보를 필터링하고, 맞는 후보가 없으면 무시한다.
+#[test]
+fn dong_name_narrows_a_road_address() {
+    let db = admin_dongs();
+    assert_eq!(candidates(&db, "가상특별시 이음로 7"), [IEUM_7, SAEMAL_7]);
+
+    let result = db.search("가상특별시 이음1동 이음로 7");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), IEUM_7);
+    assert!(
+        has_line(&result, "행정동: 이음1동 → 법정동 이음동"),
+        "{:?}",
+        result.explanation
+    );
+
+    let result = db.search("새말동 이음로 7");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), SAEMAL_7);
+    assert!(has_line(&result, "법정동: 새말동"));
+
+    // 가람동은 있는 이름이지만 이음로 7의 동이 아니다.
+    let result = db.search("가람동 이음로 7");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert_eq!(result.total, 2);
+    assert!(has_line(&result, "후보와 맞지 않아 무시한 동 이름: 가람동"));
+}

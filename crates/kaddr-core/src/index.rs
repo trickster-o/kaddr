@@ -1,0 +1,347 @@
+//! 테이블 사이의 연결과 검색 색인.
+//!
+//! 처음 찾을 때 한 번 만들고, 데이터를 더하면 버린다. 해시 맵 대신 정렬한 번호 배열을 써서
+//! 전국 데이터에서도 수백MB 안에 들어간다.
+//!
+//! - 연결: 관리번호 순으로 정렬한 도로명주소·지번·부가정보를 나란히 훑어 짝을 찾는다.
+//! - 이름별 목록(도로명 → 주소, 장소 → 지번, 행정동 → 지번): 문자열 풀 번호가 촘촘한 정수라서
+//!   계수 정렬로 나누고, 번호마다 시작 위치를 둔다.
+
+use std::ops::Range;
+
+use crate::db::AddressDb;
+use crate::model::EmdKind;
+use crate::pool::{EMPTY, Sym};
+
+/// 짝이 없음.
+pub(crate) const NONE: u32 = u32::MAX;
+
+// 이름 종류. `Index::kinds`의 비트다.
+/// 시도명
+pub(crate) const SIDO: u8 = 1;
+/// 시군구명
+pub(crate) const SIGUNGU: u8 = 1 << 1;
+/// 도로명주소 본문에 들어가는 읍면 이름 (읍면동구분 0)
+pub(crate) const EUP_MYEON: u8 = 1 << 2;
+/// 지번의 법정읍면동·법정리 이름
+pub(crate) const PLACE: u8 = 1 << 3;
+/// 폐지되지 않은 도로명주소가 있는 도로명
+pub(crate) const ROAD: u8 = 1 << 4;
+/// 부가정보의 행정동명
+pub(crate) const ADMIN: u8 = 1 << 5;
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Index {
+    /// 도로명주소마다 도로명코드 행 번호. 짝이 없으면 [`NONE`].
+    pub road_of: Vec<u32>,
+    /// 도로명주소마다 부가정보 행 번호. 없으면 [`NONE`]. 같은 관리번호가 여럿이면 나중 행.
+    pub extra_of: Vec<u32>,
+    /// 지번 행 번호를 관리번호 순으로 (같은 관리번호 안에서는 파일 순서)
+    jibun_order: Vec<u32>,
+    /// 도로명주소마다 `jibun_order`에서 그 주소의 지번 범위
+    jibun_range: Vec<(u32, u32)>,
+    /// 검색 대상 도로명주소(폐지되지 않고 도로명코드 짝이 있는 것)를 도로명별로 (도로명 안에서는 파일 순서)
+    by_road: Vec<u32>,
+    /// 이름 번호마다 `by_road`의 시작 위치. 길이는 이름 수 + 1.
+    road_start: Vec<u32>,
+    /// 검색 대상 도로명주소의 (지번 행, 도로명주소 행)을 장소별로, 장소 안에서는 (산, 본번, 부번, 주소) 순으로
+    by_jibun: Vec<(u32, u32)>,
+    /// 이름 번호마다 `by_jibun`의 시작 위치. 길이는 이름 수 + 1.
+    place_start: Vec<u32>,
+    /// `by_jibun`과 같은 짝을 행정동별로. 법정리가 없고 법정동이 행정동과 다른 지번만 둔다
+    /// (같으면 `by_jibun`에서 찾는다). 정렬은 `by_jibun`과 같다.
+    by_admin: Vec<(u32, u32)>,
+    /// 이름 번호마다 `by_admin`의 시작 위치. 길이는 이름 수 + 1.
+    admin_start: Vec<u32>,
+    /// 이름 번호마다 종류 비트 ([`SIDO`] 등)
+    kinds: Vec<u8>,
+}
+
+impl Index {
+    pub fn build(db: &AddressDb) -> Index {
+        let n_addr = db.addrs.len();
+        let road_of: Vec<u32> = db
+            .addrs
+            .iter()
+            .map(|a| db.road_index(a.road_key).unwrap_or(NONE))
+            .collect();
+
+        // 1. 관리번호로 연결한다. 파일이 대개 관리번호 순이라 정렬이 빠르다.
+        let addr_order = order_by_key(&db.addr_mgmt);
+        let mut extra_of = vec![NONE; n_addr];
+        join(
+            &addr_order,
+            &db.addr_mgmt,
+            &order_by_key(&db.extra_mgmt),
+            &db.extra_mgmt,
+            |addrs, extras| {
+                for &a in addrs {
+                    extra_of[a as usize] = extras[extras.len() - 1];
+                }
+            },
+        );
+        let jibun_order = order_by_key(&db.jibun_mgmt);
+        let mut jibun_range = vec![(0, 0); n_addr];
+        join(
+            &addr_order,
+            &db.addr_mgmt,
+            &jibun_order,
+            &db.jibun_mgmt,
+            |addrs, jibuns| {
+                let start = offset(&jibun_order, jibuns);
+                let range = (start, start + crate::db::to_u32(jibuns.len()));
+                for &a in addrs {
+                    jibun_range[a as usize] = range;
+                }
+            },
+        );
+        drop(addr_order);
+        let jibuns_of = |i: u32| {
+            let (start, end) = jibun_range[i as usize];
+            &jibun_order[start as usize..end as usize]
+        };
+
+        // 2. 이름 종류
+        let names = db.names.len();
+        let mut kinds = vec![0u8; names];
+        for road in &db.roads {
+            kinds[road.sido as usize] |= SIDO;
+            if road.sigungu != EMPTY {
+                kinds[road.sigungu as usize] |= SIGUNGU;
+            }
+            if road.emd_kind == EmdKind::EupMyeon && road.emd_name != EMPTY {
+                kinds[road.emd_name as usize] |= EUP_MYEON;
+            }
+        }
+        let active: Vec<u32> = (0..crate::db::to_u32(n_addr))
+            .filter(|&i| !db.addrs[i as usize].abolished && road_of[i as usize] != NONE)
+            .collect();
+        let road_name = |i: u32| db.roads[road_of[i as usize] as usize].road_name;
+        let place_of = |j: u32| &db.jibun_places[db.jibuns[j as usize].place as usize];
+        let admin_of = |i: u32| match extra_of[i as usize] {
+            NONE => EMPTY,
+            e => db.extras[e as usize].admin_dong,
+        };
+        for &i in &active {
+            kinds[road_name(i) as usize] |= ROAD;
+            if admin_of(i) != EMPTY {
+                kinds[admin_of(i) as usize] |= ADMIN;
+            }
+            for &j in jibuns_of(i) {
+                let place = place_of(j);
+                // 법정읍면동 이름도 알아볼 수 있게 등록한다 (`가상읍 가상리 456`의 `가상읍`).
+                kinds[place.legal_emd as usize] |= PLACE;
+                kinds[place.name() as usize] |= PLACE;
+            }
+        }
+
+        // 3. 도로명 → 도로명주소
+        let (by_road, road_start) = bucket(names, active.iter().map(|&i| (road_name(i), i)));
+
+        // 4. 장소 → 지번
+        let pairs = active.iter().flat_map(|&i| {
+            jibuns_of(i)
+                .iter()
+                .map(move |&j| (place_of(j).name(), (j, i)))
+        });
+        let (mut by_jibun, place_start) = bucket(names, pairs);
+        sort_by_number(db, &mut by_jibun, &place_start);
+
+        // 5. 행정동 → 지번. 동 지역에서 행정동이 법정동과 다른 지번만 (`역삼1동` → 법정동 `역삼동`).
+        let pairs = active.iter().flat_map(|&i| {
+            let admin = admin_of(i);
+            jibuns_of(i)
+                .iter()
+                .filter(move |&&j| {
+                    let place = place_of(j);
+                    admin != EMPTY && place.legal_ri == EMPTY && place.legal_emd != admin
+                })
+                .map(move |&j| (admin, (j, i)))
+        });
+        let (mut by_admin, admin_start) = bucket(names, pairs);
+        sort_by_number(db, &mut by_admin, &admin_start);
+
+        Index {
+            road_of,
+            extra_of,
+            jibun_order,
+            jibun_range,
+            by_road,
+            road_start,
+            by_jibun,
+            place_start,
+            by_admin,
+            admin_start,
+            kinds,
+        }
+    }
+
+    /// 이름 번호가 `kind` 종류인지.
+    pub fn has_kind(&self, sym: Sym, kind: u8) -> bool {
+        self.kinds.get(sym as usize).is_some_and(|k| k & kind != 0)
+    }
+
+    /// 도로명주소 `i`의 지번 행 번호.
+    pub fn jibuns_of(&self, i: u32) -> &[u32] {
+        let (start, end) = self.jibun_range[i as usize];
+        &self.jibun_order[start as usize..end as usize]
+    }
+
+    /// 도로명이 `road`인 검색 대상 도로명주소.
+    pub fn on_road(&self, road: Sym) -> &[u32] {
+        &self.by_road[range(&self.road_start, road)]
+    }
+
+    /// 장소 `place`에서 지번이 (산 여부, 본번, 부번)인 (지번 행, 도로명주소 행). 주소 순으로 정렬되어 있다.
+    pub fn jibun_hits(
+        &self,
+        db: &AddressDb,
+        place: Sym,
+        number: (bool, u32, u32),
+    ) -> &[(u32, u32)] {
+        same_number(db, &self.by_jibun[range(&self.place_start, place)], number)
+    }
+
+    /// 행정동 `admin` 안에서 지번이 (산 여부, 본번, 부번)인 (지번 행, 도로명주소 행).
+    /// 법정동이 `admin`과 다른 지번만 돌려준다. 같은 지번은 [`Self::jibun_hits`]가 돌려준다.
+    pub fn admin_jibun_hits(
+        &self,
+        db: &AddressDb,
+        admin: Sym,
+        number: (bool, u32, u32),
+    ) -> &[(u32, u32)] {
+        same_number(db, &self.by_admin[range(&self.admin_start, admin)], number)
+    }
+}
+
+fn jibun_number(db: &AddressDb, j: u32) -> (bool, u32, u32) {
+    let r = &db.jibuns[j as usize];
+    (r.is_mountain, r.main_no, r.sub_no)
+}
+
+/// 이름별 (지번 행, 도로명주소 행) 목록을 이름마다 (지번, 주소) 순으로 정렬한다.
+fn sort_by_number(db: &AddressDb, items: &mut [(u32, u32)], starts: &[u32]) {
+    for w in starts.windows(2) {
+        let bucket = &mut items[w[0] as usize..w[1] as usize];
+        if bucket.len() > 1 {
+            bucket.sort_unstable_by_key(|&(j, i)| (jibun_number(db, j), i));
+        }
+    }
+}
+
+/// [`sort_by_number`]로 정렬한 목록에서 지번이 `number`인 범위.
+fn same_number<'b>(
+    db: &AddressDb,
+    bucket: &'b [(u32, u32)],
+    number: (bool, u32, u32),
+) -> &'b [(u32, u32)] {
+    let lo = bucket.partition_point(|&(j, _)| jibun_number(db, j) < number);
+    let hi = bucket.partition_point(|&(j, _)| jibun_number(db, j) <= number);
+    &bucket[lo..hi]
+}
+
+fn range(starts: &[u32], sym: Sym) -> Range<usize> {
+    match (starts.get(sym as usize), starts.get(sym as usize + 1)) {
+        (Some(&s), Some(&e)) => s as usize..e as usize,
+        _ => 0..0,
+    }
+}
+
+/// 행 번호를 키 순으로 정렬한다. 키가 같으면 원래 순서를 지킨다.
+fn order_by_key(keys: &[u128]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..crate::db::to_u32(keys.len())).collect();
+    order.sort_by_key(|&i| keys[i as usize]);
+    order
+}
+
+/// `inner`가 `outer` 안의 어디서 시작하는지.
+fn offset(outer: &[u32], inner: &[u32]) -> u32 {
+    let at = (inner.as_ptr() as usize - outer.as_ptr() as usize) / std::mem::size_of::<u32>();
+    crate::db::to_u32(at)
+}
+
+/// 키 순으로 정렬한 두 목록을 나란히 훑는다. 같은 키마다 `f(왼쪽 행들, 오른쪽 행들)`을 부른다.
+fn join(
+    left: &[u32],
+    left_key: &[u128],
+    right: &[u32],
+    right_key: &[u128],
+    mut f: impl FnMut(&[u32], &[u32]),
+) {
+    let run = |order: &[u32], keys: &[u128], from: usize| {
+        let key = keys[order[from] as usize];
+        from + order[from..]
+            .iter()
+            .take_while(|&&i| keys[i as usize] == key)
+            .count()
+    };
+    let (mut l, mut r) = (0, 0);
+    while l < left.len() && r < right.len() {
+        let (lk, rk) = (left_key[left[l] as usize], right_key[right[r] as usize]);
+        match lk.cmp(&rk) {
+            std::cmp::Ordering::Less => l += 1,
+            std::cmp::Ordering::Greater => r += 1,
+            std::cmp::Ordering::Equal => {
+                let (l_end, r_end) = (run(left, left_key, l), run(right, right_key, r));
+                f(&left[l..l_end], &right[r..r_end]);
+                (l, r) = (l_end, r_end);
+            }
+        }
+    }
+}
+
+/// (이름 번호, 값)을 이름 번호별로 모은다 (계수 정렬). 같은 이름 안에서는 들어온 순서를 지킨다.
+///
+/// 돌려주는 `starts[k]..starts[k + 1]`이 이름 번호 `k`의 범위다.
+fn bucket<T: Copy + Default>(
+    names: usize,
+    items: impl Iterator<Item = (Sym, T)> + Clone,
+) -> (Vec<T>, Vec<u32>) {
+    let mut starts = vec![0u32; names + 1];
+    for (sym, _) in items.clone() {
+        starts[sym as usize + 1] += 1;
+    }
+    for k in 1..starts.len() {
+        starts[k] += starts[k - 1];
+    }
+    let mut out = vec![T::default(); starts[names] as usize];
+    let mut next = starts.clone();
+    for (sym, value) in items {
+        let at = &mut next[sym as usize];
+        out[*at as usize] = value;
+        *at += 1;
+    }
+    (out, starts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_matches_equal_keys_in_runs() {
+        let left_key = [5u128, 1, 3, 3];
+        let right_key = [3u128, 9, 1, 3];
+        let left = order_by_key(&left_key);
+        let right = order_by_key(&right_key);
+        let mut pairs = Vec::new();
+        join(&left, &left_key, &right, &right_key, |l, r| {
+            pairs.push((l.to_vec(), r.to_vec()));
+        });
+        assert_eq!(
+            pairs,
+            [(vec![1], vec![2]), (vec![2, 3], vec![0, 3])],
+            "키 1과 3만 짝이 있고, 같은 키 안에서는 원래 순서를 지킨다"
+        );
+    }
+
+    #[test]
+    fn bucket_groups_by_name_keeping_order() {
+        let items = [(2u32, 'a'), (0, 'b'), (2, 'c'), (1, 'd')];
+        let (out, starts) = bucket(3, items.iter().copied());
+        assert_eq!(out, ['b', 'd', 'a', 'c']);
+        assert_eq!(starts, [0, 1, 2, 4]);
+        assert_eq!(range(&starts, 2), 2..4);
+        assert_eq!(range(&starts, 7), 0..0);
+    }
+}

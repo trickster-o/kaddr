@@ -1,0 +1,485 @@
+//! 테스트셋 파일 읽기·쓰기와 정확도 집계.
+//!
+//! 테스트셋은 탭으로 구분한 텍스트다: `변형<TAB>정답 관리번호<TAB>입력[<TAB>정답 상세주소]`.
+//! 넷째 칸은 상세주소 변형에만 있다 (v5부터). 세 칸짜리 예전 테스트셋도 그대로 읽는다.
+//! 실제 입력 테스트셋(인허가 데이터 등)도 같은 형식으로 만들면 같은 도구로 잰다.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, Write};
+
+use anyhow::{Context, Result, bail};
+use kaddr_core::{MatchResult, Status};
+
+use crate::variants::Kind;
+
+const HEADER: &str = "kind\texpected\tinput\tdetail";
+/// v4까지의 머리줄
+const OLD_HEADER: &str = "kind\texpected\tinput";
+
+/// 테스트 한 건.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Case {
+    /// 변형 이름 (`standard` 등)
+    pub kind: String,
+    /// 정답 도로명주소 관리번호
+    pub expected: String,
+    pub input: String,
+    /// 정답 상세주소 (`101동 1203호`). 상세주소 변형에만 있다.
+    pub detail: Option<String>,
+}
+
+pub fn write_cases(out: &mut impl Write, cases: &[Case]) -> Result<()> {
+    writeln!(
+        out,
+        "# kaddr-eval 테스트셋. 실제 주소DB에서 만들었으므로 저장소에 올리지 마세요."
+    )?;
+    writeln!(out, "{HEADER}")?;
+    for c in cases {
+        if c.input.contains(['\t', '\n']) {
+            bail!("입력에 탭이나 줄바꿈이 있습니다: {:?}", c.input);
+        }
+        write!(out, "{}\t{}\t{}", c.kind, c.expected, c.input)?;
+        if let Some(detail) = &c.detail {
+            write!(out, "\t{detail}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+pub fn read_cases(input: impl BufRead) -> Result<Vec<Case>> {
+    let mut cases = Vec::new();
+    for (i, line) in input.lines().enumerate() {
+        let line = line.context("테스트셋을 읽지 못했습니다")?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') || line == HEADER || line == OLD_HEADER {
+            continue;
+        }
+        let mut fields = line.splitn(4, '\t');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(kind), Some(expected), Some(input), detail) => cases.push(Case {
+                kind: kind.to_owned(),
+                expected: expected.to_owned(),
+                input: input.to_owned(),
+                detail: detail.map(str::to_owned),
+            }),
+            _ => bail!(
+                "{}번째 줄: 탭으로 구분된 세 칸이나 네 칸이어야 합니다",
+                i + 1
+            ),
+        }
+    }
+    Ok(cases)
+}
+
+/// 변형 하나의 집계.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub n: usize,
+    /// 1순위 후보가 정답
+    pub top1: usize,
+    /// 상위 3개 안에 정답
+    pub top3: usize,
+    pub confirmed: usize,
+    /// 확정이면서 정답 (확정인데 틀린 것이 가장 위험한 오류다)
+    pub confirmed_correct: usize,
+    pub ambiguous: usize,
+    pub not_found: usize,
+}
+
+impl Tally {
+    pub fn add(&mut self, result: &MatchResult<'_>, expected: &str) {
+        self.n += 1;
+        let rank = result
+            .candidates
+            .iter()
+            .position(|e| e.mgmt_no() == expected);
+        if rank == Some(0) {
+            self.top1 += 1;
+        }
+        if rank.is_some_and(|r| r < 3) {
+            self.top3 += 1;
+        }
+        match result.status {
+            Status::Confirmed => {
+                self.confirmed += 1;
+                if rank == Some(0) {
+                    self.confirmed_correct += 1;
+                }
+            }
+            Status::Ambiguous => self.ambiguous += 1,
+            Status::NotFound => self.not_found += 1,
+        }
+    }
+
+    pub fn merge(&mut self, other: &Tally) {
+        self.n += other.n;
+        self.top1 += other.top1;
+        self.top3 += other.top3;
+        self.confirmed += other.confirmed;
+        self.confirmed_correct += other.confirmed_correct;
+        self.ambiguous += other.ambiguous;
+        self.not_found += other.not_found;
+    }
+}
+
+/// 상세주소 변형 하나의 집계 (정답 상세주소가 있는 테스트만).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetailTally {
+    pub n: usize,
+    /// 동·층·호가 정답과 같고 미해석 토큰이 없다
+    pub detail_correct: usize,
+    /// 위에 더해 1순위 주소도 정답이다 (공식 표기 전체가 맞음)
+    pub both_correct: usize,
+}
+
+impl DetailTally {
+    pub fn add(&mut self, result: &MatchResult<'_>, expected: &str, expected_detail: &str) {
+        self.n += 1;
+        let detail_ok = result.detail.text() == expected_detail && result.detail.other.is_empty();
+        if detail_ok {
+            self.detail_correct += 1;
+            if result.best().is_some_and(|e| e.mgmt_no() == expected) {
+                self.both_correct += 1;
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: &DetailTally) {
+        self.n += other.n;
+        self.detail_correct += other.detail_correct;
+        self.both_correct += other.both_correct;
+    }
+}
+
+/// 실패한 예 하나.
+#[derive(Debug, Clone)]
+pub struct Miss {
+    pub input: String,
+    pub status: Status,
+    /// 1순위 후보의 표기, 또는 없는 이유
+    pub got: String,
+}
+
+/// 변형별 집계. 변형은 [`Kind::ALL`] 순서, 모르는 변형은 처음 나온 순서로 둔다.
+#[derive(Debug, Default)]
+pub struct Report {
+    rows: Vec<(String, Tally, Vec<Miss>)>,
+    /// 정답 상세주소가 있는 변형의 상세주소 집계와 틀린 예
+    details: Vec<(String, DetailTally, Vec<Miss>)>,
+    keep_misses: usize,
+}
+
+impl Report {
+    pub fn new(keep_misses: usize) -> Self {
+        let rows = Kind::ALL
+            .iter()
+            .map(|k| (k.code().to_owned(), Tally::default(), Vec::new()))
+            .collect();
+        Report {
+            rows,
+            details: Vec::new(),
+            keep_misses,
+        }
+    }
+
+    pub fn add(&mut self, case: &Case, result: &MatchResult<'_>) {
+        let at = match self.rows.iter().position(|(k, ..)| *k == case.kind) {
+            Some(at) => at,
+            None => {
+                self.rows
+                    .push((case.kind.clone(), Tally::default(), Vec::new()));
+                self.rows.len() - 1
+            }
+        };
+        if let Some(expected_detail) = &case.detail {
+            self.add_detail(case, expected_detail, result);
+        }
+        let (_, tally, misses) = &mut self.rows[at];
+        let before = tally.top1;
+        tally.add(result, &case.expected);
+        if tally.top1 == before && misses.len() < self.keep_misses {
+            let got = match (result.best(), &result.reason) {
+                (Some(best), _) => best.road_address(),
+                (None, Some(reason)) => reason.clone(),
+                (None, None) => String::new(),
+            };
+            misses.push(Miss {
+                input: case.input.clone(),
+                status: result.status,
+                got,
+            });
+        }
+    }
+
+    fn add_detail(&mut self, case: &Case, expected_detail: &str, result: &MatchResult<'_>) {
+        let at = match self.details.iter().position(|(k, ..)| *k == case.kind) {
+            Some(at) => at,
+            None => {
+                self.details
+                    .push((case.kind.clone(), DetailTally::default(), Vec::new()));
+                self.details.len() - 1
+            }
+        };
+        let (_, tally, misses) = &mut self.details[at];
+        let before = tally.detail_correct;
+        tally.add(result, &case.expected, expected_detail);
+        if tally.detail_correct == before && misses.len() < self.keep_misses {
+            let d = &result.detail;
+            misses.push(Miss {
+                input: case.input.clone(),
+                status: result.status,
+                got: format!(
+                    "상세주소 {:?}, 읽지 못함 {:?} (정답 {expected_detail:?})",
+                    d.text(),
+                    d.other
+                ),
+            });
+        }
+    }
+
+    pub fn detail_tally(&self, kind: &str) -> Option<&DetailTally> {
+        self.details
+            .iter()
+            .find(|(k, ..)| k == kind)
+            .map(|(_, t, _)| t)
+    }
+
+    pub fn tally(&self, kind: &str) -> Option<&Tally> {
+        self.rows
+            .iter()
+            .find(|(k, ..)| k == kind)
+            .map(|(_, t, _)| t)
+    }
+
+    pub fn total(&self) -> Tally {
+        let mut total = Tally::default();
+        for (_, t, _) in &self.rows {
+            total.merge(t);
+        }
+        total
+    }
+
+    /// 마크다운 표.
+    pub fn table(&self) -> String {
+        let mut s = String::new();
+        s.push_str("| 변형 | 예 | 건수 | 1순위 정답 | 상위 3 안 정답 | 확정 | 확정 중 정답 | 모호 | 없음 |\n");
+        s.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        for (code, t, _) in self.rows.iter().filter(|(_, t, _)| t.n > 0) {
+            let kind = Kind::from_code(code);
+            let label = kind.map_or(code.as_str(), |k| k.label());
+            let example = kind.map_or("", Kind::example);
+            let _ = writeln!(s, "| {label} | {example} | {} |", row(t));
+        }
+        let _ = writeln!(s, "| **전체** | | {} |", row(&self.total()));
+        s
+    }
+
+    /// 확정했는데 틀린 건수를 반올림 없이 적은 한 줄. 표의 백분율은 소수 첫째 자리까지라서
+    /// 수만 건 중 몇 건이 틀려도 100.0%로 보인다.
+    pub fn wrong_confirmed_line(&self) -> String {
+        let by_kind: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|(_, t, _)| t.confirmed > t.confirmed_correct)
+            .map(|(code, t, _)| {
+                let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
+                format!("{label} {}", t.confirmed - t.confirmed_correct)
+            })
+            .collect();
+        let total = self.total();
+        let wrong = total.confirmed - total.confirmed_correct;
+        if by_kind.is_empty() {
+            format!(
+                "확정했는데 틀린 경우: {wrong}건 (확정 {}건 중)",
+                total.confirmed
+            )
+        } else {
+            format!(
+                "확정했는데 틀린 경우: {wrong}건 (확정 {}건 중. {})",
+                total.confirmed,
+                by_kind.join(", ")
+            )
+        }
+    }
+
+    /// 상세주소 분리 표. 정답 상세주소가 있는 테스트가 없으면 빈 문자열.
+    pub fn detail_table(&self) -> String {
+        if self.details.is_empty() {
+            return String::new();
+        }
+        let mut details = self.details.clone();
+        details.sort_by_key(|(code, ..)| {
+            Kind::ALL
+                .iter()
+                .position(|k| k.code() == code)
+                .unwrap_or(usize::MAX)
+        });
+        let mut s = String::new();
+        s.push_str("| 변형 | 건수 | 동·층·호 정답 | 주소와 동·층·호 모두 정답 |\n");
+        s.push_str("|---|---:|---:|---:|\n");
+        let mut total = DetailTally::default();
+        for (code, t, _) in &details {
+            let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
+            let _ = writeln!(s, "| {label} | {} |", detail_row(t));
+            total.merge(t);
+        }
+        let _ = writeln!(s, "| **전체** | {} |", detail_row(&total));
+        s
+    }
+
+    /// 변형별 실패 예. 주소를 틀린 예 다음에 상세주소를 틀린 예를 둔다.
+    pub fn misses(&self) -> String {
+        let mut s = String::new();
+        let address = self.rows.iter().map(|(code, _, m)| (code, "", m));
+        let detail = self
+            .details
+            .iter()
+            .map(|(code, _, m)| (code, " 상세주소", m));
+        for (code, suffix, misses) in address.chain(detail).filter(|(_, _, m)| !m.is_empty()) {
+            let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
+            let _ = writeln!(s, "[{label}{suffix}]");
+            for m in misses {
+                let _ = writeln!(s, "  {}  →  {}: {}", m.input, m.status.label(), m.got);
+            }
+        }
+        s
+    }
+}
+
+fn percent(part: usize, whole: usize) -> String {
+    if whole == 0 {
+        "-".to_owned()
+    } else {
+        format!("{:.1}%", part as f64 * 100.0 / whole as f64)
+    }
+}
+
+fn detail_row(t: &DetailTally) -> String {
+    format!(
+        "{} | {} | {}",
+        t.n,
+        percent(t.detail_correct, t.n),
+        percent(t.both_correct, t.n)
+    )
+}
+
+fn row(t: &Tally) -> String {
+    format!(
+        "{} | {} | {} | {} | {} | {} | {}",
+        t.n,
+        percent(t.top1, t.n),
+        percent(t.top3, t.n),
+        percent(t.confirmed, t.n),
+        percent(t.confirmed_correct, t.confirmed),
+        percent(t.ambiguous, t.n),
+        percent(t.not_found, t.n),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cases_round_trip() {
+        let cases = vec![
+            Case {
+                kind: "standard".into(),
+                expected: "1".into(),
+                input: "가나다로 12 (가상동)".into(),
+                detail: None,
+            },
+            Case {
+                kind: "detail".into(),
+                expected: "2".into(),
+                input: "가나다로12 101동 1203호".into(),
+                detail: Some("101동 1203호".into()),
+            },
+        ];
+        let mut buf = Vec::new();
+        write_cases(&mut buf, &cases).unwrap();
+        assert_eq!(read_cases(buf.as_slice()).unwrap(), cases);
+    }
+
+    #[test]
+    fn reads_three_column_sets() {
+        let old = "kind\texpected\tinput\nstandard\t1\t가나다로 12\n";
+        let cases = read_cases(old.as_bytes()).unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].input, "가나다로 12");
+        assert_eq!(cases[0].detail, None);
+    }
+
+    #[test]
+    fn rejects_tabs_and_short_lines() {
+        let bad = [Case {
+            kind: "standard".into(),
+            expected: "1".into(),
+            input: "a\tb".into(),
+            detail: None,
+        }];
+        assert!(write_cases(&mut Vec::new(), &bad).is_err());
+        assert!(read_cases("standard\t1\n".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn detail_counts_only_a_clean_split() {
+        let result = |dong: &str, other: &[&str]| MatchResult {
+            status: Status::NotFound,
+            candidates: Vec::new(),
+            total: 0,
+            explanation: Vec::new(),
+            reason: None,
+            rest: String::new(),
+            detail: kaddr_core::Detail {
+                dong: Some(dong.to_owned()),
+                ho: Some("1203".to_owned()),
+                other: other.iter().map(|s| (*s).to_owned()).collect(),
+                ..Default::default()
+            },
+        };
+        let mut t = DetailTally::default();
+        t.add(&result("101", &[]), "1", "101동 1203호");
+        t.add(&result("102", &[]), "1", "101동 1203호");
+        t.add(&result("101", &["상가"]), "1", "101동 1203호");
+        assert_eq!(t.n, 3);
+        assert_eq!(t.detail_correct, 1);
+        // 후보가 없으면 주소까지 맞은 것은 아니다.
+        assert_eq!(t.both_correct, 0);
+    }
+
+    #[test]
+    fn wrong_confirmed_is_counted_exactly() {
+        let mut report = Report::new(0);
+        assert_eq!(
+            report.wrong_confirmed_line(),
+            "확정했는데 틀린 경우: 0건 (확정 0건 중)"
+        );
+        let tally = |confirmed, confirmed_correct| Tally {
+            n: 30_000,
+            confirmed,
+            confirmed_correct,
+            ..Tally::default()
+        };
+        report.rows[0].1 = tally(29_000, 29_000);
+        let admin_jibun = Kind::AdminJibun.code();
+        let row = report
+            .rows
+            .iter_mut()
+            .find(|(code, _, _)| code == admin_jibun);
+        row.unwrap().1 = tally(700, 693);
+        // 표에서는 반올림해서 100.0%로 보이는 비율이다.
+        assert_eq!(percent(29_693, 29_700), "100.0%");
+        assert_eq!(
+            report.wrong_confirmed_line(),
+            "확정했는데 틀린 경우: 7건 (확정 29700건 중. 행정동 + 지번 7)"
+        );
+    }
+
+    #[test]
+    fn percent_handles_empty() {
+        assert_eq!(percent(0, 0), "-");
+        assert_eq!(percent(1, 3), "33.3%");
+    }
+}

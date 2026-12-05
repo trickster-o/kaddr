@@ -1,0 +1,4 @@
+119901000001|가나다로|Ganada-ro|01|서울특별시|Seoul|가상구|Gasang-gu|가상동|Gasang-dong|1|101|0||||
+119901000002|마바사길|Mabasa-gil|01|서울특별시|Seoul|가상구|Gasang-gu|가상동|Gasang-dong|1|101|0||||
+419901000003|아자차로|Ajacha-ro|01|경기도|Gyeonggi-do|가상군|Gasang-gun|가상읍|Gasang-eup|0|250|0||||
+369901000004|하늘대로|Haneul-daero|01|세종특별자치시|Sejong-si|||새빛동|Saebit-dong|1|101|0||||

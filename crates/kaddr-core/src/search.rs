@@ -1,0 +1,764 @@
+//! 주소 문자열 검색 및 정규화.
+//!
+//! 입력 문자열에서 괄호 참고항목을 제거한 뒤 공백·쉼표로 토큰화하고,
+//! 붙여 쓴 도로명·건물번호를 분리해 도로명주소 → 지번주소 순으로 조회한다.
+//!
+//! 주요 처리 범위:
+//! - 공백·쉼표 구분 및 괄호 참고항목 무시
+//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7` 등, DB에 있는 도로명일 때만 분리)
+//! - 시도 약칭 및 행정구역 개편 옛 명칭 매핑(`alias` 모듈)
+//! - 도로명 앞의 동 이름(법정동·법정리·행정동)으로 후보 필터링
+//! - 도로명 미매칭 시 지번주소 조회(대표·관련지번, 산 지번, 법정동·행정동 이중 조회)
+//! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
+//!
+//! 아직 처리하지 않는 입력: 시도·시군구까지 모두 붙여 쓴 문자열, 오타, `번지` 표기.
+//! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
+
+use std::cmp::Ordering;
+
+use crate::alias::{Area, sido_alias_readings, sigungu_alias_areas};
+use crate::db::{AddressDb, AddressEntry, JibunRef};
+use crate::detail::{Detail, KnownNames};
+use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD, SIDO, SIGUNGU};
+use crate::model::{BuildingLevel, EmdKind};
+
+/// 결과에 담는 후보의 최대 수. 전체 후보 수는 [`MatchResult::total`]에 있다.
+pub const MAX_CANDIDATES: usize = 10;
+
+/// 찾은 결과의 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// 후보가 하나뿐이다.
+    Confirmed,
+    /// 후보가 여럿이라 하나로 정할 수 없다.
+    Ambiguous,
+    /// 맞는 주소가 없다.
+    NotFound,
+}
+
+impl Status {
+    /// `확정`, `모호`, `없음`
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Confirmed => "확정",
+            Status::Ambiguous => "모호",
+            Status::NotFound => "없음",
+        }
+    }
+}
+
+/// 주소 문자열 하나를 찾은 결과.
+#[derive(Debug, Clone)]
+pub struct MatchResult<'a> {
+    pub status: Status,
+    /// 후보. 시도·시군구·관리번호 순으로 정렬하고 최대 [`MAX_CANDIDATES`]개만 담는다.
+    pub candidates: Vec<AddressEntry<'a>>,
+    /// 잘라 내기 전의 후보 수
+    pub total: usize,
+    /// 입력을 어떻게 읽었는지 (예: `도로명: 세종대로`)
+    pub explanation: Vec<String>,
+    /// 상태가 모호이거나 없음일 때 그 이유
+    pub reason: Option<String>,
+    /// 건물번호 뒤에 남은 부분 (입력 그대로)
+    pub rest: String,
+    /// 건물번호 뒤에 남은 부분을 동·층·호, 건물명, 참고항목으로 분리한 결과
+    pub detail: Detail,
+}
+
+impl MatchResult<'_> {
+    /// 1순위 후보.
+    pub fn best(&self) -> Option<&AddressEntry<'_>> {
+        self.candidates.first()
+    }
+
+    /// 1순위 후보의 공식 표기에 읽어 낸 동·층·호를 넣은 것.
+    /// 예: `서울특별시 종로구 세종대로 209, 3층 (세종로)`. 후보가 없으면 `None`.
+    pub fn normalized(&self) -> Option<String> {
+        self.best()
+            .map(|e| e.road_address_with_detail(&self.detail.text()))
+    }
+}
+
+/// 건물번호 `209`, `15-3`을 (본번, 부번)으로 읽는다.
+pub fn parse_building_number(text: &str) -> Option<(u32, u32)> {
+    let (main, sub) = text.split_once('-').unwrap_or((text, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(main) || !digits(sub) {
+        return None;
+    }
+    Some((main.parse().ok()?, sub.parse().ok()?))
+}
+
+fn parse_level(token: &str) -> Option<BuildingLevel> {
+    match token {
+        "지하" => Some(BuildingLevel::Underground),
+        "공중" => Some(BuildingLevel::Aerial),
+        "수상" => Some(BuildingLevel::Water),
+        _ => None,
+    }
+}
+
+/// 괄호와 그 안의 내용을 떼어 낸다. 떼어 낸 내용을 함께 돌려준다.
+fn strip_parentheses(input: &str) -> (String, Vec<String>) {
+    let mut kept = String::with_capacity(input.len());
+    let mut removed = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for c in input.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                kept.push(' ');
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    removed.push(std::mem::take(&mut current).trim().to_owned());
+                }
+            }
+            _ if depth > 0 => current.push(c),
+            _ => kept.push(c),
+        }
+    }
+    if depth > 0 {
+        // 닫는 괄호가 없으면 떼어 내지 않고 그대로 둔다.
+        kept.push_str(&current);
+    }
+    (kept, removed)
+}
+
+/// 공백과 쉼표로 토큰을 나눈다.
+fn tokenize(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+const LEVEL_LABELS: [&str; 3] = ["지하", "공중", "수상"];
+
+/// 붙여 쓴 토큰을 `[도로명] [지하|공중|수상] 건물번호`로 분리한다.
+///
+/// 분리하지 않으면 `None`. `is_road`는 DB에 존재하는 도로명인지 판별한다.
+fn glued_parts(token: &str, is_road: impl Fn(&str) -> bool) -> Option<Vec<&str>> {
+    if is_road(token) {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    // 숫자가 아닌 글자 바로 뒤에서 숫자가 시작하는 위치. ASCII 숫자 위치라서 글자 경계다.
+    let starts =
+        (1..bytes.len()).filter(|&i| bytes[i].is_ascii_digit() && !bytes[i - 1].is_ascii_digit());
+    for i in starts {
+        let (prefix, number) = token.split_at(i);
+        if parse_building_number(number).is_none() {
+            continue;
+        }
+        if is_road(prefix) {
+            return Some(vec![prefix, number]);
+        }
+        for label in LEVEL_LABELS {
+            let Some(road) = prefix.strip_suffix(label) else {
+                continue;
+            };
+            let level = &prefix[road.len()..];
+            if road.is_empty() {
+                // `지하7`: 앞 토큰이 도로명이면 그대로 이어진다.
+                return Some(vec![level, number]);
+            }
+            if is_road(road) {
+                return Some(vec![road, level, number]);
+            }
+        }
+    }
+    None
+}
+
+/// 도로명과 건물번호의 위치.
+struct RoadPart<'t> {
+    at: usize,
+    road: &'t str,
+    level: BuildingLevel,
+    main_no: u32,
+    sub_no: u32,
+    /// 건물번호 다음 토큰의 위치
+    next: usize,
+}
+
+/// 도로명·지번 앞에 적힌 지역.
+#[derive(Default)]
+struct Region<'t> {
+    /// 시도 자리에서 정한 지역. `None`이면 제한하지 않는다.
+    areas: Option<Vec<Area<'t>>>,
+    /// 별칭으로 지역을 해석했을 때 입력에 적힌 원래 토큰
+    area_alias: Option<&'t str>,
+    sigungu: Option<String>,
+    /// 옛 시군구명일 때 구역을 승계한 현재 시군구
+    sigungu_also: &'static [Area<'static>],
+    /// 도로명 경로에서는 읍면, 지번 경로에서는 법정읍면동
+    emd: Option<&'t str>,
+    /// 도로명 경로에서 읍면이 아닌 법정동·법정리·행정동 이름(후보 필터링 전용)
+    dong: Option<&'t str>,
+    unknown: Vec<&'t str>,
+}
+
+impl<'t> Region<'t> {
+    /// 별칭으로 읽은 지역을 넣는다. 앞에서 정한 시도와 겹치면 그 시도 안으로 좁히고,
+    /// 겹치지 않으면 뒤에 적은 쪽을 따른다.
+    fn set_alias(&mut self, reading: &'static [Area<'static>], token: &'t str) {
+        let narrowed: Vec<Area<'t>> = match &self.areas {
+            Some(before) => reading
+                .iter()
+                .filter(|a| before.iter().any(|b| b.sido == a.sido))
+                .copied()
+                .collect(),
+            None => Vec::new(),
+        };
+        self.areas = Some(if narrowed.is_empty() {
+            reading.to_vec()
+        } else {
+            narrowed
+        });
+        self.area_alias = Some(token);
+    }
+
+    fn explain(&self, emd_label: &str, explanation: &mut Vec<String>) {
+        if let Some(areas) = &self.areas {
+            let whole_sido = match areas.as_slice() {
+                [a] if a.sigungus.is_empty() => Some(a.sido),
+                _ => None,
+            };
+            let joined = || {
+                let names: Vec<String> = areas.iter().map(ToString::to_string).collect();
+                names.join(", ")
+            };
+            explanation.push(match (whole_sido, self.area_alias) {
+                (Some(s), Some(alias)) => format!("시도: {s} (입력: {alias})"),
+                (Some(s), None) => format!("시도: {s}"),
+                (None, Some(alias)) => format!("지역: {} (입력: {alias})", joined()),
+                (None, None) => format!("지역: {}", joined()),
+            });
+        }
+        if let Some(s) = &self.sigungu {
+            explanation.push(format!("시군구: {s}"));
+        }
+        if let Some(s) = self.emd {
+            explanation.push(format!("{emd_label}: {s}"));
+        }
+        if !self.unknown.is_empty() {
+            explanation.push(format!("모르는 부분 무시: {}", self.unknown.join(" ")));
+        }
+    }
+
+    fn matches(&self, sido: &str, sigungu: &str) -> bool {
+        self.areas
+            .as_ref()
+            .is_none_or(|areas| areas.iter().any(|a| a.contains(sido, sigungu)))
+            && self.sigungu.as_deref().is_none_or(|s| {
+                sigungu == s || self.sigungu_also.iter().any(|a| a.contains(sido, sigungu))
+            })
+    }
+
+    /// 옛 시군구명으로 찾은 후보가 있으면 설명에 남긴다. `found`는 후보의 (시도, 시군구).
+    fn explain_old_sigungu<'e>(
+        &self,
+        mut found: impl Iterator<Item = (&'e str, &'e str)>,
+        explanation: &mut Vec<String>,
+    ) {
+        let Some(name) = self.sigungu.as_deref() else {
+            return;
+        };
+        let via_alias: Vec<String> = self
+            .sigungu_also
+            .iter()
+            .filter(|a| {
+                found
+                    .by_ref()
+                    .any(|(sido, sigungu)| sigungu != name && a.contains(sido, sigungu))
+            })
+            .map(ToString::to_string)
+            .collect();
+        if !via_alias.is_empty() {
+            explanation.push(format!(
+                "옛 시군구명으로 봄: {name} → {}",
+                via_alias.join(", ")
+            ));
+        }
+    }
+}
+
+/// 지번 장소와 번호의 위치.
+struct JibunPart<'t> {
+    at: usize,
+    place: &'t str,
+    mountain: bool,
+    main_no: u32,
+    sub_no: u32,
+    next: usize,
+}
+
+impl AddressDb {
+    /// 주소 문자열을 검색한다. 도로명주소로 먼저 찾고, 없으면 지번주소로 조회한다.
+    pub fn search(&self, input: &str) -> MatchResult<'_> {
+        let mut explanation = Vec::new();
+        let (text, references) = strip_parentheses(input);
+        for reference in references.iter().filter(|r| !r.is_empty()) {
+            explanation.push(format!("괄호 안 무시: ({reference})"));
+        }
+        let mut tokens = Vec::new();
+        for token in tokenize(&text) {
+            match glued_parts(token, |road| self.has_name(road, ROAD)) {
+                Some(parts) => {
+                    explanation.push(format!("붙여 쓴 부분 나눔: {token} → {}", parts.join(" ")));
+                    tokens.extend(parts);
+                }
+                None => tokens.push(token),
+            }
+        }
+
+        let by_road = self.search_road(&tokens, explanation.clone());
+        if by_road.status != Status::NotFound {
+            return by_road;
+        }
+        match self.search_jibun(&tokens, explanation) {
+            // 지번으로도 못 찾았을 때, 입력에 도로명이 아예 없었다면 지번 쪽 이유가 더 알맞다.
+            Some(by_jibun)
+                if by_jibun.status != Status::NotFound
+                    || self.find_road_part(&tokens).is_none() =>
+            {
+                by_jibun
+            }
+            _ => by_road,
+        }
+    }
+
+    fn search_road<'a>(&'a self, tokens: &[&str], mut explanation: Vec<String>) -> MatchResult<'a> {
+        let Some(road) = self.find_road_part(tokens) else {
+            return not_found(explanation, self.why_no_road(tokens));
+        };
+        explanation.push(format!("도로명: {}", road.road));
+        if road.level != BuildingLevel::Ground {
+            explanation.push(format!("건물 위치: {}", road.level.label()));
+        }
+        explanation.push(format!(
+            "건물번호: {}",
+            crate::format::building_number(road.main_no, road.sub_no)
+        ));
+        let region = self.read_region(
+            &tokens[..road.at],
+            |t| self.has_name(t, EUP_MYEON),
+            |t| self.has_name(t, PLACE | ADMIN),
+        );
+        region.explain("읍면", &mut explanation);
+
+        let mut found: Vec<AddressEntry<'_>> = self
+            .on_road(road.road)
+            .filter(|e| {
+                e.main_no() == road.main_no
+                    && e.sub_no() == road.sub_no
+                    && e.level() == road.level
+                    && region.matches(e.sido(), e.sigungu())
+                    && region.emd.is_none_or(|s| e.emd_name() == s)
+            })
+            .collect();
+        if let Some(dong) = region.dong {
+            narrow_by_dong(&mut found, dong, &mut explanation);
+        }
+        found.sort_by(region_order);
+        region.explain_old_sigungu(
+            found.iter().map(|e| (e.sido(), e.sigungu())),
+            &mut explanation,
+        );
+        finish(
+            found,
+            explanation,
+            &tokens[road.next..],
+            "도로명과 건물번호가 맞는 주소가 없습니다",
+            |n| format!("같은 도로명·건물번호가 {n}곳에 있습니다"),
+        )
+    }
+
+    /// 지번주소로 찾는다. 지번으로 읽을 수 없는 입력이면 `None`.
+    fn search_jibun<'a>(
+        &'a self,
+        tokens: &[&str],
+        mut explanation: Vec<String>,
+    ) -> Option<MatchResult<'a>> {
+        let jibun = self.find_jibun_part(tokens)?;
+        // find_jibun_part는 주소DB에 있는 장소 이름만 돌려준다.
+        let place = self.names.lookup(jibun.place)?;
+        let number = crate::format::building_number(jibun.main_no, jibun.sub_no);
+        let mountain = if jibun.mountain { "산 " } else { "" };
+        explanation.push(format!(
+            "도로명주소로 찾지 못해 지번으로 찾음: {} {mountain}{number}",
+            jibun.place
+        ));
+        let region = self.read_region(&tokens[..jibun.at], |t| self.has_name(t, PLACE), |_| false);
+        region.explain("법정읍면동", &mut explanation);
+
+        let index = self.index();
+        let key = (jibun.mountain, jibun.main_no, jibun.sub_no);
+        let legal =
+            self.jibun_candidates(index.jibun_hits(self, place, key), false, &jibun, &region);
+        let mut admin = self.jibun_candidates(
+            index.admin_jibun_hits(self, place, key),
+            true,
+            &jibun,
+            &region,
+        );
+        // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
+        admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
+        let both = !legal.is_empty() && !admin.is_empty();
+        if !admin.is_empty() {
+            let mut legal_names: Vec<&str> = Vec::new();
+            for (_, j) in &admin {
+                if !legal_names.contains(&j.legal_emd) {
+                    legal_names.push(j.legal_emd);
+                }
+            }
+            explanation.push(format!(
+                "행정동으로{} 읽음: {} → 법정동 {}",
+                if both { "도" } else { "" },
+                jibun.place,
+                legal_names.join(", ")
+            ));
+        }
+        // 법정동(법정리)으로 읽은 후보를 앞에 둔다. 지번주소는 법정동으로 적는 것이 공식 표기다.
+        let found: Vec<AddressEntry<'_>> = legal.into_iter().chain(admin).map(|(e, _)| e).collect();
+        region.explain_old_sigungu(
+            found.iter().map(|e| (e.sido(), e.sigungu())),
+            &mut explanation,
+        );
+        Some(finish(
+            found,
+            explanation,
+            &tokens[jibun.next..],
+            "지번이 맞는 주소가 없습니다",
+            |n| {
+                if both {
+                    format!("법정동으로 읽은 건물과 행정동으로 읽은 건물이 모두 있습니다 ({n}곳)")
+                } else {
+                    format!("같은 지번에 건물이 {n}개 있습니다")
+                }
+            },
+        ))
+    }
+
+    /// 지번 색인에서 찾은 짝을 후보로 바꾼다. 지역이 맞는 것만 남기고, 입력한 지번이 그 건물의
+    /// 대표지번인 후보를 앞에 둔다. `by_admin`이면 장소 이름을 행정동으로 읽는다.
+    ///
+    /// 돌려주는 짝은 (후보, 입력한 지번과 맞은 지번).
+    fn jibun_candidates<'a>(
+        &'a self,
+        hits: &[(u32, u32)],
+        by_admin: bool,
+        jibun: &JibunPart<'_>,
+        region: &Region<'_>,
+    ) -> Vec<(AddressEntry<'a>, JibunRef<'a>)> {
+        let mut positions: Vec<u32> = hits.iter().map(|&(_, i)| i).collect();
+        // 한 건물에 같은 지번이 두 번 있어도 한 번만 센다 (주소 순으로 정렬되어 있다).
+        positions.dedup();
+        let mut found: Vec<(AddressEntry<'a>, JibunRef<'a>)> = positions
+            .into_iter()
+            .filter_map(|i| self.entry_at(i))
+            .filter_map(|e| {
+                let matched = e.jibuns().find(|j| {
+                    // 행정동으로 읽을 때는 그 행정동 안의 (이름이 다른) 법정동에서 찾는다.
+                    let place_ok = if by_admin {
+                        j.legal_ri.is_empty()
+                            && j.legal_emd != jibun.place
+                            && e.admin_dong_name() == jibun.place
+                    } else {
+                        j.place() == jibun.place
+                    };
+                    place_ok
+                        && j.is_mountain == jibun.mountain
+                        && j.main_no == jibun.main_no
+                        && j.sub_no == jibun.sub_no
+                        && region.matches(j.sido, j.sigungu)
+                        && region.emd.is_none_or(|s| j.legal_emd == s)
+                })?;
+                Some((e, matched))
+            })
+            .collect();
+        // 같은 지번에 건물이 여럿이면, 그 지번이 대표지번인 건물을 앞에 둔다.
+        found.sort_by(|(a, a_jibun), (b, b_jibun)| {
+            (!a_jibun.is_representative)
+                .cmp(&!b_jibun.is_representative)
+                .then_with(|| region_order(a, b))
+        });
+        found
+    }
+
+    /// 도로명 다음에 건물번호가 오는 첫 위치를 찾는다.
+    fn find_road_part<'t>(&self, tokens: &[&'t str]) -> Option<RoadPart<'t>> {
+        (0..tokens.len()).find_map(|at| {
+            let road = tokens[at];
+            if !self.has_name(road, ROAD) {
+                return None;
+            }
+            let (level, number_at) = match tokens.get(at + 1).and_then(|t| parse_level(t)) {
+                Some(level) => (level, at + 2),
+                None => (BuildingLevel::Ground, at + 1),
+            };
+            let (main_no, sub_no) = parse_building_number(tokens.get(number_at)?)?;
+            Some(RoadPart {
+                at,
+                road,
+                level,
+                main_no,
+                sub_no,
+                next: number_at + 1,
+            })
+        })
+    }
+
+    /// 법정읍면동·법정리(또는 행정동) 다음에 (산) 지번이 오는 첫 위치를 찾는다. `산 7`, `산7` 모두 읽는다.
+    fn find_jibun_part<'t>(&self, tokens: &[&'t str]) -> Option<JibunPart<'t>> {
+        (0..tokens.len()).find_map(|at| {
+            let place = tokens[at];
+            if !self.has_name(place, PLACE | ADMIN) {
+                return None;
+            }
+            let next = *tokens.get(at + 1)?;
+            let (mountain, number, next_at) = if next == "산" {
+                (true, *tokens.get(at + 2)?, at + 3)
+            } else if let Some(number) = next.strip_prefix('산') {
+                (true, number, at + 2)
+            } else {
+                (false, next, at + 2)
+            };
+            let (main_no, sub_no) = parse_building_number(number)?;
+            Some(JibunPart {
+                at,
+                place,
+                mountain,
+                main_no,
+                sub_no,
+                next: next_at,
+            })
+        })
+    }
+
+    /// 앞부분 토큰에서 시도·시군구·읍면동을 해석한다. `is_emd`에 맞는 토큰은 `emd`(지역 조건),
+    /// `is_dong`에 맞는 토큰은 `dong`(후보 필터링 전용)에 넣는다.
+    fn read_region<'t>(
+        &self,
+        before: &[&'t str],
+        is_emd: impl Fn(&str) -> bool,
+        is_dong: impl Fn(&str) -> bool,
+    ) -> Region<'t> {
+        let mut region = Region::default();
+        let mut i = 0;
+        while i < before.len() {
+            let pair = before
+                .get(i + 1)
+                .map(|next| format!("{} {}", before[i], next));
+            if let Some(pair) = pair.filter(|p| self.has_name(p, SIGUNGU)) {
+                // `화성시 만세구`처럼 시군구명에 공백이 들어간 경우
+                region.sigungu = Some(pair);
+                region.sigungu_also = &[];
+                i += 2;
+                continue;
+            }
+            let token = before[i];
+            let sigungu_also = sigungu_alias_areas(token);
+            if self.has_name(token, SIDO) {
+                region.areas = Some(vec![Area::whole(token)]);
+                region.area_alias = None;
+            } else if self.has_name(token, SIGUNGU) || !sigungu_also.is_empty() {
+                region.sigungu = Some(token.to_owned());
+                region.sigungu_also = sigungu_also;
+            } else if is_emd(token) {
+                region.emd = Some(token);
+            } else if is_dong(token) {
+                region.dong = Some(token);
+            } else if let Some(reading) = self.alias_reading(token) {
+                region.set_alias(reading, token);
+            } else {
+                region.unknown.push(token);
+            }
+            i += 1;
+        }
+        region
+    }
+
+    /// 시도 별칭 해석 목록 중 적재된 주소DB에 시도가 모두 존재하는 첫 항목을 반환한다.
+    fn alias_reading(&self, token: &str) -> Option<&'static [Area<'static>]> {
+        sido_alias_readings(token)
+            .iter()
+            .copied()
+            .find(|reading| reading.iter().all(|a| self.has_name(a.sido, SIDO)))
+    }
+
+    fn why_no_road(&self, tokens: &[&str]) -> String {
+        match tokens.iter().find(|t| self.has_name(t, ROAD)) {
+            Some(road) => format!("도로명 '{road}' 바로 뒤에 건물번호가 없습니다"),
+            None => "도로명을 찾지 못했습니다".to_owned(),
+        }
+    }
+}
+
+/// 도로명 앞에 적힌 동 이름으로 후보를 필터링한다. 맞는 후보가 없으면 무시한다.
+fn narrow_by_dong(found: &mut Vec<AddressEntry<'_>>, dong: &str, explanation: &mut Vec<String>) {
+    if found.is_empty() {
+        return;
+    }
+    let kept: Vec<(AddressEntry<'_>, &str)> = found
+        .iter()
+        .filter_map(|e| Some((*e, dong_kind(e, dong)?)))
+        .collect();
+    if kept.is_empty() {
+        explanation.push(format!("후보와 맞지 않아 무시한 동 이름: {dong}"));
+        return;
+    }
+    let mut kinds: Vec<&str> = Vec::new();
+    let mut legal_names: Vec<&str> = Vec::new();
+    for &(e, kind) in &kept {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+        if kind == "행정동" && !legal_names.contains(&e.emd_name()) {
+            legal_names.push(e.emd_name());
+        }
+    }
+    explanation.push(if kinds == ["행정동"] {
+        format!("행정동: {dong} → 법정동 {}", legal_names.join(", "))
+    } else {
+        format!("{}: {dong}", kinds.join("·"))
+    });
+    *found = kept.into_iter().map(|(e, _)| e).collect();
+}
+
+/// `dong`이 후보의 법정리·법정동·행정동 중 어느 이름인지. 법정 이름을 먼저 본다.
+fn dong_kind(e: &AddressEntry<'_>, dong: &str) -> Option<&'static str> {
+    let jibuns: Vec<JibunRef<'_>> = e.jibuns().collect();
+    if jibuns.iter().any(|j| j.legal_ri == dong) {
+        Some("법정리")
+    } else if (e.emd_kind() == EmdKind::Dong && e.emd_name() == dong)
+        || jibuns
+            .iter()
+            .any(|j| j.legal_ri.is_empty() && j.legal_emd == dong)
+    {
+        Some("법정동")
+    } else if e.admin_dong_name() == dong {
+        Some("행정동")
+    } else {
+        None
+    }
+}
+
+/// 후보 정렬 기준: 시도, 시군구, 관리번호.
+fn region_order(a: &AddressEntry<'_>, b: &AddressEntry<'_>) -> Ordering {
+    (a.sido(), a.sigungu())
+        .cmp(&(b.sido(), b.sigungu()))
+        .then_with(|| a.cmp_mgmt_no(b))
+}
+
+/// 정렬된 후보 목록으로 결과를 조립한다. `rest`는 건물번호(또는 지번) 뒤에 남은 토큰이다.
+fn finish<'a>(
+    mut found: Vec<AddressEntry<'a>>,
+    mut explanation: Vec<String>,
+    rest: &[&str],
+    not_found_reason: &str,
+    ambiguous_reason: impl Fn(usize) -> String,
+) -> MatchResult<'a> {
+    let total = found.len();
+    let (status, reason) = match total {
+        0 => (Status::NotFound, Some(not_found_reason.to_owned())),
+        1 => (Status::Confirmed, None),
+        n => (Status::Ambiguous, Some(ambiguous_reason(n))),
+    };
+    found.truncate(MAX_CANDIDATES);
+    // 상세주소 자리의 건물명·법정동명은 후보에서 가져온다. 읍면은 본문에 들어가므로 참고항목이 아니다.
+    let mut names = KnownNames::default();
+    for e in &found {
+        names.buildings.push(e.building_name());
+        if e.emd_kind() == EmdKind::Dong {
+            names.references.push(e.emd_name());
+        }
+    }
+    let detail = crate::detail::split(rest, &names);
+    detail.explain(&mut explanation);
+    MatchResult {
+        status,
+        candidates: found,
+        total,
+        explanation,
+        reason,
+        rest: rest.join(" "),
+        detail,
+    }
+}
+
+fn not_found<'a>(explanation: Vec<String>, reason: String) -> MatchResult<'a> {
+    MatchResult {
+        status: Status::NotFound,
+        candidates: Vec::new(),
+        total: 0,
+        explanation,
+        reason: Some(reason),
+        rest: String::new(),
+        detail: Detail::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_building_numbers() {
+        assert_eq!(parse_building_number("209"), Some((209, 0)));
+        assert_eq!(parse_building_number("15-3"), Some((15, 3)));
+        assert_eq!(parse_building_number("209,"), None);
+        assert_eq!(parse_building_number("15-"), None);
+        assert_eq!(parse_building_number("열두"), None);
+    }
+
+    #[test]
+    fn splits_glued_road_and_number() {
+        let roads = ["세종대로", "세종대로23길", "마바사길"];
+        let is_road = |r: &str| roads.contains(&r);
+        let split = |t| glued_parts(t, is_road);
+
+        assert_eq!(split("세종대로209"), Some(vec!["세종대로", "209"]));
+        assert_eq!(split("세종대로209-1"), Some(vec!["세종대로", "209-1"]));
+        assert_eq!(split("세종대로23길45"), Some(vec!["세종대로23길", "45"]));
+        assert_eq!(split("마바사길지하7"), Some(vec!["마바사길", "지하", "7"]));
+        assert_eq!(split("지하7"), Some(vec!["지하", "7"]));
+
+        // 나누지 않는 것
+        for token in [
+            "세종대로",
+            "세종대로23길",
+            "101동",
+            "3층",
+            "지하1층",
+            "모르는로12",
+            "209",
+            "세종대로209번지",
+        ] {
+            assert_eq!(split(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn commas_separate_like_spaces() {
+        assert_eq!(tokenize("세종대로 209, 3층"), ["세종대로", "209", "3층"]);
+        assert_eq!(tokenize("세종대로 209,3층"), ["세종대로", "209", "3층"]);
+        assert_eq!(tokenize(" 서울특별시 ,종로구 "), ["서울특별시", "종로구"]);
+    }
+
+    #[test]
+    fn strips_reference_items() {
+        let (text, removed) = strip_parentheses("올림픽로 99 (잠실동, 잠실엘스)");
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["올림픽로", "99"]
+        );
+        assert_eq!(removed, ["잠실동, 잠실엘스"]);
+
+        let (text, removed) = strip_parentheses("가나다로 12 (가상동");
+        assert_eq!(text, "가나다로 12  가상동");
+        assert!(removed.is_empty());
+    }
+}

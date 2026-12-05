@@ -1,0 +1,603 @@
+//! 실제 DB 주소를 변형해서 합성 테스트 입력을 만든다.
+//!
+//! 변형 하나는 사람들이 실제로 주소를 다르게 쓰는 방식 하나에 대응한다.
+//! 변형별로 정확도를 따로 재서, 어떤 규칙이 무엇을 고쳤는지 보이게 한다.
+//! 약칭·옛 이름 표는 **입력을 만드는 데만** 쓴다. 검색 엔진은 이 표를 보지 않는다.
+
+use kaddr_core::format::building_number;
+use kaddr_core::{AddressEntry, EmdKind};
+
+use crate::rng::Rng;
+
+/// 변형 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    /// 참고항목까지 붙인 공식 표기
+    Standard,
+    /// 참고항목 생략
+    NoReference,
+    /// 시도 생략
+    NoSido,
+    /// 시도 약칭 (서울특별시 → 서울)
+    SidoShort,
+    /// 옛 시도명 (강원특별자치도 → 강원도, 전남광주통합특별시 → 광주광역시·전라남도)
+    OldSido,
+    /// 시군구(와 읍면) 생략: 시도 + 도로명 + 건물번호
+    NoSigungu,
+    /// 시도 약칭 + 도로명 + 건물번호 (서울 세종대로 209)
+    ShortNoSigungu,
+    /// 옛 시도명 + 도로명 + 건물번호 (강원도 중앙로 1)
+    OldNoSigungu,
+    /// 이름이 바뀌거나 나뉜 시군구의 옛 이름 (인천광역시 제물포구 → 중구)
+    OldSigungu,
+    /// 옛 시군구명 + 도로명 + 건물번호, 시도 없이 (중구 신포로 27)
+    OldSigunguNoSido,
+    /// 행정동 + 도로명 + 건물번호, 시군구 없이 (서울특별시 역삼1동 테헤란로 …). 동 지역만
+    AdminNoSigungu,
+    /// 도로명과 건물번호를 붙여 씀 (세종대로209)
+    NoSpace,
+    /// 건물번호 뒤에 상세주소를 공백으로 이어 씀
+    Detail,
+    /// 공식 상세주소 표기: 건물번호 뒤에 쉼표, 참고항목은 맨 뒤
+    DetailOfficial,
+    /// 동·층·호를 붙여 씀 (101동1203호, 3층301호)
+    DetailGlued,
+    /// 공식 줄임 표기: 동번호-호수 (101-1203). 공동주택만
+    DetailDash,
+    /// 건물번호 뒤 지하층 (지하 1층). 공동주택이 아닌 건물만
+    DetailBasement,
+    /// 도로명의 한 글자에서 모음 하나가 틀림
+    Typo,
+    /// 대표지번 주소로 입력
+    Jibun,
+    /// 대표지번의 법정동 자리에 행정동을 씀 (역삼1동 …-…). 행정동과 법정동이 다르고 법정리가 없는 지번만
+    AdminJibun,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 20] = [
+        Kind::Standard,
+        Kind::NoReference,
+        Kind::NoSido,
+        Kind::SidoShort,
+        Kind::OldSido,
+        Kind::NoSigungu,
+        Kind::ShortNoSigungu,
+        Kind::OldNoSigungu,
+        Kind::OldSigungu,
+        Kind::OldSigunguNoSido,
+        Kind::AdminNoSigungu,
+        Kind::NoSpace,
+        Kind::Detail,
+        Kind::DetailOfficial,
+        Kind::DetailGlued,
+        Kind::DetailDash,
+        Kind::DetailBasement,
+        Kind::Typo,
+        Kind::Jibun,
+        Kind::AdminJibun,
+    ];
+
+    /// 테스트셋 파일에 적는 이름.
+    pub fn code(self) -> &'static str {
+        match self {
+            Kind::Standard => "standard",
+            Kind::NoReference => "no_reference",
+            Kind::NoSido => "no_sido",
+            Kind::SidoShort => "sido_short",
+            Kind::OldSido => "old_sido",
+            Kind::NoSigungu => "no_sigungu",
+            Kind::ShortNoSigungu => "short_no_sigungu",
+            Kind::OldNoSigungu => "old_no_sigungu",
+            Kind::OldSigungu => "old_sigungu",
+            Kind::OldSigunguNoSido => "old_sigungu_no_sido",
+            Kind::AdminNoSigungu => "admin_no_sigungu",
+            Kind::NoSpace => "no_space",
+            Kind::Detail => "detail",
+            Kind::DetailOfficial => "detail_official",
+            Kind::DetailGlued => "detail_glued",
+            Kind::DetailDash => "detail_dash",
+            Kind::DetailBasement => "detail_basement",
+            Kind::Typo => "typo",
+            Kind::Jibun => "jibun",
+            Kind::AdminJibun => "admin_jibun",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.code() == code)
+    }
+
+    /// 보고서에 쓰는 이름.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Standard => "공식 표기",
+            Kind::NoReference => "참고항목 생략",
+            Kind::NoSido => "시도 생략",
+            Kind::SidoShort => "시도 약칭",
+            Kind::OldSido => "옛 시도명",
+            Kind::NoSigungu => "시군구 생략",
+            Kind::ShortNoSigungu => "시도 약칭·시군구 생략",
+            Kind::OldNoSigungu => "옛 시도명·시군구 생략",
+            Kind::OldSigungu => "옛 시군구명",
+            Kind::OldSigunguNoSido => "옛 시군구명·시도 생략",
+            Kind::AdminNoSigungu => "행정동·시군구 생략",
+            Kind::NoSpace => "도로명·번호 붙여 쓰기",
+            Kind::Detail => "상세주소 (공백)",
+            Kind::DetailOfficial => "상세주소 (공식: 쉼표)",
+            Kind::DetailGlued => "상세주소 (붙여 씀)",
+            Kind::DetailDash => "상세주소 (공식 줄임: 동-호)",
+            Kind::DetailBasement => "상세주소 (지하층)",
+            Kind::Typo => "도로명 오타 1자",
+            Kind::Jibun => "지번주소 입력",
+            Kind::AdminJibun => "행정동 + 지번",
+        }
+    }
+
+    /// 보고서에 쓰는 예시 (공공기관 건물 주소).
+    pub fn example(self) -> &'static str {
+        match self {
+            Kind::Standard => "서울특별시 종로구 세종대로 209 (세종로)",
+            Kind::NoReference => "서울특별시 종로구 세종대로 209",
+            Kind::NoSido => "종로구 세종대로 209",
+            Kind::SidoShort => "서울 종로구 세종대로 209",
+            Kind::OldSido => "강원도 …, 광주광역시 … (바뀌기 전 이름)",
+            Kind::NoSigungu => "서울특별시 세종대로 209",
+            Kind::ShortNoSigungu => "서울 세종대로 209",
+            Kind::OldNoSigungu => "강원도 … (시군구 없이)",
+            Kind::OldSigungu => "인천광역시 중구 … (지금은 제물포구)",
+            Kind::OldSigunguNoSido => "중구 … (시도 없이)",
+            Kind::AdminNoSigungu => "서울특별시 역삼1동 테헤란로 …",
+            Kind::NoSpace => "서울특별시 종로구 세종대로209",
+            Kind::Detail => "서울특별시 종로구 세종대로 209 3층",
+            Kind::DetailOfficial => "서울특별시 종로구 세종대로 209, 3층 (세종로)",
+            Kind::DetailGlued => "… 세종대로 209 3층301호, … 101동1203호",
+            Kind::DetailDash => "… 올림픽로 99, 101-1203 (잠실동, 잠실엘스)",
+            Kind::DetailBasement => "서울특별시 종로구 세종대로 209 지하 1층",
+            Kind::Typo => "서울특별시 종로구 세종대러 209",
+            Kind::Jibun => "서울특별시 종로구 세종로 77-6",
+            Kind::AdminJibun => "서울특별시 강남구 역삼1동 …-… (법정동 자리에 행정동)",
+        }
+    }
+}
+
+/// 전남광주통합특별시(2026-07-01 출범)의 시군구 중 옛 광주광역시였던 곳.
+/// 2026-11 주소DB에서 이 다섯 구만 이름 끝이 `구`이고, 나머지 22곳은 옛 전라남도의 시·군이다.
+const FORMER_GWANGJU: [&str; 5] = ["동구", "서구", "남구", "북구", "광산구"];
+
+/// 널리 쓰는 시도 약칭. 테스트 입력을 만들 때만 쓴다.
+///
+/// 통합된 시도는 그 주소가 원래 속했던 시도의 약칭을 쓴다. 사람들은 통합 뒤에도 옛 약칭을 쓰기 때문이다.
+/// 옛 광주광역시 지역의 `광주`는 경기도 광주시와 겹쳐서 검색 엔진이 별칭으로 받지 않는 이름이다.
+/// 그래도 실제로 많이 쓰므로 측정에는 넣는다.
+fn sido_short(sido: &str, sigungu: &str) -> Option<&'static str> {
+    Some(match sido {
+        "서울특별시" => "서울",
+        "부산광역시" => "부산",
+        "대구광역시" => "대구",
+        "인천광역시" => "인천",
+        "광주광역시" => "광주",
+        "대전광역시" => "대전",
+        "울산광역시" => "울산",
+        "세종특별자치시" => "세종",
+        "경기도" => "경기",
+        "강원특별자치도" => "강원",
+        "충청북도" => "충북",
+        "충청남도" => "충남",
+        "전북특별자치도" => "전북",
+        "전라남도" => "전남",
+        "경상북도" => "경북",
+        "경상남도" => "경남",
+        "제주특별자치도" => "제주",
+        "전남광주통합특별시" if FORMER_GWANGJU.contains(&sigungu) => "광주",
+        "전남광주통합특별시" => "전남",
+        _ => return None,
+    })
+}
+
+/// 이름이 바뀌거나 통합된 시도의 바뀌기 전 이름.
+/// 강원(2023-06-11), 전북(2024-01-18), 전남광주(2026-07-01 전라남도·광주광역시 통합).
+fn old_sido(sido: &str, sigungu: &str) -> Option<&'static str> {
+    match sido {
+        "강원특별자치도" => Some("강원도"),
+        "전북특별자치도" => Some("전라북도"),
+        "전남광주통합특별시" if FORMER_GWANGJU.contains(&sigungu) => Some("광주광역시"),
+        "전남광주통합특별시" => Some("전라남도"),
+        _ => None,
+    }
+}
+
+/// 인천의 옛 구. (관리번호 앞 5자리인 옛 시군구코드, 옛 이름, 그 구역을 이어받은 지금 구)
+///
+/// 관리번호는 건물에 처음 붙인 번호라서, 구가 바뀌기 전에 등록된 건물은 옛 시군구코드로 시작한다
+/// (2026-11 주소DB에서 확인, `docs/data-format.md`). 옛 이름을 이 코드로 정하므로 검색 엔진의 별칭 표와
+/// 따로 정해진다. 경계 조정으로 옮겨 온 건물처럼 지금 구가 이어받은 구가 아니면 변형을 만들지 않는다.
+/// - 2026-07-01: 중구 내륙·동구 → 제물포구, 중구 섬 → 영종구, 서구 → 서해구·검단구
+///   (인천광역시 제물포구·영종구 및 검단구 설치 등에 관한 법률)
+/// - 2018-07-01: 남구 → 미추홀구 (인천광역시 남구 명칭 변경에 관한 법률)
+const INCHEON_OLD_GU: [(&str, &str, &[&str]); 4] = [
+    ("28110", "중구", &["제물포구", "영종구"]),
+    ("28140", "동구", &["제물포구"]),
+    ("28170", "남구", &["미추홀구"]),
+    ("28260", "서구", &["서해구", "검단구"]),
+];
+
+/// 시군구의 옛 이름. 해당하지 않으면 `None`.
+fn old_sigungu(sido: &str, sigungu: &str, mgmt_no: &str) -> Option<&'static str> {
+    if sido != "인천광역시" {
+        return None;
+    }
+    let code = mgmt_no.get(..5)?;
+    INCHEON_OLD_GU
+        .iter()
+        .find(|(old_code, _, successors)| *old_code == code && successors.contains(&sigungu))
+        .map(|(_, old_name, _)| *old_name)
+}
+
+/// 공식 표기 본문의 구성 요소. `sido`를 바꾸거나 빼서 변형을 만든다.
+struct Parts<'a> {
+    sido: &'a str,
+    sigungu: &'a str,
+    /// 시군구, 읍면 (있는 것만)
+    region: Vec<&'a str>,
+    road_name: &'a str,
+    level: &'static str,
+    number: String,
+    reference: Option<String>,
+}
+
+impl<'a> Parts<'a> {
+    fn new(e: &AddressEntry<'a>) -> Self {
+        let mut region = Vec::new();
+        if !e.sigungu().is_empty() {
+            region.push(e.sigungu());
+        }
+        if e.emd_kind() == EmdKind::EupMyeon && !e.emd_name().is_empty() {
+            region.push(e.emd_name());
+        }
+        Parts {
+            sido: e.sido(),
+            sigungu: e.sigungu(),
+            region,
+            road_name: e.road_name(),
+            level: e.level().label(),
+            number: building_number(e.main_no(), e.sub_no()),
+            reference: e.reference_item(),
+        }
+    }
+
+    /// `sido`가 `None`이면 시도를 뺀다. `road`로 도로명을 바꿀 수 있다.
+    fn body(&self, sido: Option<&str>, road: Option<&str>, glue: bool) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        out.extend(sido);
+        out.extend(self.region.iter().copied());
+        let road = road.unwrap_or(self.road_name);
+        let tail = if glue {
+            format!("{road}{}{}", self.level, self.number)
+        } else if self.level.is_empty() {
+            format!("{road} {}", self.number)
+        } else {
+            format!("{road} {} {}", self.level, self.number)
+        };
+        let mut s = out.join(" ");
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(&tail);
+        s
+    }
+
+    /// 시군구·읍면을 뺀 `시도 도로명 [지하] 번호`.
+    fn without_region(&self, sido: &str) -> String {
+        if self.level.is_empty() {
+            format!("{sido} {} {}", self.road_name, self.number)
+        } else {
+            format!("{sido} {} {} {}", self.road_name, self.level, self.number)
+        }
+    }
+
+    /// 시군구를 `sigungu`로 바꾼 본문. `sido`가 `None`이면 시도를 뺀다.
+    fn with_sigungu(&self, sido: Option<&str>, sigungu: &str) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        out.extend(sido);
+        out.push(sigungu);
+        out.extend(self.region.iter().skip(1).copied());
+        out.push(self.road_name);
+        if !self.level.is_empty() {
+            out.push(self.level);
+        }
+        format!("{} {}", out.join(" "), self.number)
+    }
+
+    /// 시군구·읍면 자리에 `dong`을 넣은 `시도 동 도로명 [지하] 번호`.
+    fn with_dong(&self, dong: &str) -> String {
+        let mut out = vec![self.sido, dong, self.road_name];
+        if !self.level.is_empty() {
+            out.push(self.level);
+        }
+        format!("{} {}", out.join(" "), self.number)
+    }
+
+    fn reference_suffix(&self) -> String {
+        self.reference
+            .as_ref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default()
+    }
+}
+
+/// 지어낸 상세주소. 공동주택이면 동·호, 아니면 층.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailDraw {
+    /// 동번호, 호수 (호수는 층수로 시작한다: 12층 3호 → 1203)
+    Apartment {
+        dong: u32,
+        ho: u32,
+    },
+    Floor(u32),
+}
+
+impl DetailDraw {
+    /// 난수 쓰는 순서를 바꾸지 않는다. 바꾸면 이전 테스트셋과 입력이 달라진다.
+    fn draw(e: &AddressEntry<'_>, rng: &mut Rng) -> Self {
+        if e.is_apartment() {
+            let dong = rng.range(101, 115);
+            let floor = rng.range(1, 25);
+            let unit = rng.range(1, 4);
+            DetailDraw::Apartment {
+                dong,
+                ho: floor * 100 + unit,
+            }
+        } else {
+            DetailDraw::Floor(rng.range(1, 5))
+        }
+    }
+
+    /// 띄어 쓴 표기. 정답 상세주소로도 쓴다 (`101동 1203호`, `3층`).
+    fn text(self) -> String {
+        match self {
+            DetailDraw::Apartment { dong, ho } => format!("{dong}동 {ho}호"),
+            DetailDraw::Floor(n) => format!("{n}층"),
+        }
+    }
+
+    /// 붙여 쓴 표기와 그 정답. 층만 있으면 호를 지어 붙인다 (`3층301호` → `3층 301호`).
+    fn glued(self) -> (String, String) {
+        match self {
+            DetailDraw::Apartment { dong, ho } => (format!("{dong}동{ho}호"), self.text()),
+            DetailDraw::Floor(n) => (format!("{n}층{n}01호"), format!("{n}층 {n}01호")),
+        }
+    }
+}
+
+/// 도로명의 한글 한 글자에서 모음을 다른 모음으로 바꾼다. 바꿀 글자가 없으면 `None`.
+pub fn typo(word: &str, rng: &mut Rng) -> Option<String> {
+    const BASE: u32 = 0xAC00;
+    const JUNG: u32 = 21;
+    const JONG: u32 = 28;
+    let chars: Vec<char> = word.chars().collect();
+    let hangul: Vec<usize> = (0..chars.len())
+        .filter(|&i| ('가'..='힣').contains(&chars[i]))
+        .collect();
+    if hangul.is_empty() {
+        return None;
+    }
+    let at = hangul[rng.below(hangul.len())];
+    let code = chars[at] as u32 - BASE;
+    let (cho, jung, jong) = (code / (JUNG * JONG), (code / JONG) % JUNG, code % JONG);
+    let new_jung = (jung + 1 + rng.below(JUNG as usize - 1) as u32) % JUNG;
+    let replaced = char::from_u32(BASE + (cho * JUNG + new_jung) * JONG + jong)?;
+    let mut out = chars;
+    out[at] = replaced;
+    Some(out.into_iter().collect())
+}
+
+/// 테스트 입력 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub kind: Kind,
+    pub input: String,
+    /// 정답 상세주소 (동·층·호를 공식 순서로 띄어 쓴 것). 상세주소 변형에만 있다.
+    pub detail: Option<String>,
+}
+
+/// 주소 하나로 만들 수 있는 모든 변형.
+pub fn variants(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<Variant> {
+    variant_list(e, rng)
+        .into_iter()
+        .map(|(kind, input, detail)| Variant {
+            kind,
+            input,
+            detail,
+        })
+        .collect()
+}
+
+fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Option<String>)> {
+    let p = Parts::new(e);
+    let body = p.body(Some(p.sido), None, false);
+    let reference = p.reference_suffix();
+    let mut out = vec![
+        (Kind::Standard, e.road_address(), None),
+        (Kind::NoReference, body.clone(), None),
+        (Kind::NoSido, p.body(None, None, false), None),
+    ];
+    let short = sido_short(p.sido, p.sigungu);
+    let old = old_sido(p.sido, p.sigungu);
+    if let Some(short) = short {
+        out.push((Kind::SidoShort, p.body(Some(short), None, false), None));
+    }
+    if let Some(old) = old {
+        out.push((Kind::OldSido, p.body(Some(old), None, false), None));
+    }
+    // 아래 두 변형은 난수를 쓰지 않는다. 그래서 더해도 다른 변형의 입력이 바뀌지 않는다.
+    out.push((Kind::NoSigungu, p.without_region(p.sido), None));
+    if let Some(short) = short {
+        out.push((Kind::ShortNoSigungu, p.without_region(short), None));
+    }
+    if let Some(old) = old {
+        out.push((Kind::OldNoSigungu, p.without_region(old), None));
+    }
+    if let Some(old) = old_sigungu(p.sido, p.sigungu, &e.mgmt_no()) {
+        out.push((Kind::OldSigungu, p.with_sigungu(Some(p.sido), old), None));
+        out.push((Kind::OldSigunguNoSido, p.with_sigungu(None, old), None));
+    }
+    let admin = e.admin_dong_name();
+    if e.emd_kind() == EmdKind::Dong && !admin.is_empty() {
+        out.push((Kind::AdminNoSigungu, p.with_dong(admin), None));
+    }
+    out.push((Kind::NoSpace, p.body(Some(p.sido), None, true), None));
+    let d = DetailDraw::draw(e, rng);
+    let text = d.text();
+    out.push((Kind::Detail, format!("{body} {text}"), Some(text.clone())));
+    out.push((
+        Kind::DetailOfficial,
+        format!("{body}, {text}{reference}"),
+        Some(text.clone()),
+    ));
+    // 아래 세 변형은 같은 상세주소를 다르게 쓴 것이라 난수를 더 쓰지 않는다.
+    let (glued, glued_answer) = d.glued();
+    out.push((
+        Kind::DetailGlued,
+        format!("{body} {glued}"),
+        Some(glued_answer),
+    ));
+    match d {
+        DetailDraw::Apartment { dong, ho } => out.push((
+            Kind::DetailDash,
+            format!("{body}, {dong}-{ho}{reference}"),
+            Some(text),
+        )),
+        DetailDraw::Floor(n) => out.push((
+            Kind::DetailBasement,
+            format!("{body} 지하 {n}층"),
+            Some(format!("지하{n}층")),
+        )),
+    }
+    if let Some(wrong) = typo(p.road_name, rng) {
+        out.push((Kind::Typo, p.body(Some(p.sido), Some(&wrong), false), None));
+    }
+    if let Some(jibun) = e.jibun_address() {
+        out.push((Kind::Jibun, jibun, None));
+    }
+    if let Some(input) = admin_jibun(e) {
+        out.push((Kind::AdminJibun, input, None));
+    }
+    out
+}
+
+/// 대표지번의 법정동 자리에 행정동을 쓴 지번주소. 행정동과 법정동이 같거나 법정리가 있으면 `None`.
+fn admin_jibun(e: &AddressEntry<'_>) -> Option<String> {
+    let admin = e.admin_dong_name();
+    let j = e.representative_jibun()?;
+    if admin.is_empty() || admin == j.legal_emd || !j.legal_ri.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = [j.sido, j.sigungu, admin]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
+    if j.is_mountain {
+        parts.push("산");
+    }
+    Some(format!(
+        "{} {}",
+        parts.join(" "),
+        building_number(j.main_no, j.sub_no)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jamo_diff(a: &str, b: &str) -> usize {
+        a.chars().zip(b.chars()).filter(|(x, y)| x != y).count()
+    }
+
+    #[test]
+    fn typo_changes_one_vowel_of_one_syllable() {
+        let mut rng = Rng::new(3);
+        for _ in 0..200 {
+            let wrong = typo("세종대로23길", &mut rng).unwrap();
+            assert_eq!(wrong.chars().count(), "세종대로23길".chars().count());
+            assert_eq!(jamo_diff("세종대로23길", &wrong), 1, "{wrong}");
+            assert!(wrong.contains("23"), "숫자는 바꾸지 않는다: {wrong}");
+            // 바뀐 글자도 초성·종성은 그대로다.
+            for (x, y) in "세종대로23길".chars().zip(wrong.chars()) {
+                if x != y {
+                    let (x, y) = (x as u32 - 0xAC00, y as u32 - 0xAC00);
+                    assert_eq!(x / 588, y / 588);
+                    assert_eq!(x % 28, y % 28);
+                    assert_ne!((x / 28) % 21, (y / 28) % 21);
+                }
+            }
+        }
+        assert_eq!(typo("123", &mut rng), None);
+    }
+
+    #[test]
+    fn merged_sido_uses_the_name_each_area_had() {
+        let merged = "전남광주통합특별시";
+        assert_eq!(sido_short(merged, "서구"), Some("광주"));
+        assert_eq!(old_sido(merged, "광산구"), Some("광주광역시"));
+        assert_eq!(sido_short(merged, "목포시"), Some("전남"));
+        assert_eq!(old_sido(merged, "해남군"), Some("전라남도"));
+        // 다른 시도의 같은 구 이름은 영향을 받지 않는다.
+        assert_eq!(sido_short("부산광역시", "서구"), Some("부산"));
+        assert_eq!(old_sido("부산광역시", "서구"), None);
+        assert_eq!(old_sido("강원특별자치도", "춘천시"), Some("강원도"));
+    }
+
+    #[test]
+    fn incheon_old_gu_comes_from_the_management_number() {
+        let jemulpo = "2811010100100010000000001";
+        assert_eq!(old_sigungu("인천광역시", "제물포구", jemulpo), Some("중구"));
+        assert_eq!(
+            old_sigungu("인천광역시", "제물포구", "2814010100100010000000001"),
+            Some("동구")
+        );
+        assert_eq!(
+            old_sigungu("인천광역시", "검단구", "2826010100100010000000001"),
+            Some("서구")
+        );
+        assert_eq!(
+            old_sigungu("인천광역시", "미추홀구", "2817010100100010000000001"),
+            Some("남구")
+        );
+        // 개편 뒤 새 코드로 등록된 건물, 경계 조정으로 옮겨 온 건물, 다른 시도는 만들지 않는다.
+        assert_eq!(
+            old_sigungu("인천광역시", "제물포구", "2812510100100010000000001"),
+            None
+        );
+        assert_eq!(old_sigungu("인천광역시", "미추홀구", jemulpo), None);
+        assert_eq!(old_sigungu("서울특별시", "중구", jemulpo), None);
+    }
+
+    #[test]
+    fn detail_forms_share_one_draw() {
+        let apt = DetailDraw::Apartment {
+            dong: 101,
+            ho: 1203,
+        };
+        assert_eq!(apt.text(), "101동 1203호");
+        assert_eq!(
+            apt.glued(),
+            ("101동1203호".to_owned(), "101동 1203호".to_owned())
+        );
+        let floor = DetailDraw::Floor(3);
+        assert_eq!(floor.text(), "3층");
+        assert_eq!(
+            floor.glued(),
+            ("3층301호".to_owned(), "3층 301호".to_owned())
+        );
+    }
+
+    #[test]
+    fn codes_round_trip() {
+        for kind in Kind::ALL {
+            assert_eq!(Kind::from_code(kind.code()), Some(kind));
+        }
+        assert_eq!(Kind::from_code("nope"), None);
+    }
+}

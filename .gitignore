@@ -1,0 +1,6 @@
+/target
+
+# 주소DB 파일은 저장소에 포함하지 않음 (data/README.md 참고)
+/data/*
+!/data/README.md
+*.zip

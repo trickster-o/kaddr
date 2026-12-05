@@ -1,0 +1,20 @@
+[package]
+name = "kaddr-eval"
+description = "Accuracy measurement for kaddr (synthetic test sets, per-variant reports)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kaddr-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
