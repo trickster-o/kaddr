@@ -217,6 +217,49 @@ pub(super) fn tokenize(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// 띄어 쓴 도로명이 될 수 있으면 앞에서부터 이어 붙일 토큰 수. 모양만 보며, 이어 붙인 이름이 주소DB의
+/// 도로명인지는 부르는 쪽이 본다.
+///
+/// - `세종대로 23길`, `중성로 32번길`: 뒤 토큰이 숫자로 시작해 `길`로 끝난다 (2)
+/// - `세종대로23 길`, `중성로32 번길`: 앞 토큰이 숫자로 끝나고 뒤 토큰이 `길`·`번길`이다 (2)
+/// - `중성로 32 번길`: 숫자만 있는 토큰 뒤에 `길`·`번길`이 온다 (3)
+pub(super) fn spaced_road_len(tokens: &[&str]) -> Option<usize> {
+    let (first, second) = (*tokens.first()?, *tokens.get(1)?);
+    let digit = |c: char| c.is_ascii_digit();
+    // 대부분의 토큰은 뒤 토큰 모양에서 걸러진다.
+    let len = if (second.starts_with(digit) && second.ends_with('길'))
+        || (first.ends_with(digit) && is_road_suffix(second))
+    {
+        2
+    } else if second.bytes().all(|b| b.is_ascii_digit())
+        && tokens.get(2).is_some_and(|t| is_road_suffix(t))
+    {
+        3
+    } else {
+        return None;
+    };
+    // 앞 토큰은 도로명의 앞부분이라 한글이 있다(`2순환로`는 되고 `12`는 안 된다).
+    first
+        .chars()
+        .any(|c| ('가'..='힣').contains(&c))
+        .then_some(len)
+}
+
+/// 띄어 쓴 도로명의 뒷부분: 숫자 뒤에 붙는 말(`길`, `번길`, `가길`)이나 그 앞에 숫자를 붙인 것(`23길`).
+pub(super) fn is_road_piece(token: &str) -> bool {
+    is_road_suffix(token.trim_start_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// 도로명 끝에서 숫자 뒤에 붙는 말만 따로 적은 토큰: `길`, `번길`, `가길`.
+pub(super) fn is_road_suffix(token: &str) -> bool {
+    let mut chars = token.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some('길'), None, None) => true,
+        (Some(c), Some('길'), None) => ('가'..='힣').contains(&c),
+        _ => false,
+    }
+}
+
 const LEVEL_LABELS: [&str; 3] = ["지하", "공중", "수상"];
 
 /// 붙여 쓴 토큰을 `[도로명] [지하|공중|수상] 건물번호`로 분리한다.
@@ -424,6 +467,24 @@ mod tests {
         ] {
             assert_eq!(split(token), None, "{token}");
         }
+    }
+
+    #[test]
+    fn spaced_branch_road_shapes() {
+        assert_eq!(spaced_road_len(&["세종대로", "23길", "47"]), Some(2));
+        assert_eq!(spaced_road_len(&["중성로", "32번길"]), Some(2));
+        assert_eq!(spaced_road_len(&["솔매로", "31가길"]), Some(2));
+        assert_eq!(spaced_road_len(&["세종대로23", "길", "47"]), Some(2));
+        assert_eq!(spaced_road_len(&["중성로32", "번길"]), Some(2));
+        assert_eq!(spaced_road_len(&["중성로", "32", "번길", "23"]), Some(3));
+        assert_eq!(spaced_road_len(&["세종대로", "209"]), None);
+        assert_eq!(spaced_road_len(&["세종대로", "209", "3층"]), None);
+        assert_eq!(spaced_road_len(&["12", "길"]), None);
+        assert_eq!(spaced_road_len(&["2순환로", "410번길"]), Some(2));
+        assert!(is_road_piece("23길") && is_road_piece("번길") && !is_road_piece("2순환로410번길"));
+        assert_eq!(spaced_road_len(&["세종대로"]), None);
+        assert!(is_road_suffix("길") && is_road_suffix("번길") && is_road_suffix("가길"));
+        assert!(!is_road_suffix("길동") && !is_road_suffix("1길") && !is_road_suffix("새로운길"));
     }
 
     #[test]

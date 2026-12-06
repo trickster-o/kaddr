@@ -6,7 +6,9 @@ use crate::model::{BuildingLevel, EmdKind};
 
 use super::building::{NameGuard, mentions_name, narrow_by_building_name};
 use super::region::{Region, narrow_by_dong};
-use super::tokenize::{parse_building_number, parse_level, strip_beonji};
+use super::tokenize::{
+    is_road_suffix, parse_building_number, parse_level, spaced_road_len, strip_beonji,
+};
 use super::{Code, Draft, region_order};
 
 /// 도로명과 건물번호의 위치.
@@ -28,6 +30,13 @@ impl AddressDb {
     /// 도로명 다음에 건물번호가 오는 첫 위치를 찾는다.
     pub(super) fn find_road_part<'t>(&self, tokens: &[&'t str]) -> Option<RoadPart<'t>> {
         (0..tokens.len()).find_map(|at| self.road_part_at(tokens, at, tokens[at]))
+    }
+
+    /// 띄어 쓴 도로명(`세종대로 23길`)을 이어 붙인 주소DB의 도로명과 이어 붙인 토큰 수.
+    pub(super) fn spaced_road(&self, tokens: &[&str]) -> Option<(&str, usize)> {
+        let len = spaced_road_len(tokens)?;
+        let sym = self.names.lookup(&tokens[..len].concat())?;
+        (self.index().kinds_of(sym) & ROAD != 0).then(|| (self.names.get(sym), len))
     }
 
     /// `at` 자리를 도로명 `road`로 읽고 그 뒤의 건물번호를 읽는다. `road`가 주소DB의 도로명이 아니면 `None`.
@@ -205,6 +214,10 @@ pub(super) fn numbered_after(tokens: &[&str], at: usize) -> Option<Numbered> {
     };
     let (number, glued) = strip_beonji(tokens.get(number_at)?);
     let (main_no, sub_no) = parse_building_number(number)?;
+    // `중성로 32 번길`: 번호가 도로명의 일부다.
+    if tokens.get(number_at + 1).is_some_and(|t| is_road_suffix(t)) {
+        return None;
+    }
     let spaced = !glued && tokens.get(number_at + 1) == Some(&"번지");
     Some(Numbered {
         level,

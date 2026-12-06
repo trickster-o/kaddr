@@ -2116,3 +2116,83 @@ fn typo_is_not_guessed_when_unsure() {
     // 주소DB에 있는 도로명은 번호가 없어도 다른 도로명으로 고치지 않는다.
     assert_eq!(db.search("가름로 9").code, Code::NoSuchNumber);
 }
+
+/// 띄어 쓴 도로명 시험용 데이터. 가상도 누리시 새터동의 별빛로, 별빛로8길, 별빛로12번길.
+fn branch_roads() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+459903000021|별빛로|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+459903000022|별빛로8길|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+459903000023|별빛로12번길|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4599010100000300000000021|459903000021|01|0|8|0|09982||||0
+4599010100000310000000021|459903000021|01|0|9|0|09982||||0
+4599010100000320000000021|459903000022|01|0|5|0|09982||||0
+4599010100000330000000021|459903000023|01|0|3|0|09982||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4599010100000300000000021|1|4599010100|가상도|누리시|새터동||0|30|0|1
+4599010100000310000000021|1|4599010100|가상도|누리시|새터동||0|31|0|1
+4599010100000320000000021|1|4599010100|가상도|누리시|새터동||0|32|0|1
+4599010100000330000000021|1|4599010100|가상도|누리시|새터동||0|33|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn spaced_branch_road_names_are_joined() {
+    let db = branch_roads();
+    for (input, mgmt) in [
+        ("별빛로 8길 5", "4599010100000320000000021"),
+        ("별빛로8 길 5", "4599010100000320000000021"),
+        ("누리시 별빛로 8 길 5", "4599010100000320000000021"),
+        ("별빛로 12번길 3", "4599010100000330000000021"),
+        ("별빛로12 번길 3", "4599010100000330000000021"),
+        ("별빛로 12 번길 3", "4599010100000330000000021"),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::Road, "{input}: {result:?}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+        assert!(
+            result
+                .explanation
+                .iter()
+                .any(|line| line.starts_with("띄어 쓴 도로명 이어 읽음:")),
+            "{input}: {result:?}"
+        );
+    }
+    assert_eq!(db.search("별빛로 8 길 5, 2층").detail.text(), "2층");
+    // 띄어 쓰지 않은 건물번호는 그대로 읽는다.
+    assert_eq!(
+        confirmed_mgmt_no(&db, "별빛로 8"),
+        "4599010100000300000000021"
+    );
+}
+
+#[test]
+fn number_before_a_road_suffix_is_not_a_building_number() {
+    let db = branch_roads();
+    // 별빛로 9는 있지만 `9 길`은 도로명의 일부다. 별빛로9길은 없다.
+    for input in ["별빛로 9 길 5", "별빛로9 길 5"] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::UnknownRoad, "{input}: {result:?}");
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("주소DB에 도로명 '별빛로9길'이 없습니다"),
+            "{input}"
+        );
+    }
+}

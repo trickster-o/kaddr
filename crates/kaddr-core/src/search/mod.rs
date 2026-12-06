@@ -16,6 +16,7 @@
 //! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
 //! - 결과를 어떻게 얻었는지, 왜 하나로 정하지 못했는지를 나눈 처리 코드([`Code`])
 //! - `번지`를 붙인 지번(`77-6번지`, `77번지 6호`)과 도로명 건물번호 뒤에 잘못 붙인 `번지`
+//! - 띄어 쓴 도로명(`세종대로 23길`, `중성로32 번길`, `중성로 32 번길`). 이어 붙인 이름이 DB에 있을 때만 잇는다
 //! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`(`typo` 모듈)
 //!
 //! 아직 처리하지 않는 입력: 자모 둘 이상이 틀리거나 글자가 빠진 오타, 건물번호와 붙여 쓴 도로명의 오타.
@@ -41,8 +42,8 @@ pub(crate) use tokenize::strip_parentheses;
 use road::RoadPart;
 
 use tokenize::{
-    glued_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list, split_jibun_tail,
-    strip_beonji, tokenize,
+    glued_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list, spaced_road_len,
+    split_jibun_tail, strip_beonji, tokenize,
 };
 
 /// 결과에 담는 후보의 최대 수. 전체 후보 수는 [`MatchResult::total`]에 있다.
@@ -235,7 +236,18 @@ impl AddressDb {
         let mut tokens = Vec::new();
         // 지역 이름을 붙여 쓴 토큰은 도로명이 나오기 전까지만 나눈다. 상세주소는 건드리지 않는다.
         let mut before_road = true;
-        for token in tokenize(&text) {
+        let raw = tokenize(&text);
+        let mut next = 0;
+        while let Some(&token) = raw.get(next) {
+            next += 1;
+            if let Some((road, len)) = self.spaced_road(&raw[next - 1..]) {
+                let written = raw[next - 1..next - 1 + len].join(" ");
+                explanation.push(format!("띄어 쓴 도로명 이어 읽음: {written} → {road}"));
+                tokens.push(road);
+                before_road = false;
+                next += len - 1;
+                continue;
+            }
             let kinds = self.name_kinds(token);
             if kinds != 0 {
                 // 주소DB에 있는 이름은 나누지 않는다.
@@ -449,6 +461,18 @@ impl AddressDb {
 
     /// 도로명주소·지번·건물명 어느 것으로도 읽지 못한 입력에서 무엇이 빠졌는지 가린다.
     fn why_unread(&self, tokens: &[&str]) -> (Code, String) {
+        // 띄어 쓴 도로명(`중성로 99 번길 23`)을 이어 붙여도 주소DB에 없다.
+        let spaced = (0..tokens.len()).find_map(|i| {
+            let len = spaced_road_len(&tokens[i..])?;
+            let numbered = tokens.get(i + len).is_some_and(|t| is_number(t));
+            numbered.then(|| tokens[i..i + len].concat())
+        });
+        if let Some(road) = spaced {
+            return (
+                Code::UnknownRoad,
+                format!("주소DB에 도로명 '{road}'이 없습니다"),
+            );
+        }
         if let Some(road) = tokens.iter().find(|t| self.has_name(t, ROAD)) {
             let reason = format!("도로명 '{road}' 바로 뒤에 건물번호가 없습니다");
             return (Code::MissingNumber, reason);

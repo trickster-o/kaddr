@@ -14,6 +14,7 @@ use crate::db::AddressDb;
 use crate::index::{ADMIN, PLACE, ROAD};
 
 use super::road::numbered_after;
+use super::tokenize::is_road_piece;
 
 /// 적은 이름과 비슷한 이름.
 #[derive(Default)]
@@ -39,7 +40,11 @@ impl AddressDb {
     ) -> Option<TypoRoads<'a>> {
         (0..tokens.len()).find_map(|at| {
             let written = tokens[at];
-            if numbered_after(tokens, at).is_none() || self.names.lookup(written).is_some() {
+            // 띄어 쓴 도로명의 뒷부분 토큰(`번길`, `23길`)은 도로명 전체가 아니다.
+            if is_road_piece(written)
+                || numbered_after(tokens, at).is_none()
+                || self.names.lookup(written).is_some()
+            {
                 return None;
             }
             let similar = self.similar_names(written);

@@ -42,6 +42,8 @@ pub enum Kind {
     NoSpace,
     /// 시도부터 건물번호까지 모두 붙여 씀 (서울특별시종로구세종대로209)
     GluedAll,
+    /// `○○로N길`·`○○로N번길`을 띄어 씀 (세종대로 23길, 중성로32 번길, 중성로 32 번길). 그런 도로명만
+    SpacedRoad,
     /// 건물번호 뒤에 상세주소를 공백으로 이어 씀
     Detail,
     /// 공식 상세주소 표기: 건물번호 뒤에 쉼표, 참고항목은 맨 뒤
@@ -82,7 +84,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 33] = [
+    pub const ALL: [Kind; 34] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -98,6 +100,7 @@ impl Kind {
         Kind::AdminNoSigungu,
         Kind::NoSpace,
         Kind::GluedAll,
+        Kind::SpacedRoad,
         Kind::Detail,
         Kind::DetailOfficial,
         Kind::DetailGlued,
@@ -136,6 +139,7 @@ impl Kind {
             Kind::AdminNoSigungu => "admin_no_sigungu",
             Kind::NoSpace => "no_space",
             Kind::GluedAll => "glued_all",
+            Kind::SpacedRoad => "spaced_road",
             Kind::Detail => "detail",
             Kind::DetailOfficial => "detail_official",
             Kind::DetailGlued => "detail_glued",
@@ -179,6 +183,7 @@ impl Kind {
             Kind::AdminNoSigungu => "행정동·시군구 생략",
             Kind::NoSpace => "도로명·번호 붙여 쓰기",
             Kind::GluedAll => "시도부터 모두 붙여 쓰기",
+            Kind::SpacedRoad => "도로명 띄어 쓰기",
             Kind::Detail => "상세주소 (공백)",
             Kind::DetailOfficial => "상세주소 (공식: 쉼표)",
             Kind::DetailGlued => "상세주소 (붙여 씀)",
@@ -218,6 +223,7 @@ impl Kind {
             Kind::AdminNoSigungu => "서울특별시 역삼1동 테헤란로 …",
             Kind::NoSpace => "서울특별시 종로구 세종대로209",
             Kind::GluedAll => "서울특별시종로구세종대로209",
+            Kind::SpacedRoad => "서울특별시 종로구 세종대로 23길 …",
             Kind::Detail => "서울특별시 종로구 세종대로 209 3층",
             Kind::DetailOfficial => "서울특별시 종로구 세종대로 209, 3층 (세종로)",
             Kind::DetailGlued => "… 세종대로 209 3층301호, … 101동1203호",
@@ -683,7 +689,30 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
         }
     }
     out.push((Kind::RoadBeonji, format!("{body}번지"), None));
+    // 띄어 쓴 도로명도 난수를 쓰지 않고 맨 뒤에 둔다. 띄우는 자리는 건물번호로 정한다.
+    if let Some(spaced) = spaced_road(p.road_name, e.main_no()) {
+        let input = p.body(Some(p.sido), Some(&spaced), false);
+        out.push((Kind::SpacedRoad, input, None));
+    }
     out
+}
+
+/// `○○로N길`·`○○로N번길`·`○○로N가길`을 띄어 쓴 이름. `which`(0~2)를 3으로 나눈 나머지로 띄우는 자리를
+/// 고른다: `세종대로 23길`, `세종대로23 길`, `세종대로 23 길`. 그런 도로명이 아니면 `None`.
+pub fn spaced_road(road: &str, which: u32) -> Option<String> {
+    let suffix_at = road.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let (head, suffix) = road.split_at(suffix_at);
+    let stem = head.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digits = &head[stem.len()..];
+    let short_suffix = suffix.chars().count() <= 2 && suffix.ends_with('길');
+    if stem.is_empty() || stem.ends_with(char::is_whitespace) || !short_suffix {
+        return None;
+    }
+    Some(match which % 3 {
+        0 => format!("{stem} {digits}{suffix}"),
+        1 => format!("{stem}{digits} {suffix}"),
+        _ => format!("{stem} {digits} {suffix}"),
+    })
 }
 
 /// 대표지번의 법정동 자리에 행정동을 쓴 지번주소. 행정동과 법정동이 같거나 법정리가 있으면 `None`.
@@ -713,6 +742,29 @@ mod tests {
 
     fn jamo_diff(a: &str, b: &str) -> usize {
         a.chars().zip(b.chars()).filter(|(x, y)| x != y).count()
+    }
+
+    #[test]
+    fn spaced_road_splits_before_or_after_the_number() {
+        assert_eq!(
+            spaced_road("세종대로23길", 0).as_deref(),
+            Some("세종대로 23길")
+        );
+        assert_eq!(
+            spaced_road("중성로32번길", 1).as_deref(),
+            Some("중성로32 번길")
+        );
+        assert_eq!(
+            spaced_road("중성로32번길", 2).as_deref(),
+            Some("중성로 32 번길")
+        );
+        assert_eq!(
+            spaced_road("솔매로31가길", 3).as_deref(),
+            Some("솔매로 31가길")
+        );
+        assert_eq!(spaced_road("세종대로", 0), None);
+        assert_eq!(spaced_road("가로수길", 0), None);
+        assert_eq!(spaced_road("3·15대로", 0), None);
     }
 
     #[test]
