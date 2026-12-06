@@ -144,6 +144,10 @@ pub fn sido_alias_readings(name: &str) -> &'static [&'static [Area<'static>]] {
 /// 옛 이름과 같은 시군구가 다른 시도에 지금도 있으므로, 검색은 그 이름의 시군구와 이 지역을 함께 본다.
 pub fn sigungu_alias_areas(name: &str) -> &'static [Area<'static>] {
     const INCHEON: &str = "인천광역시";
+    const GYEONGGI: &str = "경기도";
+    const GYEONGNAM: &str = "경상남도";
+    const CHUNGBUK: &str = "충청북도";
+    const CHUNGNAM: &str = "충청남도";
     match name {
         // 인천광역시 제물포구·영종구 및 검단구 설치 등에 관한 법률, 2026-07-01 시행.
         // 중구 내륙과 동구 → 제물포구, 중구 섬 지역 → 영종구, 서구 → 서해구·검단구.
@@ -152,8 +156,61 @@ pub fn sigungu_alias_areas(name: &str) -> &'static [Area<'static>] {
         "서구" => const { &[Area::part(INCHEON, &["서해구", "검단구"])] },
         // 인천광역시 남구 명칭 변경에 관한 법률 (법률 제15499호), 2018-07-01 시행.
         "남구" => const { &[Area::part(INCHEON, &["미추홀구"])] },
+
+        // 옛 시군구 통합·승격 명칭
+        "마산" | "마산시" => {
+            const {
+                &[Area::part(
+                    GYEONGNAM,
+                    &["창원시 마산합포구", "창원시 마산회원구"],
+                )]
+            }
+        }
+        "진해시" => const { &[Area::part(GYEONGNAM, &["창원시 진해구"])] },
+        "청원군" => {
+            const {
+                &[Area::part(
+                    CHUNGBUK,
+                    &[
+                        "청주시 상당구",
+                        "청주시 서원구",
+                        "청주시 흥덕구",
+                        "청주시 청원구",
+                    ],
+                )]
+            }
+        }
+        "여주군" => const { &[Area::part(GYEONGGI, &["여주시"])] },
+        "당진군" => const { &[Area::part(CHUNGNAM, &["당진시"])] },
+
+        // 널리 쓰는 구 접두 약칭·관용 지명 (법정동·시군구명과 겹치지 않는 이름만)
+        "일산" => {
+            const {
+                &[Area::part(
+                    GYEONGGI,
+                    &["고양시 일산동구", "고양시 일산서구"],
+                )]
+            }
+        }
+        "판교" => const { &[Area::part(GYEONGGI, &["성남시 분당구"])] },
+        "광교" => const { &[Area::part(GYEONGGI, &["수원시 영통구", "용인시 수지구"])] },
+        "송도" => const { &[Area::part(INCHEON, &["연수구"])] },
+        "청라" => const { &[Area::part(INCHEON, &["서해구", "서구"])] },
+        "위례" => {
+            const {
+                &[
+                    Area::part("서울특별시", &["송파구"]),
+                    Area::part(GYEONGGI, &["성남시 수정구", "하남시"]),
+                ]
+            }
+        }
         _ => &[],
     }
+}
+
+/// 시군구 별칭 가운데 옛 시군구명이 아닌 관용 지명·구 접두 약칭인지.
+pub fn is_common_place_alias(name: &str) -> bool {
+    matches!(name, "일산" | "판교" | "광교" | "송도" | "청라" | "위례")
 }
 
 #[cfg(test)]

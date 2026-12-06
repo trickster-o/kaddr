@@ -4,9 +4,10 @@ use crate::db::{AddressDb, AddressEntry};
 use crate::detail::{MAX_NAME_TOKENS, is_unit, name_key, same_name};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
 
-use super::confidence::{ConfidenceKey, SearchSignals};
+use super::confidence::{ConfidenceKey, Correction, SearchSignals};
 use super::region::{dong_kind, narrow_by_dong};
 use super::tokenize::{is_number, parse_level};
+use super::typo::{digits_match, jamo_edit_distance_within, one_jamo_apart, to_jamo, to_jamo_into};
 use super::{Code, Draft, MatchResult, Status, region_order};
 
 impl AddressDb {
@@ -170,6 +171,209 @@ impl AddressDb {
             || is_number(token)
             || is_unit(token)
     }
+
+    /// 정확한 건물명으로 찾지 못했을 때, 시군구(또는 단층제 시도·특정 동) 안에서
+    /// 건물명 1자모 오타(4글자 이상) 또는 부분·축약 일치(`정부청사` → `정부서울청사`,
+    /// `역삼동 강남파이낸스` → `강남파이낸스센터`)로 후보를 찾는다.
+    pub(super) fn search_name_fuzzy<'a>(
+        &'a self,
+        tokens: &[&str],
+        base_explanation: &[String],
+        base_signals: SearchSignals,
+    ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
+        let at = tokens.iter().position(|t| !self.is_address_word(t))?;
+        let mut end = at + 1;
+        while end < tokens.len() && end - at < MAX_NAME_TOKENS && !self.is_address_word(tokens[end])
+        {
+            end += 1;
+        }
+        let query_tokens = &tokens[at..end];
+        let query_key = name_key(&query_tokens.concat());
+        if !query_key.chars().any(char::is_alphabetic) {
+            return None;
+        }
+
+        let (roads, before): (Vec<&str>, Vec<&str>) = tokens[..at]
+            .iter()
+            .copied()
+            .partition(|t| self.has_name(t, ROAD) && !self.is_region_name(t));
+        let region = self.read_region(
+            &before,
+            |t| self.has_name(t, EUP_MYEON),
+            |t| self.has_name(t, PLACE | ADMIN),
+        );
+        let areas = self.area_syms_of(&region);
+        if areas.is_empty() {
+            return None;
+        }
+        let has_dong_or_emd = region.dong.is_some() || region.emd.is_some();
+        let min_chars = if has_dong_or_emd { 2 } else { 3 };
+        let q_chars = query_key.chars().count();
+        if q_chars < min_chars {
+            return None;
+        }
+
+        let token_keys: Vec<String> = query_tokens
+            .iter()
+            .map(|t| name_key(t))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let allow_typo = q_chars >= 4;
+        let qj = allow_typo.then(|| to_jamo(&query_key));
+
+        let index = self.index();
+        let typo = self.typo_index();
+        let mut typo_keys: Vec<&str> = Vec::new();
+        let mut partial_keys: Vec<&str> = Vec::new();
+        let mut jamo_buf = Vec::with_capacity(32);
+
+        for &area in &areas {
+            for bsym in typo.buildings_in_area(self, area) {
+                let cand_key = index.building_keys.get(bsym);
+                if allow_typo && digits_match(&query_key, cand_key) {
+                    let is_typo = one_jamo_apart(&query_key, cand_key)
+                        || qj.as_deref().is_some_and(|qj| {
+                            to_jamo_into(cand_key, &mut jamo_buf);
+                            jamo_edit_distance_within(qj, &jamo_buf, 1).is_some()
+                        });
+                    if is_typo {
+                        if !typo_keys.contains(&cand_key) {
+                            typo_keys.push(cand_key);
+                        }
+                        continue;
+                    }
+                }
+                if cand_key.len() > query_key.len()
+                    && building_partial_match(&query_key, &token_keys, cand_key)
+                    && !partial_keys.contains(&cand_key)
+                {
+                    partial_keys.push(cand_key);
+                }
+            }
+        }
+
+        let collect = |keys: &[&str]| -> Vec<(AddressEntry<'a>, usize)> {
+            let mut entries: Vec<(AddressEntry<'a>, usize)> = Vec::new();
+            for &key in keys {
+                let len_diff = key.len().abs_diff(query_key.len());
+                for &i in index.buildings_named(key) {
+                    let Some(e) = self.entry_at(i) else {
+                        continue;
+                    };
+                    if !region.matches(e.sido(), e.sigungu())
+                        || !region.emd_matches(e.emd_name(), e.sigungu())
+                        || (!roads.is_empty() && !roads.contains(&e.road_name()))
+                    {
+                        continue;
+                    }
+                    if let Some(dong) = region.dong {
+                        if dong_kind(&e, dong).is_none()
+                            && !region.dong_sigungus.contains(&e.sigungu())
+                        {
+                            continue;
+                        }
+                    }
+                    if !entries.iter().any(|(prev, _)| prev.cmp_mgmt_no(&e).is_eq()) {
+                        entries.push((e, len_diff));
+                    }
+                }
+            }
+            entries.sort_by(|(a, da), (b, db)| da.cmp(db).then_with(|| region_order(a, b)));
+            entries
+        };
+
+        let (matched_entries, is_typo) = {
+            let t = collect(&typo_keys);
+            if !t.is_empty() {
+                (t, true)
+            } else {
+                let p = collect(&partial_keys);
+                if p.is_empty() {
+                    return None;
+                }
+                (p, false)
+            }
+        };
+
+        let mut found: Vec<AddressEntry<'a>> =
+            matched_entries.into_iter().map(|(e, _)| e).collect();
+        let mut explanation = base_explanation.to_vec();
+        let written = query_tokens.join(" ");
+        explanation.push(if is_typo {
+            format!("건물명 오타로 보고 고쳐 찾음: {written}")
+        } else {
+            format!("건물명 부분 일치로 찾음: {written}")
+        });
+        if !roads.is_empty() {
+            explanation.push(format!("도로명: {}", roads.join(", ")));
+        }
+        region.explain(
+            "읍면",
+            |name| found.iter().any(|e| e.sigungu() == name),
+            &mut explanation,
+        );
+        let used_admin = region.dong.is_some_and(|dong| {
+            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation)
+        });
+        region.explain_old_sigungu(&found, &mut explanation);
+        let signals = SearchSignals {
+            region_depth: region.depth(),
+            correction: Correction::OneJamo,
+            alias_or_admin: base_signals.alias_or_admin || region.used_alias(&found) || used_admin,
+            split_or_joined: base_signals.split_or_joined,
+            ..SearchSignals::default()
+        };
+        let mut draft = Draft::new(
+            found,
+            explanation,
+            &tokens[end..],
+            Code::BuildingName,
+            || {
+                (
+                    Code::NotInRegion,
+                    "건물명은 있지만 적은 지역에 없습니다".to_owned(),
+                )
+            },
+            |n| format!("비슷한 건물명이 {n}곳에 있습니다"),
+        );
+        draft.signals = signals;
+        Some(draft.finish_with_key())
+    }
+}
+
+/// 건물명 부분·축약 일치:
+/// - 직접 포함 (`주공` in `주공아파트`, `서울청사` in `정부서울청사`)
+/// - 여러 낱말 순서 포함 (`정부`, `청사` in `정부서울청사`)
+/// - 4글자 이상 앞 2글자 + 뒤 2글자 축약 (`정부청사` → `정부...청사`)
+fn building_partial_match(query_key: &str, token_keys: &[String], cand_key: &str) -> bool {
+    if cand_key.contains(query_key) {
+        return true;
+    }
+    if token_keys.len() >= 2 && token_keys.iter().all(|t| t.chars().count() >= 2) {
+        let mut rest = cand_key;
+        let mut all_in_order = true;
+        for tok in token_keys {
+            match rest.find(tok.as_str()) {
+                Some(pos) => rest = &rest[pos + tok.len()..],
+                None => {
+                    all_in_order = false;
+                    break;
+                }
+            }
+        }
+        if all_in_order {
+            return true;
+        }
+    }
+    let chars: Vec<char> = query_key.chars().collect();
+    if chars.len() >= 4 && chars.iter().all(|c| ('가'..='힣').contains(c)) {
+        let prefix: String = chars[..2].iter().collect();
+        let suffix: String = chars[chars.len() - 2..].iter().collect();
+        if cand_key.starts_with(&prefix) && cand_key.ends_with(&suffix) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `groups`의 어느 묶음에 이름(`name`)이 그대로 적혀 있는지. 띄어 쓴 이름은 이어지는 토큰으로 맞춘다.

@@ -350,7 +350,7 @@ impl AddressDb {
     }
 
     /// 적은 지역(`Region`)에서 시군구(또는 단층제 시도) 이름 번호를 모은다.
-    fn area_syms_of(&self, region: &Region<'_>) -> Vec<Sym> {
+    pub(super) fn area_syms_of(&self, region: &Region<'_>) -> Vec<Sym> {
         let mut syms = Vec::new();
         let push_name = |syms: &mut Vec<Sym>, name: &str| {
             if let Some(sym) = self.names.lookup(name) {
@@ -710,7 +710,7 @@ impl AddressDb {
     }
 }
 
-fn has_jibun_number_after(tokens: &[&str], at: usize) -> bool {
+pub(super) fn has_jibun_number_after(tokens: &[&str], at: usize) -> bool {
     let Some(&next) = tokens.get(at + 1) else {
         return false;
     };
@@ -737,7 +737,7 @@ fn hangul_count(s: &str) -> usize {
     s.chars().filter(|&c| syllable(c).is_some()).count()
 }
 
-fn digits_match(a: &str, b: &str) -> bool {
+pub(super) fn digits_match(a: &str, b: &str) -> bool {
     a.bytes()
         .filter(u8::is_ascii_digit)
         .eq(b.bytes().filter(u8::is_ascii_digit))
@@ -778,13 +778,13 @@ fn omitted_suffix_candidates(written: &str) -> Vec<String> {
 /// 문자열을 두벌식 기준 정준 자모 열로 분해한다.
 /// 초성과 종성에 같은 자음 번호를 써서 받침 밀림(`테헤란로` ↔ `테헤라노`)을 거리 1로 계산하고,
 /// 겹모음·겹받침과 단독 호환 자모(`중부대ㄹ`)도 같은 번호로 풀어낸다.
-fn to_jamo(s: &str) -> Vec<u32> {
+pub(super) fn to_jamo(s: &str) -> Vec<u32> {
     let mut out = Vec::with_capacity(s.len());
     to_jamo_into(s, &mut out);
     out
 }
 
-fn to_jamo_into(s: &str, out: &mut Vec<u32>) {
+pub(super) fn to_jamo_into(s: &str, out: &mut Vec<u32>) {
     // 중성 21종 → 기본 모음 ID (20..=33). 겹모음 7종은 두 타건으로 분해한다.
     const VOWELS: [&[u32]; 21] = [
         &[20],     // ㅏ
@@ -891,7 +891,7 @@ fn to_jamo_into(s: &str, out: &mut Vec<u32>) {
 }
 
 /// Optimal String Alignment (Damerau-Levenshtein) 거리가 `max_dist` 이하이면 그 거리를 돌려준다.
-fn jamo_edit_distance_within(a: &[u32], b: &[u32], max_dist: usize) -> Option<usize> {
+pub(super) fn jamo_edit_distance_within(a: &[u32], b: &[u32], max_dist: usize) -> Option<usize> {
     let m = a.len();
     let n = b.len();
     if m.abs_diff(n) > max_dist {
@@ -988,7 +988,7 @@ fn one_hangul_deleted(shorter: &str, longer: &str) -> bool {
 }
 
 /// 한 글자에서만 다르고, 그 글자는 둘 다 한글 음절이며 초성·중성·종성 가운데 하나만 다른지.
-fn one_jamo_apart(a: &str, b: &str) -> bool {
+pub(super) fn one_jamo_apart(a: &str, b: &str) -> bool {
     jamo_apart(a, b, 1)
 }
 

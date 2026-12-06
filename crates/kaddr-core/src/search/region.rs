@@ -1,6 +1,6 @@
 //! 도로명·지번·건물명 앞에 적힌 지역(시도·시군구·읍면동) 해석과 후보 필터링.
 
-use crate::alias::{Area, sido_alias_readings, sigungu_alias_areas};
+use crate::alias::{Area, is_common_place_alias, sido_alias_readings, sigungu_alias_areas};
 use crate::db::{AddressDb, AddressEntry};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, SIDO, SIGUNGU};
 use crate::model::EmdKind;
@@ -29,6 +29,8 @@ pub(super) struct Region<'t> {
     pub emd_sigungus: Vec<&'t str>,
     pub dong_sigungus: Vec<&'t str>,
     pub unknown: Vec<&'t str>,
+    /// 시도 편입으로 시도를 고쳐 읽은 경우(예: `경상북도 군위군` → `대구광역시 군위군`)
+    pub transferred_sido: Option<(&'static str, &'static str, &'static str)>,
 }
 
 impl<'t> Region<'t> {
@@ -157,6 +159,7 @@ impl<'t> Region<'t> {
     /// 시도·시군구 약칭이나 옛 명칭을 통해 읽었는지(신뢰도 신호용).
     pub fn used_alias(&self, found: &[AddressEntry<'_>]) -> bool {
         if self.area_alias.is_some()
+            || self.transferred_sido.is_some()
             || !self.emd_sigungus.is_empty()
             || !self.dong_sigungus.is_empty()
         {
@@ -173,8 +176,18 @@ impl<'t> Region<'t> {
         false
     }
 
-    /// 옛 시군구명으로 찾은 후보가 있으면 설명에 남긴다.
+    /// 옛 시군구명이나 편입된 행정구역으로 찾은 후보가 있으면 설명에 남긴다.
     pub fn explain_old_sigungu(&self, found: &[AddressEntry<'_>], explanation: &mut Vec<String>) {
+        if let Some((from_sido, to_sido, sigungu)) = self.transferred_sido {
+            if found
+                .iter()
+                .any(|e| e.sido() == to_sido && e.sigungu() == sigungu)
+            {
+                explanation.push(format!(
+                    "행정구역 변경으로 봄: {from_sido} {sigungu} → {to_sido} {sigungu}"
+                ));
+            }
+        }
         let Some(name) = self.sigungu.as_deref() else {
             return;
         };
@@ -184,10 +197,12 @@ impl<'t> Region<'t> {
                 .any(|e| e.sigungu() != name && area.contains(e.sido(), e.sigungu()))
         });
         if !via_alias.is_empty() {
-            explanation.push(format!(
-                "옛 시군구명으로 봄: {name} → {}",
-                via_alias.join(", ")
-            ));
+            let label = if is_common_place_alias(name) {
+                "관용 지명으로 봄"
+            } else {
+                "옛 시군구명으로 봄"
+            };
+            explanation.push(format!("{label}: {name} → {}", via_alias.join(", ")));
         }
     }
 }
@@ -251,7 +266,30 @@ impl AddressDb {
             }
             i += 1;
         }
+        // 경상북도 군위군 → 대구광역시 군위군 (2023-07-01 편입). 적재된 DB에 대구광역시 군위군이
+        // 있고 경상북도 군위군이 없을 때만 전환한다.
+        if region.sigungus.contains(&"군위군")
+            && region
+                .areas
+                .as_deref()
+                .is_some_and(|areas| areas == [Area::whole("경상북도")])
+            && self.has_sido_sigungu("대구광역시", "군위군")
+            && !self.has_sido_sigungu("경상북도", "군위군")
+        {
+            region.areas = Some(vec![Area::whole("대구광역시")]);
+            region.transferred_sido = Some(("경상북도", "대구광역시", "군위군"));
+        }
         region
+    }
+
+    fn has_sido_sigungu(&self, sido: &str, sigungu: &str) -> bool {
+        let (Some(sido_sym), Some(sg_sym)) = (self.names.lookup(sido), self.names.lookup(sigungu))
+        else {
+            return false;
+        };
+        self.roads
+            .iter()
+            .any(|r| r.sido == sido_sym && r.sigungu == sg_sym)
     }
 
     /// `name`이 가리키는 시군구명 (이름순). 시군구를 가리키는 이름이 아니면 비어 있다.

@@ -205,6 +205,91 @@ impl AddressDb {
         draft.signals = signals;
         draft
     }
+
+    /// 본번만 적은 도로명주소(`○○로 54`)가 없고 시군구 이상 지역이 적혀 있을 때,
+    /// 같은 도로·지역에 부번이 붙은 건물(`54-1`, `54-7` 등)이 있으면 `모호` 후보로 제시한다.
+    /// 부번 생략 입력을 함부로 확정하지 않도록 후보가 1곳이어도 `force_ambiguous`로 둔다.
+    pub(super) fn search_road_sub_numbers<'a, 'r>(
+        &'a self,
+        road: &RoadPart<'_>,
+        tokens: &'r [&'r str],
+        base_explanation: &[String],
+    ) -> Option<Draft<'a, 'r>> {
+        if road.sub_no != 0 || road.beonji {
+            return None;
+        }
+        let region = self.read_region(
+            &tokens[..road.at],
+            |t| self.has_name(t, EUP_MYEON),
+            |t| self.has_name(t, PLACE | ADMIN),
+        );
+        let has_sigungu = region.sigungu.is_some() || region.emd.is_some();
+        let single_tier_sido = region
+            .areas
+            .as_deref()
+            .is_some_and(|areas| !areas.is_empty());
+        if !has_sigungu && !single_tier_sido {
+            return None;
+        }
+        let mut found: Vec<AddressEntry<'a>> = self
+            .on_road(road.road)
+            .filter(|e| {
+                e.main_no() == road.main_no
+                    && e.sub_no() > 0
+                    && e.level() == road.level
+                    && region.matches(e.sido(), e.sigungu())
+                    && region.emd_matches(e.emd_name(), e.sigungu())
+                    && (has_sigungu || e.sigungu().is_empty())
+            })
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        let mut explanation = base_explanation.to_vec();
+        explanation.push(format!("도로명: {}", road.road));
+        if road.level != BuildingLevel::Ground {
+            explanation.push(format!("건물 위치: {}", road.level.label()));
+        }
+        explanation.push(format!(
+            "건물번호 '{}'가 없어 부번이 붙은 건물을 후보로 찾음",
+            road.main_no
+        ));
+        region.explain(
+            "읍면",
+            |name| found.iter().any(|e| e.sigungu() == name),
+            &mut explanation,
+        );
+        let used_admin = region.dong.is_some_and(|dong| {
+            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation)
+        });
+        found.sort_by(|a, b| a.sub_no().cmp(&b.sub_no()).then_with(|| region_order(a, b)));
+        region.explain_old_sigungu(&found, &mut explanation);
+        let n = found.len();
+        let mut draft = Draft::new(
+            found,
+            explanation,
+            &tokens[road.next..],
+            Code::Road,
+            || {
+                (
+                    Code::NoSuchNumber,
+                    "도로명은 있지만 그 건물번호가 없습니다".to_owned(),
+                )
+            },
+            |k| format!("부번이 생략된 것 같아 부번이 붙은 후보 {k}곳을 보여 줍니다"),
+        );
+        draft.force_ambiguous = true;
+        if n == 1 {
+            draft.ambiguous_reason =
+                Some("부번이 생략된 것 같아 부번이 붙은 후보 1곳을 보여 줍니다".to_owned());
+        }
+        draft.signals = SearchSignals {
+            region_depth: region.depth(),
+            alias_or_admin: region.used_alias(&draft.found) || used_admin,
+            ..SearchSignals::default()
+        };
+        Some(draft)
+    }
 }
 
 /// 토큰 `at` 뒤에 적힌 건물번호. 사이의 `지하`·`지상`과 뒤의 `번지`도 읽는다.

@@ -307,7 +307,7 @@ impl AddressDb {
         let (res, key) = self.search_tokens(&tokens, &references, &explanation, base_signals);
         if matches!(
             res.code,
-            Code::UnknownRoad | Code::MissingRegion | Code::MultipleRegions
+            Code::UnknownRoad | Code::MissingRegion | Code::MultipleRegions | Code::RegionOnly
         ) {
             let fixes = self.fix_region_tokens(&tokens);
             if !fixes.is_empty() {
@@ -362,6 +362,10 @@ impl AddressDb {
                     &draft.explanation[..base_len],
                 ) {
                     draft = branch;
+                } else if let Some(sub_draft) =
+                    self.search_road_sub_numbers(&road, tokens, &draft.explanation[..base_len])
+                {
+                    draft = sub_draft;
                 }
             }
             draft.signals.split_or_joined |= base_signals.split_or_joined;
@@ -371,8 +375,15 @@ impl AddressDb {
             }
             return draft.finish_with_key();
         }
-        // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
+        // 도로명·건물번호가 없으면 지번, 한자 없는 동명 법정리, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
         if let Some(mut by_jibun) = self.search_jibun(tokens, references, &mut explanation) {
+            if by_jibun.status() == Status::NotFound {
+                if let Some(hanja_draft) =
+                    self.search_jibun_without_hanja(tokens, references, base_explanation)
+                {
+                    by_jibun = hanja_draft;
+                }
+            }
             by_jibun.signals.split_or_joined |= base_signals.split_or_joined;
             by_jibun.signals.alias_or_admin |= base_signals.alias_or_admin;
             if by_jibun.signals.correction == Correction::None {
@@ -381,7 +392,23 @@ impl AddressDb {
             return by_jibun.finish_with_key();
         }
         explanation.truncate(base_len);
+        if let Some(mut by_hanja) =
+            self.search_jibun_without_hanja(tokens, references, base_explanation)
+        {
+            by_hanja.signals.split_or_joined |= base_signals.split_or_joined;
+            by_hanja.signals.alias_or_admin |= base_signals.alias_or_admin;
+            if by_hanja.signals.correction == Correction::None {
+                by_hanja.signals.correction = base_signals.correction;
+            }
+            return by_hanja.finish_with_key();
+        }
         if let Some(by_name) = self.search_name(tokens, &explanation, base_signals) {
+            if by_name.0.status != Status::NotFound {
+                return by_name;
+            }
+            if let Some(fuzzy) = self.search_name_fuzzy(tokens, &explanation, base_signals) {
+                return fuzzy;
+            }
             return by_name;
         }
         let (code, reason) = self.why_unread(tokens);
@@ -538,7 +565,97 @@ impl AddressDb {
                 }
             }
         }
+        // 정확한 건물명으로 찾지 못했고 지역 뒤에 주소 낱말이 아닌 글자가 있으면
+        // 지역 한정 건물명 오타·부분 일치로 찾는다.
+        if matches!(code, Code::RegionOnly | Code::MissingNumber) {
+            if let Some(fuzzy) = self.search_name_fuzzy(tokens, &explanation, base_signals) {
+                return fuzzy;
+            }
+        }
         (not_found(explanation, code, reason), None)
+    }
+
+    /// 한자 없이 적은 동명 법정리(`평사리 30-2`)를 주소DB의 한자 구별 법정리(`평사리(坪沙)`, `평사리(平沙)`)
+    /// 모두에서 찾아 합친다. 한쪽에만 그 지번이 있으면 확정, 여럿이면 모호로 돌려준다.
+    fn search_jibun_without_hanja<'a, 'r>(
+        &'a self,
+        tokens: &'r [&'r str],
+        references: &[&str],
+        base_explanation: &[String],
+    ) -> Option<Draft<'a, 'r>>
+    where
+        'a: 'r,
+    {
+        for at in 0..tokens.len() {
+            let token = tokens[at];
+            if !token.ends_with('리') || !typo::has_jibun_number_after(tokens, at) {
+                continue;
+            }
+            let variants: Vec<&'a str> = self
+                .typo_index()
+                .hanja_places_for(token)
+                .map(|sym| self.names.get(sym))
+                .collect();
+            if variants.is_empty() {
+                continue;
+            }
+            let mut matched_names: Vec<&'a str> = Vec::new();
+            let mut found: Vec<AddressEntry<'a>> = Vec::new();
+            let mut rest_len = 0usize;
+            let mut region_depth = confidence::RegionDepth::None;
+            let mut alias_or_admin = false;
+            let mut trial = tokens.to_vec();
+            for &variant in &variants {
+                trial[at] = variant;
+                if let Some(d) = self.search_jibun(&trial, references, &mut Vec::new()) {
+                    if !d.found.is_empty() {
+                        matched_names.push(variant);
+                        region_depth = d.signals.region_depth;
+                        alias_or_admin |= d.signals.alias_or_admin;
+                        rest_len = d.rest.len();
+                        for entry in d.found {
+                            if !found
+                                .iter()
+                                .any(|e: &AddressEntry<'_>| e.cmp_mgmt_no(&entry).is_eq())
+                            {
+                                found.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            found.sort_by(region_order);
+            let mut explanation = base_explanation.to_vec();
+            explanation.push(format!(
+                "한자 없이 적은 동명 법정리에서 찾음: {token} → {}",
+                matched_names.join(", ")
+            ));
+            let rest = &tokens[tokens.len().saturating_sub(rest_len)..];
+            let mut draft = Draft::new(
+                found,
+                explanation,
+                rest,
+                Code::Jibun,
+                || {
+                    (
+                        Code::NoSuchNumber,
+                        "동·리 이름은 있지만 그 지번이 없습니다".to_owned(),
+                    )
+                },
+                |n| format!("한자 없는 동명 법정리에 후보가 {n}곳 있습니다"),
+            );
+            draft.signals = SearchSignals {
+                region_depth,
+                alias_or_admin,
+                dual_reading: matched_names.len() > 1,
+                ..SearchSignals::default()
+            };
+            return Some(draft);
+        }
+        None
     }
 
     /// 띄어 쓴 도로명에 오타나 `번길`·`길` 혼동이 있는 경우(`세종대러 23길 5`, `사직로 8번길 5`,
@@ -1081,6 +1198,8 @@ pub(super) struct Draft<'a, 'r> {
     pub not_found: Option<(Code, String)>,
     /// 후보가 여럿일 때의 이유. 후보가 여럿일 때만 채운다.
     pub ambiguous_reason: Option<String>,
+    /// 후보가 1곳이어도 확정하지 않고 모호(`MultipleBuildings`)로 둘지 (부번 생략 등)
+    pub force_ambiguous: bool,
     /// 신뢰도 보정용 검색 신호
     pub signals: SearchSignals,
 }
@@ -1104,6 +1223,7 @@ impl<'a, 'r> Draft<'a, 'r> {
             matched,
             not_found,
             ambiguous_reason,
+            force_ambiguous: false,
             signals: SearchSignals::default(),
         }
     }
@@ -1111,7 +1231,7 @@ impl<'a, 'r> Draft<'a, 'r> {
     pub fn status(&self) -> Status {
         match self.found.len() {
             0 => Status::NotFound,
-            1 => Status::Confirmed,
+            1 if !self.force_ambiguous => Status::Confirmed,
             _ => Status::Ambiguous,
         }
     }
@@ -1131,6 +1251,7 @@ impl<'a, 'r> Draft<'a, 'r> {
             matched,
             not_found,
             ambiguous_reason,
+            force_ambiguous,
             signals,
         } = self;
         let total = found.len();
@@ -1143,6 +1264,7 @@ impl<'a, 'r> Draft<'a, 'r> {
                 });
                 (code, Some(reason))
             }
+            [_] if force_ambiguous => (Code::MultipleBuildings, ambiguous_reason),
             [_] => (matched, None),
             // 잘라 내기 전의 후보 전체로 가린다.
             many => (ambiguous_code(many), ambiguous_reason),
@@ -1161,7 +1283,7 @@ impl<'a, 'r> Draft<'a, 'r> {
         let key = OutcomeCode::from_code(code).map(|outcome| ConfidenceKey {
             code: outcome,
             source: MatchSource::from_matched(matched),
-            cand_bin: CandBin::from_total(total),
+            cand_bin: CandBin::from_total(if force_ambiguous { total.max(2) } else { total }),
             correction: signals.correction,
             narrowed_by_name: signals.narrowed_by_name,
             dual_reading: signals.dual_reading,

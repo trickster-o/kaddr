@@ -11,6 +11,7 @@
 //! - 건물명 → 주소: 시군구 건물명과 건축물대장 건물명의 비교 키(`detail::name_key`)로 찾는다. 키도 따로 풀에 둔다.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::db::AddressDb;
 use crate::model::EmdKind;
@@ -88,6 +89,11 @@ pub(crate) struct TypoIndex {
     roads_by_area: Vec<(Sym, Sym)>,
     /// 지역(시군구, 단층제 시도는 시도)별 법정동·법정리·행정동: (지역 번호, 장소 번호). 정렬·중복 제거됨.
     places_by_area: Vec<(Sym, Sym)>,
+    /// 지역(시군구, 단층제 시도는 시도)별 건물명 키: (지역 번호, `building_keys` 번호).
+    /// 전국 건물명 키가 많아 건물명 유사 검색을 처음 쓸 때 만든다.
+    buildings_by_area: OnceLock<Vec<(Sym, Sym)>>,
+    /// 한자로 구별된 법정리 이름: (괄호 앞 이름, 전체 이름 번호). 이름 순.
+    hanja_places: Vec<(String, Sym)>,
     /// 주소DB에 있는 공식 시도명 번호 목록.
     sidos: Vec<Sym>,
 }
@@ -128,11 +134,17 @@ impl TypoIndex {
         roads_by_area.shrink_to_fit();
 
         let mut places_by_area = Vec::with_capacity(db.jibun_places.len() * 2);
+        let mut hanja_places = Vec::new();
         for jp in &db.jibun_places {
             let area = area_of(jp.sido, jp.sigungu);
             let name = jp.name();
             if index.kinds_of(name) & PLACE != 0 {
                 places_by_area.push((area, name));
+                if let Some((base, _)) = db.names.get(name).split_once('(') {
+                    if !base.is_empty() {
+                        hanja_places.push((base.to_owned(), name));
+                    }
+                }
             }
             if jp.legal_emd != EMPTY
                 && jp.legal_emd != name
@@ -164,11 +176,17 @@ impl TypoIndex {
         places_by_area.dedup();
         places_by_area.shrink_to_fit();
 
+        hanja_places.sort_unstable();
+        hanja_places.dedup();
+        hanja_places.shrink_to_fit();
+
         TypoIndex {
             by_key,
             by_deleted,
             roads_by_area,
             places_by_area,
+            buildings_by_area: OnceLock::new(),
+            hanja_places,
             sidos,
         }
     }
@@ -194,6 +212,25 @@ impl TypoIndex {
         lookup_pair(&self.places_by_area, area)
     }
 
+    /// 지정한 지역(시군구 또는 단층제 시도)에 속한 건물명 키(`building_keys`) 번호 목록.
+    pub fn buildings_in_area(&self, db: &AddressDb, area: Sym) -> impl Iterator<Item = Sym> + '_ {
+        let table = self
+            .buildings_by_area
+            .get_or_init(|| build_buildings_by_area(db));
+        lookup_pair(table, area)
+    }
+
+    /// 괄호 앞 이름이 `base`인 한자 구별 법정리 이름 번호 목록 (`평사리` → `평사리(坪沙)`, `평사리(平沙)`).
+    pub fn hanja_places_for<'a>(&'a self, base: &'a str) -> impl Iterator<Item = Sym> + 'a {
+        let start = self
+            .hanja_places
+            .partition_point(|(k, _)| k.as_str() < base);
+        self.hanja_places[start..]
+            .iter()
+            .take_while(move |(k, _)| k == base)
+            .map(|&(_, sym)| sym)
+    }
+
     /// 지정한 동·리 이름이 속한 지역 번호 목록.
     pub fn areas_of_place(&self, place: Sym) -> Vec<Sym> {
         let mut out = Vec::new();
@@ -209,6 +246,32 @@ impl TypoIndex {
     pub fn sidos(&self) -> &[Sym] {
         &self.sidos
     }
+}
+
+fn build_buildings_by_area(db: &AddressDb) -> Vec<(Sym, Sym)> {
+    let index = db.index();
+    let area_of = |sido: Sym, sigungu: Sym| if sigungu != EMPTY { sigungu } else { sido };
+    let mut buildings_by_area = Vec::with_capacity(index.building_keys.len());
+    for bsym in 1..crate::db::to_u32(index.building_keys.len()) {
+        let r = range(&index.building_start, bsym);
+        let mut prev_area = NONE;
+        for &addr_i in &index.by_building[r] {
+            let road_i = index.road_of[addr_i as usize];
+            if road_i == NONE {
+                continue;
+            }
+            let road = &db.roads[road_i as usize];
+            let area = area_of(road.sido, road.sigungu);
+            if area != prev_area {
+                buildings_by_area.push((area, bsym));
+                prev_area = area;
+            }
+        }
+    }
+    buildings_by_area.sort_unstable();
+    buildings_by_area.dedup();
+    buildings_by_area.shrink_to_fit();
+    buildings_by_area
 }
 
 fn lookup_pair(table: &[(Sym, Sym)], key: Sym) -> impl Iterator<Item = Sym> + '_ {
