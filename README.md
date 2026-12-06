@@ -19,7 +19,7 @@
 저장소에 포함된 가상 fixture 데이터로 바로 실행해 볼 수 있습니다.
 
 ```console
-$ cargo run -- lookup crates/kaddr-core/tests/fixtures/sample --road 가나다로 --number 15-3
+$ cargo run -p kaddr -- lookup crates/kaddr-core/tests/fixtures/sample --road 가나다로 --number 15-3
 도로명주소  서울특별시 가상구 가나다로 15-3 (가상동, 가상파크)
 지번주소    서울특별시 가상구 가상동 130
 우편번호    09902
