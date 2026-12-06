@@ -28,6 +28,7 @@ fn generates_each_applicable_variant() {
     assert_eq!(count("jibun"), 6);
     assert_eq!(count("typo"), 6);
     assert_eq!(count("typo_glued"), 6);
+    assert_eq!(count("typo_glued_all"), 6);
     assert_eq!(count("typo_missing"), 6);
     assert_eq!(count("typo_extra"), 6);
     assert_eq!(count("typo_two_jamo"), 6);
@@ -135,6 +136,7 @@ fn baseline_scores() {
     for kind in [
         "typo",
         "typo_glued",
+        "typo_glued_all",
         "typo_missing",
         "typo_extra",
         "typo_two_jamo",

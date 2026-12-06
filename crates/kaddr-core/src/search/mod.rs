@@ -5,7 +5,7 @@
 //!
 //! 주요 처리 범위:
 //! - 공백·쉼표 구분 및 괄호 참고항목 무시
-//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7`, 도로명 오타 `세종대러209`·`세대로209`·`마바사갈지하7` 포함)
+//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7`, 도로명 오타 `세종대러209`·`종로구세종대러209`·`서울특별시종로구세종대러209`·`세대로209`·`마바사갈지하7` 포함)
 //! - 시도·시군구·읍면동까지 붙여 쓴 입력 분리(`서울특별시종로구세종대로209`)
 //! - 시도 약칭 및 행정구역 개편 옛 명칭 매핑(`alias` 모듈)
 //! - 시군구 약칭과 일반구가 있는 시의 시·구 이름(`종로`, `수원 팔달구`, `분당구`)
@@ -19,7 +19,7 @@
 //! - 띄어 쓴 도로명(`세종대로 23길`, `중성로32 번길`, `중성로 32 번길`). 이어 붙인 이름이 DB에 있을 때만 잇는다
 //! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`, 한 글자 빠짐·겹침(`세대로`, `세종대대로`), 한 글자 안 자모 둘(`세전대로`, 시군구 이상 지역이 있을 때) (`typo` 모듈)
 //!
-//! 아직 처리하지 않는 입력: 두 음절 이상에서 각각 틀린 오타, 시도부터 모두 붙여 쓴 도로명 오타.
+//! 아직 처리하지 않는 입력: 두 음절 이상에서 각각 틀린 오타.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 mod building;
@@ -352,8 +352,8 @@ impl AddressDb {
         .finish()
     }
 
-    /// 붙여 쓴 토큰(`세종대러209`, `별빛러8길5`, `마바사갈지하7`)을 나눠 도로명 오타 후보를 찾는다.
-    /// 고칠 도로명이 나올 때만 `tokens`와 `explanation`을 갱신한다.
+    /// 붙여 쓴 토큰(`세종대러209`, `별빛러8길5`, `마바사갈지하7`, `서울특별시종로구세종대러209`)을 나눠
+    /// 도로명 오타 후보를 찾는다. 고칠 도로명이 나올 때만 `tokens`와 `explanation`을 갱신한다.
     fn glued_typo_roads<'a>(
         &'a self,
         tokens: &mut Vec<&str>,
@@ -368,17 +368,102 @@ impl AddressDb {
             let Some(parts) = glued_typo_parts(token) else {
                 continue;
             };
-            let mut expanded = Vec::with_capacity(tokens.len() + parts.len() - 1);
-            expanded.extend_from_slice(&tokens[..at]);
-            expanded.extend_from_slice(&parts);
-            expanded.extend_from_slice(&tokens[at + 1..]);
+            let expanded = replace_token(tokens, at, &parts);
             if let Some(typo) = self.typo_roads_at(&expanded, at, references) {
                 explanation.push(format!("붙여 쓴 부분 나눔: {token} → {}", parts.join(" ")));
                 *tokens = expanded;
                 return Some(typo);
             }
         }
+        // 지역 이름까지 붙여 쓴 오타(`종로구세종대러209`, `서울특별시종로구세종대러209`)는 앞에서부터
+        // 지역 이름을 하나 이상 떼어 내고 남은 부분으로 오타 후보를 찾는다.
+        for at in 0..tokens.len() {
+            let token = tokens[at];
+            if self.names.lookup(token).is_some() {
+                continue;
+            }
+            if let Some((parts, typo)) = self.glued_region_typo_at(tokens, at, references) {
+                let expanded = replace_token(tokens, at, &parts);
+                explanation.push(format!("붙여 쓴 부분 나눔: {token} → {}", parts.join(" ")));
+                *tokens = expanded;
+                return Some(typo);
+            }
+        }
         None
+    }
+
+    fn glued_region_typo_at<'a, 't>(
+        &'a self,
+        tokens: &[&'t str],
+        at: usize,
+        references: &[&str],
+    ) -> Option<(Vec<&'t str>, typo::TypoRoads<'a>)> {
+        struct Ctx<'a, 't, 'r> {
+            db: &'a AddressDb,
+            tokens: &'r [&'t str],
+            at: usize,
+            after_numbered: bool,
+            references: &'r [&'r str],
+        }
+        fn dfs<'a, 't>(
+            ctx: &Ctx<'a, 't, '_>,
+            from: usize,
+            regions: &mut Vec<&'t str>,
+            failed: &mut [bool],
+        ) -> Option<(Vec<&'t str>, typo::TypoRoads<'a>)> {
+            if failed[from] {
+                return None;
+            }
+            let token = ctx.tokens[ctx.at];
+            let rest = &token[from..];
+            // 지역을 하나 이상 떼어 냈으면 먼저 남은 부분 전체를 오타 도로명으로 시험한다
+            // (도로명 앞부분이 지역 이름과 같아도 잘려 나가지 않도록).
+            if !regions.is_empty() && !rest.is_empty() {
+                let tail = glued_typo_parts(rest).or_else(|| {
+                    (ctx.after_numbered && rest.chars().any(|c| ('가'..='힣').contains(&c)))
+                        .then(|| vec![rest])
+                });
+                if let Some(tail) = tail {
+                    let road_at = ctx.at + regions.len();
+                    let mut parts = Vec::with_capacity(regions.len() + tail.len());
+                    parts.extend_from_slice(regions);
+                    parts.extend_from_slice(&tail);
+                    let expanded = replace_token(ctx.tokens, ctx.at, &parts);
+                    if let Some(typo) = ctx.db.typo_roads_at(&expanded, road_at, ctx.references) {
+                        return Some((parts, typo));
+                    }
+                }
+            }
+            for (i, c) in rest.char_indices().rev() {
+                // 한 글자 조각은 지역 이름으로 자르지 않는다.
+                if i == 0 {
+                    break;
+                }
+                let end = from + i + c.len_utf8();
+                let piece = &token[from..end];
+                if !ctx.db.is_region_name(piece) {
+                    continue;
+                }
+                regions.push(piece);
+                if let Some(found) = dfs(ctx, end, regions, failed) {
+                    return Some(found);
+                }
+                regions.pop();
+            }
+            failed[from] = true;
+            None
+        }
+
+        let ctx = Ctx {
+            db: self,
+            tokens,
+            at,
+            after_numbered: road::numbered_after(tokens, at).is_some(),
+            references,
+        };
+        let mut regions = Vec::new();
+        let mut failed = vec![false; tokens[at].len() + 1];
+        dfs(&ctx, 0, &mut regions, &mut failed)
     }
 
     /// 도로명·건물번호로 찾는다. 같은 입력을 지번으로도 읽을 수 있으면 지번으로도 찾아 맞춰 본다.
@@ -544,6 +629,15 @@ impl AddressDb {
         let reason = "주소로 읽을 수 있는 부분이 없습니다";
         (Code::NotAddress, reason.to_owned())
     }
+}
+
+/// `tokens[at]`을 `parts`로 바꾼 새 토큰 목록.
+fn replace_token<'t>(tokens: &[&'t str], at: usize, parts: &[&'t str]) -> Vec<&'t str> {
+    let mut expanded = Vec::with_capacity(tokens.len() + parts.len() - 1);
+    expanded.extend_from_slice(&tokens[..at]);
+    expanded.extend_from_slice(parts);
+    expanded.extend_from_slice(&tokens[at + 1..]);
+    expanded
 }
 
 /// 후보 정렬 기준: 시도, 시군구, 관리번호.

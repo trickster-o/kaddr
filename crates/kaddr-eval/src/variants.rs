@@ -58,6 +58,8 @@ pub enum Kind {
     Typo,
     /// 도로명의 한 글자에서 모음 하나가 틀리고 건물번호와 붙여 씀 (세종대러209)
     TypoGlued,
+    /// 도로명의 한 글자에서 모음 하나가 틀리고 시도부터 모두 붙여 씀 (서울특별시종로구세종대러209)
+    TypoGluedAll,
     /// 도로명에서 끝 글자가 아닌 한글 한 글자가 빠짐 (세대로 209)
     TypoMissing,
     /// 도로명에서 끝 글자가 아닌 한글 한 글자가 겹침 (세종대대로 209)
@@ -92,7 +94,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 38] = [
+    pub const ALL: [Kind; 39] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -116,6 +118,7 @@ impl Kind {
         Kind::DetailBasement,
         Kind::Typo,
         Kind::TypoGlued,
+        Kind::TypoGluedAll,
         Kind::TypoMissing,
         Kind::TypoExtra,
         Kind::TypoTwoJamo,
@@ -159,6 +162,7 @@ impl Kind {
             Kind::DetailBasement => "detail_basement",
             Kind::Typo => "typo",
             Kind::TypoGlued => "typo_glued",
+            Kind::TypoGluedAll => "typo_glued_all",
             Kind::TypoMissing => "typo_missing",
             Kind::TypoExtra => "typo_extra",
             Kind::TypoTwoJamo => "typo_two_jamo",
@@ -207,6 +211,7 @@ impl Kind {
             Kind::DetailBasement => "상세주소 (지하층)",
             Kind::Typo => "도로명 오타 1자",
             Kind::TypoGlued => "도로명 오타 + 번호 붙여 쓰기",
+            Kind::TypoGluedAll => "도로명 오타 + 시도부터 모두 붙여 쓰기",
             Kind::TypoMissing => "도로명 한 글자 빠짐",
             Kind::TypoExtra => "도로명 한 글자 겹침",
             Kind::TypoTwoJamo => "도로명 한 글자 자모 둘 오타",
@@ -251,6 +256,7 @@ impl Kind {
             Kind::DetailBasement => "서울특별시 종로구 세종대로 209 지하 1층",
             Kind::Typo => "서울특별시 종로구 세종대러 209",
             Kind::TypoGlued => "서울특별시 종로구 세종대러209",
+            Kind::TypoGluedAll => "서울특별시종로구세종대러209",
             Kind::TypoMissing => "서울특별시 종로구 세대로 209",
             Kind::TypoExtra => "서울특별시 종로구 세종대대로 209",
             Kind::TypoTwoJamo => "서울특별시 종로구 세전대로 209",
@@ -720,8 +726,8 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
         out.push((Kind::SpacedRoad, input, None));
     }
     // 붙여 쓴 도로명 오타도 난수를 더 쓰지 않고 맨 뒤에 둔다.
-    if let Some(wrong) = wrong {
-        let input = p.body(Some(p.sido), Some(&wrong), true);
+    if let Some(wrong) = &wrong {
+        let input = p.body(Some(p.sido), Some(wrong), true);
         out.push((Kind::TypoGlued, input, None));
     }
     // 한 글자 빠짐·겹침 오타도 난수를 쓰지 않고 맨 뒤에 둔다.
@@ -737,6 +743,11 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
     if let Some(two) = two_jamo_typo(p.road_name, e.main_no(), e.sub_no()) {
         let input = p.body(Some(p.sido), Some(&two), false);
         out.push((Kind::TypoTwoJamo, input, None));
+    }
+    // 시도부터 모두 붙여 쓴 도로명 오타도 난수를 더 쓰지 않고 맨 뒤에 둔다.
+    if let Some(wrong) = wrong {
+        let input = p.body(Some(p.sido), Some(&wrong), true).replace(' ', "");
+        out.push((Kind::TypoGluedAll, input, None));
     }
     out
 }
@@ -1018,6 +1029,12 @@ mod tests {
         assert_eq!(
             ground.body(Some(ground.sido), Some("세종대러"), true),
             "서울특별시 종로구 세종대러209"
+        );
+        assert_eq!(
+            ground
+                .body(Some(ground.sido), Some("세종대러"), true)
+                .replace(' ', ""),
+            "서울특별시종로구세종대러209"
         );
         let under = Parts {
             level: "지하",
