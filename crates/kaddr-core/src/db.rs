@@ -107,6 +107,19 @@ pub(crate) struct ExtraRec {
     /// 행정동명
     pub admin_dong: Sym,
     pub is_apartment: bool,
+    /// 건축물대장 건물명
+    pub registry: Registry,
+}
+
+/// 부가정보의 건축물대장 건물명이 어디 있는지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Registry {
+    /// 비어 있다.
+    Empty,
+    /// 시군구 건물명과 같다.
+    Same,
+    /// 시군구 건물명과 달라서 `AddressDb::registry_names`에 있다.
+    Other,
 }
 
 /// 주소DB 전체.
@@ -125,6 +138,9 @@ pub struct AddressDb {
     jibun_place_ids: HashMap<JibunPlace, u32>,
     pub(crate) extra_mgmt: Vec<u128>,
     pub(crate) extras: Vec<ExtraRec>,
+    /// 건축물대장 건물명이 비어 있지 않고 시군구 건물명과 다른 부가정보의 (행 번호, 건축물대장 건물명).
+    /// 전국 2.5만 건(부가정보의 0.4%)뿐이라 행마다 두지 않는다. 행 번호 순이다.
+    pub(crate) registry_names: Vec<(u32, Sym)>,
     /// 처음 찾을 때 만든다. 데이터를 더하면 지운다.
     index: OnceLock<Index>,
 }
@@ -214,8 +230,20 @@ impl<'a> AddressEntry<'a> {
     }
 
     fn extra(&self) -> Option<&'a ExtraRec> {
+        self.extra_row().map(|e| &self.db.extras[e as usize])
+    }
+
+    fn extra_row(&self) -> Option<u32> {
         let e = self.db.index().extra_of[self.i as usize];
-        (e != NONE).then(|| &self.db.extras[e as usize])
+        (e != NONE).then_some(e)
+    }
+
+    /// 시군구 건물명과 다른 건축물대장 건물명. 같거나 없으면 빈 문자열.
+    fn other_registry_name(&self) -> &'a str {
+        match self.extra_row() {
+            Some(e) => self.name(self.db.other_registry_name(e)),
+            None => "",
+        }
     }
 
     /// 관리번호 (25자리)
@@ -285,6 +313,22 @@ impl<'a> AddressEntry<'a> {
     /// 시군구 건물명. 없으면 빈 문자열.
     pub fn building_name(&self) -> &'a str {
         self.extra().map_or("", |x| self.name(x.building_name))
+    }
+
+    /// 건축물대장 건물명. 없으면 빈 문자열.
+    pub fn building_name_registry(&self) -> &'a str {
+        match self.extra().map(|x| x.registry) {
+            Some(Registry::Same) => self.building_name(),
+            Some(Registry::Other) => self.other_registry_name(),
+            _ => "",
+        }
+    }
+
+    /// 이 건물의 건물명: 시군구 건물명, 그와 다른 건축물대장 건물명 순. 빈 이름은 뺀다.
+    pub(crate) fn building_names(&self) -> impl Iterator<Item = &'a str> {
+        [self.building_name(), self.other_registry_name()]
+            .into_iter()
+            .filter(|name| !name.is_empty())
     }
 
     /// 공동주택 여부. 부가정보가 없으면 `false`.
@@ -504,11 +548,22 @@ impl AddressDb {
             }
             Row::ExtraInfo(r) => {
                 let mgmt = mgmt_key(r.mgmt_no).ok_or_else(|| ctx.invalid("관리번호", r.mgmt_no))?;
+                let registry = match r.building_name_registry {
+                    "" => Registry::Empty,
+                    name if name == r.building_name => Registry::Same,
+                    name => {
+                        let row = to_u32(self.extras.len());
+                        let name = self.names.intern(name);
+                        self.registry_names.push((row, name));
+                        Registry::Other
+                    }
+                };
                 self.extra_mgmt.push(mgmt);
                 self.extras.push(ExtraRec {
                     building_name: self.names.intern(r.building_name),
                     admin_dong: self.names.intern(r.admin_dong_name),
                     is_apartment: r.is_apartment,
+                    registry,
                 });
             }
         }
@@ -525,6 +580,7 @@ impl AddressDb {
         self.jibun_places.shrink_to_fit();
         self.extra_mgmt.shrink_to_fit();
         self.extras.shrink_to_fit();
+        self.registry_names.shrink_to_fit();
     }
 
     pub fn stats(&self) -> Stats {
@@ -539,6 +595,17 @@ impl AddressDb {
                 .filter(|a| !self.road_by_key.contains_key(&a.road_key))
                 .count(),
         }
+    }
+
+    /// 부가정보 `e`행의, 시군구 건물명과 다른 건축물대장 건물명. 없으면 [`EMPTY`].
+    pub(crate) fn other_registry_name(&self, e: u32) -> Sym {
+        if self.extras[e as usize].registry != Registry::Other {
+            return EMPTY;
+        }
+        let names = &self.registry_names;
+        names
+            .binary_search_by_key(&e, |&(row, _)| row)
+            .map_or(EMPTY, |k| names[k].1)
     }
 
     pub(crate) fn road_index(&self, key: u64) -> Option<u32> {

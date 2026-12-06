@@ -8,6 +8,7 @@
 //!   계수 정렬로 나누고, 번호마다 시작 위치를 둔다.
 //! - 시군구를 가리키는 이름(`수원시`, `팔달구`, `종로` 등) → 시군구명: 시군구명에서 만든다. 약칭은 주소DB
 //!   문자열 풀에 없는 문자열이라 작은 풀을 따로 둔다.
+//! - 건물명 → 주소: 시군구 건물명과 건축물대장 건물명의 비교 키(`detail::name_key`)로 찾는다. 키도 따로 풀에 둔다.
 
 use std::ops::Range;
 
@@ -61,6 +62,12 @@ pub(crate) struct Index {
     sigungu_keys: StrPool,
     /// `sigungu_keys`의 이름 번호마다 그 이름이 가리키는 시군구명 번호 (시군구명 순)
     sigungu_targets: Vec<Box<[Sym]>>,
+    /// 건물명의 비교 키 (`detail::name_key`). 한글이나 영문이 있는 키만 둔다 (`1`, `101-1` 같은 이름은 찾지 않는다).
+    building_keys: StrPool,
+    /// 검색 대상 도로명주소를 건물명 키별로 (키 안에서는 파일 순서)
+    by_building: Vec<u32>,
+    /// `building_keys`의 번호마다 `by_building`의 시작 위치. 길이는 키 수 + 1.
+    building_start: Vec<u32>,
 }
 
 impl Index {
@@ -168,6 +175,38 @@ impl Index {
         sort_by_number(db, &mut by_admin, &admin_start);
         let (sigungu_keys, sigungu_targets) = sigungu_keys(db, &kinds);
 
+        // 6. 건물명 → 도로명주소
+        let mut building_keys = StrPool::default();
+        let mut pairs: Vec<(Sym, u32)> = Vec::new();
+        for &i in &active {
+            let e = extra_of[i as usize];
+            if e == NONE {
+                continue;
+            }
+            let mut first = None;
+            for name in [
+                db.extras[e as usize].building_name,
+                db.other_registry_name(e),
+            ] {
+                if name == EMPTY {
+                    continue;
+                }
+                let key = crate::detail::name_key(db.names.get(name));
+                if !key.chars().any(char::is_alphabetic) {
+                    continue;
+                }
+                let sym = building_keys.intern(&key);
+                // 두 건물명의 키가 같으면 한 번만 넣는다.
+                if first != Some(sym) {
+                    pairs.push((sym, i));
+                    first = Some(sym);
+                }
+            }
+        }
+        building_keys.shrink_to_fit();
+        let (by_building, building_start) = bucket(building_keys.len(), pairs.iter().copied());
+        drop(pairs);
+
         Index {
             road_of,
             extra_of,
@@ -182,6 +221,17 @@ impl Index {
             kinds,
             sigungu_keys,
             sigungu_targets,
+            building_keys,
+            by_building,
+            building_start,
+        }
+    }
+
+    /// 시군구 건물명이나 건축물대장 건물명의 비교 키(`detail::name_key`)가 `key`인 검색 대상 도로명주소.
+    pub fn buildings_named(&self, key: &str) -> &[u32] {
+        match self.building_keys.lookup(key) {
+            Some(sym) => &self.by_building[range(&self.building_start, sym)],
+            None => &[],
         }
     }
 

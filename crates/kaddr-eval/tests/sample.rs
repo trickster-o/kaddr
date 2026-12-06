@@ -33,6 +33,20 @@ fn generates_each_applicable_variant() {
     assert_eq!(count("no_sigungu"), 6);
     assert_eq!(count("short_no_sigungu"), 6);
     assert_eq!(count("old_no_sigungu"), 0);
+    // 가상 데이터는 모든 주소에 시군구 건물명이 있다.
+    assert_eq!(count("name_only"), 6);
+    assert_eq!(count("jibun_name"), 6);
+    assert_eq!(count("no_sigungu_name"), 6);
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.input == "서울특별시 가상구 가상빌딩")
+    );
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.input == "경기도 가상군 가상읍 가상리 460-1 가상마을아파트")
+    );
     assert!(cases.iter().any(|c| c.input == "서울특별시 가나다로 15-3"));
     assert!(cases.iter().any(|c| c.input == "경기 아자차로 101"));
     assert!(cases.iter().any(|c| c.input == "서울 마바사길 지하 7"));
@@ -76,6 +90,9 @@ fn baseline_scores() {
     // 지번주소 입력을 찾는다.
     let jibun = tally("jibun");
     assert_eq!((jibun.n, jibun.confirmed_correct), (6, 6));
+    // 도로명·지번 없이 건물명만 적어도 찾는다.
+    let by_name = tally("name_only");
+    assert_eq!((by_name.n, by_name.confirmed_correct), (6, 6));
     // 오타는 아직 처리하지 못한다.
     assert!(tally("typo").top1 < 6);
     // 확정했는데 틀린 경우는 없어야 한다.

@@ -11,6 +11,8 @@
 //! - 시군구 약칭과 일반구가 있는 시의 시·구 이름(`종로`, `수원 팔달구`, `분당구`)
 //! - 도로명 앞의 동 이름(법정동·법정리·행정동)으로 후보 필터링
 //! - 도로명 미매칭 시 지번주소 조회(대표·관련지번, 산 지번, 법정동·행정동 이중 조회)
+//! - 건물번호·지번 뒤나 괄호 안에 적힌 건물명으로 후보 좁히기(시군구 건물명·건축물대장 건물명)
+//! - 도로명·지번 없이 지역과 건물명만 적은 입력 조회(`서울특별시 종로구 정부서울청사`)
 //! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
 //!
 //! 아직 처리하지 않는 입력: 오타, `번지` 표기.
@@ -20,7 +22,7 @@ use std::cmp::Ordering;
 
 use crate::alias::{Area, sido_alias_readings, sigungu_alias_areas};
 use crate::db::{AddressDb, AddressEntry, JibunRef};
-use crate::detail::{Detail, KnownNames};
+use crate::detail::{Detail, KnownNames, MAX_NAME_TOKENS, is_unit, same_name};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD, SIDO, SIGUNGU};
 use crate::model::{BuildingLevel, EmdKind};
 
@@ -101,7 +103,7 @@ fn parse_level(token: &str) -> Option<BuildingLevel> {
 }
 
 /// 괄호와 그 안의 내용을 떼어 낸다. 떼어 낸 내용을 함께 돌려준다.
-fn strip_parentheses(input: &str) -> (String, Vec<String>) {
+pub(crate) fn strip_parentheses(input: &str) -> (String, Vec<String>) {
     let mut kept = String::with_capacity(input.len());
     let mut removed = Vec::new();
     let mut depth = 0usize;
@@ -365,6 +367,8 @@ impl AddressDb {
         for reference in references.iter().filter(|r| !r.is_empty()) {
             explanation.push(format!("괄호 안 무시: ({reference})"));
         }
+        // 괄호 안은 주소를 찾는 데 쓰지 않고, 후보가 여럿일 때 건물명으로만 본다.
+        let references: Vec<&str> = references.iter().flat_map(|r| tokenize(r)).collect();
         let is_road = |road: &str| self.has_name(road, ROAD);
         let mut tokens = Vec::new();
         // 지역 이름을 붙여 쓴 토큰은 도로명이 나오기 전까지만 나눈다. 상세주소는 건드리지 않는다.
@@ -392,23 +396,27 @@ impl AddressDb {
             }
         }
 
-        let by_road = self.search_road(&tokens, explanation.clone());
+        let by_road = self.search_road(&tokens, &references, explanation.clone());
         if by_road.status != Status::NotFound {
             return by_road;
         }
-        match self.search_jibun(&tokens, explanation) {
+        let no_road = self.find_road_part(&tokens).is_none();
+        match self.search_jibun(&tokens, &references, explanation.clone()) {
             // 지번으로도 못 찾았을 때, 입력에 도로명이 아예 없었다면 지번 쪽 이유가 더 알맞다.
-            Some(by_jibun)
-                if by_jibun.status != Status::NotFound
-                    || self.find_road_part(&tokens).is_none() =>
-            {
-                by_jibun
-            }
-            _ => by_road,
+            Some(by_jibun) if by_jibun.status != Status::NotFound || no_road => by_jibun,
+            Some(_) => by_road,
+            // 도로명·건물번호도 지번도 없으면 건물명으로 찾아본다.
+            None if no_road => self.search_name(&tokens, explanation).unwrap_or(by_road),
+            None => by_road,
         }
     }
 
-    fn search_road<'a>(&'a self, tokens: &[&str], mut explanation: Vec<String>) -> MatchResult<'a> {
+    fn search_road<'a>(
+        &'a self,
+        tokens: &[&str],
+        references: &[&str],
+        mut explanation: Vec<String>,
+    ) -> MatchResult<'a> {
         let Some(road) = self.find_road_part(tokens) else {
             return not_found(explanation, self.why_no_road(tokens));
         };
@@ -443,6 +451,12 @@ impl AddressDb {
         if let Some(dong) = region.dong {
             narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
         }
+        narrow_by_building_name(
+            &mut found,
+            |e| *e,
+            &[&tokens[road.next..], references],
+            &mut explanation,
+        );
         found.sort_by(region_order);
         region.explain_old_sigungu(
             found.iter().map(|e| (e.sido(), e.sigungu())),
@@ -461,6 +475,7 @@ impl AddressDb {
     fn search_jibun<'a>(
         &'a self,
         tokens: &[&str],
+        references: &[&str],
         mut explanation: Vec<String>,
     ) -> Option<MatchResult<'a>> {
         let jibun = self.find_jibun_part(tokens)?;
@@ -486,7 +501,6 @@ impl AddressDb {
         );
         // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
         admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
-        let both = !legal.is_empty() && !admin.is_empty();
         region.explain(
             "법정읍면동",
             |name| legal.iter().chain(&admin).any(|(e, _)| e.sigungu() == name),
@@ -501,13 +515,27 @@ impl AddressDb {
             }
             explanation.push(format!(
                 "행정동으로{} 읽음: {} → 법정동 {}",
-                if both { "도" } else { "" },
+                if legal.is_empty() { "" } else { "도" },
                 jibun.place,
                 legal_names.join(", ")
             ));
         }
         // 법정동(법정리)으로 읽은 후보를 앞에 둔다. 지번주소는 법정동으로 적는 것이 공식 표기다.
-        let found: Vec<AddressEntry<'_>> = legal.into_iter().chain(admin).map(|(e, _)| e).collect();
+        // 짝의 `bool`은 행정동으로 읽은 후보인지.
+        let mut read: Vec<(AddressEntry<'_>, bool)> = legal
+            .into_iter()
+            .map(|(e, _)| (e, false))
+            .chain(admin.into_iter().map(|(e, _)| (e, true)))
+            .collect();
+        narrow_by_building_name(
+            &mut read,
+            |&(e, _)| e,
+            &[&tokens[jibun.next..], references],
+            &mut explanation,
+        );
+        let both = read.iter().any(|&(_, by_admin)| by_admin)
+            && read.iter().any(|&(_, by_admin)| !by_admin);
+        let found: Vec<AddressEntry<'_>> = read.into_iter().map(|(e, _)| e).collect();
         region.explain_old_sigungu(
             found.iter().map(|e| (e.sido(), e.sigungu())),
             &mut explanation,
@@ -621,6 +649,135 @@ impl AddressDb {
                 next: next_at,
             })
         })
+    }
+
+    /// 도로명·지번 없이 지역과 건물명만 적은 입력을 건물명으로 찾는다.
+    /// 건물명으로 읽을 부분이 없거나 그 앞에 지역이 없으면 `None`.
+    ///
+    /// 건물명으로 읽을 부분은 [`Self::name_parts`] 순서로 맞춰 본다. 지역 이름 등으로 시작하는 부분
+    /// (`산동면 게이트볼장`)에서 후보가 없으면 그 낱말을 지역으로 두고 다음 부분을 본다.
+    fn search_name<'a>(
+        &'a self,
+        tokens: &[&str],
+        explanation: Vec<String>,
+    ) -> Option<MatchResult<'a>> {
+        let mut last = None;
+        for (at, len, fallback) in self.name_parts(tokens) {
+            let found = self.search_name_at(tokens, at, len, explanation.clone());
+            let settled = found.as_ref().is_some_and(|r| r.status != Status::NotFound);
+            if settled || !fallback {
+                return found.or(last);
+            }
+            last = found.or(last);
+        }
+        last
+    }
+
+    /// `tokens[at..at + len]`을 건물명으로, 그 앞을 지역으로 읽어 찾는다. 앞에 지역이 없으면 `None`.
+    fn search_name_at<'a>(
+        &'a self,
+        tokens: &[&str],
+        at: usize,
+        len: usize,
+        mut explanation: Vec<String>,
+    ) -> Option<MatchResult<'a>> {
+        let region = self.read_region(
+            &tokens[..at],
+            |t| self.has_name(t, EUP_MYEON),
+            |t| self.has_name(t, PLACE | ADMIN),
+        );
+        // 건물명은 전국에서 겹치는 경우가 많아 지역 없이는 찾지 않는다.
+        if region.areas.is_none()
+            && region.sigungu.is_none()
+            && region.emd.is_none()
+            && region.dong.is_none()
+        {
+            return None;
+        }
+        let name = &tokens[at..at + len];
+        explanation.push(format!(
+            "도로명·지번이 없어 건물명으로 찾음: {}",
+            name.join(" ")
+        ));
+        let mut found: Vec<AddressEntry<'_>> = self
+            .index()
+            .buildings_named(&name.concat())
+            .iter()
+            .filter_map(|&i| self.entry_at(i))
+            .filter(|e| {
+                region.matches(e.sido(), e.sigungu())
+                    && region.emd_matches(e.emd_name(), e.sigungu())
+            })
+            .collect();
+        region.explain(
+            "읍면",
+            |name| found.iter().any(|e| e.sigungu() == name),
+            &mut explanation,
+        );
+        if let Some(dong) = region.dong {
+            // 도로명이 없으므로 동 이름도 지역 조건으로 쓴다. 맞지 않는 후보는 뺀다.
+            found.retain(|e| {
+                dong_kind(e, dong).is_some() || region.dong_sigungus.contains(&e.sigungu())
+            });
+            if found.is_empty() {
+                explanation.push(format!("동 이름: {dong}"));
+            }
+            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
+        }
+        found.sort_by(region_order);
+        region.explain_old_sigungu(
+            found.iter().map(|e| (e.sido(), e.sigungu())),
+            &mut explanation,
+        );
+        Some(finish(
+            found,
+            explanation,
+            &tokens[at + len..],
+            "건물명이 맞는 주소가 없습니다",
+            |n| format!("같은 건물명이 {n}곳에 있습니다"),
+        ))
+    }
+
+    /// 건물명 색인에 있는 부분의 (위치, 토큰 수, 다음 부분으로 넘어갈 수 있는지).
+    /// 왼쪽부터, 같은 위치에서는 긴 것부터 늘어놓는다.
+    ///
+    /// 주소 낱말([`Self::is_address_word`])로만 된 부분은 건물명으로 읽지 않는다. 바로 뒤에 건물번호가
+    /// 오는 부분도 건너뛴다. 도로명을 잘못 적은 것일 수 있다 (`세종대러 209`).
+    /// 주소 낱말로 시작하지 않는 부분이 나오면 거기서 멈춘다. 그 뒤로는 넘어가지 않는다.
+    fn name_parts(&self, tokens: &[&str]) -> Vec<(usize, usize, bool)> {
+        let index = self.index();
+        let address: Vec<bool> = tokens.iter().map(|t| self.is_address_word(t)).collect();
+        let numbered = |at: usize| {
+            tokens
+                .get(at)
+                .is_some_and(|t| parse_level(t).is_some() || parse_building_number(t).is_some())
+        };
+        let mut parts = Vec::new();
+        let mut key = String::new();
+        for at in 0..tokens.len() {
+            for len in (1..=(tokens.len() - at).min(MAX_NAME_TOKENS)).rev() {
+                if numbered(at + len) || address[at..at + len].iter().all(|&a| a) {
+                    continue;
+                }
+                key.clear();
+                tokens[at..at + len].iter().for_each(|t| key.push_str(t));
+                if !index.buildings_named(&key).is_empty() {
+                    parts.push((at, len, address[at]));
+                    if !address[at] {
+                        return parts;
+                    }
+                }
+            }
+        }
+        parts
+    }
+
+    /// 주소에 쓰는 낱말인지: 지역 이름, 도로명, `지하`·`공중`·`수상`, 동·층·호.
+    fn is_address_word(&self, token: &str) -> bool {
+        self.is_region_name(token)
+            || self.has_name(token, ROAD)
+            || parse_level(token).is_some()
+            || is_unit(token)
     }
 
     /// 앞부분 토큰에서 시도·시군구·읍면동을 해석한다. `is_emd`에 맞는 토큰은 `emd`(지역 조건),
@@ -784,6 +941,41 @@ impl AddressDb {
     }
 }
 
+/// 건물번호(또는 지번) 뒤나 괄호 안에 후보의 건물명이 적혀 있으면 그 후보로 좁힌다.
+/// `groups`는 따로 맞춰 볼 토큰 묶음이다. 왼쪽부터, 같은 위치에서는 긴 것부터 맞춰 보고 처음 맞은 이름만 쓴다.
+/// 맞는 후보가 없거나 모든 후보가 같은 이름이면 그대로 둔다.
+fn narrow_by_building_name<'a, T>(
+    found: &mut Vec<T>,
+    entry: impl Fn(&T) -> AddressEntry<'a>,
+    groups: &[&[&str]],
+    explanation: &mut Vec<String>,
+) {
+    if found.len() < 2 {
+        return;
+    }
+    for words in groups {
+        for at in 0..words.len() {
+            for len in (1..=(words.len() - at).min(MAX_NAME_TOKENS)).rev() {
+                let part = &words[at..at + len];
+                let named = |item: &T| entry(item).building_names().any(|n| same_name(part, n));
+                let kept = found.iter().filter(|item| named(item)).count();
+                if kept == 0 {
+                    continue;
+                }
+                if kept < found.len() {
+                    explanation.push(format!(
+                        "건물명으로 좁힘: {} ({}곳 → {kept}곳)",
+                        part.join(" "),
+                        found.len()
+                    ));
+                    found.retain(|item| named(item));
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// 도로명 앞에 적힌 동 이름으로 후보를 필터링한다. 맞는 후보가 없으면 무시한다.
 /// `sigungus`는 그 이름을 시군구 약칭으로 읽었을 때의 시군구명이다.
 fn narrow_by_dong(
@@ -873,7 +1065,7 @@ fn finish<'a>(
     // 상세주소 자리의 건물명·법정동명은 후보에서 가져온다. 읍면은 본문에 들어가므로 참고항목이 아니다.
     let mut names = KnownNames::default();
     for e in &found {
-        names.buildings.push(e.building_name());
+        names.buildings.extend(e.building_names());
         if e.emd_kind() == EmdKind::Dong {
             names.references.push(e.emd_name());
         }

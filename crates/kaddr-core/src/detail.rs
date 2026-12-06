@@ -103,18 +103,29 @@ pub(crate) struct KnownNames<'a> {
     pub references: Vec<&'a str>,
 }
 
-/// 토큰들을 이어 붙인 문자열이 이름과 같은지(공백 무시) 비교한다.
-fn same_name(parts: &[&str], name: &str) -> bool {
+/// 건물명을 비교할 때 쓰는 키. 입력을 토큰으로 나눌 때처럼 괄호와 그 안의 내용을 떼고 공백과 쉼표를 뺀다
+/// (`신도시2배수지(구래)` → `신도시2배수지`, `동원빌딩,평양오토바이` → `동원빌딩평양오토바이`).
+pub(crate) fn name_key(name: &str) -> String {
+    let keep = |c: &char| !c.is_whitespace() && *c != ',';
+    if !name.contains('(') {
+        return name.chars().filter(keep).collect();
+    }
+    let (kept, _) = crate::search::strip_parentheses(name);
+    kept.chars().filter(keep).collect()
+}
+
+/// 토큰들을 이어 붙인 문자열이 이름과 같은지 [`name_key`]로 비교한다.
+pub(crate) fn same_name(parts: &[&str], name: &str) -> bool {
+    let key = name_key(name);
     let written = parts
         .iter()
         .flat_map(|p| p.chars())
-        .filter(|c| !c.is_whitespace());
-    let name_chars = name.chars().filter(|c| !c.is_whitespace());
-    !name.trim().is_empty() && written.eq(name_chars)
+        .filter(|&c| !c.is_whitespace() && c != ',');
+    !key.is_empty() && written.eq(key.chars())
 }
 
 /// 건물명으로 매칭할 최대 토큰 수 (`가나 다라 아파트`처럼 띄어 쓴 이름)
-const MAX_NAME_TOKENS: usize = 5;
+pub(crate) const MAX_NAME_TOKENS: usize = 5;
 
 /// 건물번호 뒤에 남은 토큰을 상세주소로 분리한다.
 pub(crate) fn split(tokens: &[&str], names: &KnownNames<'_>) -> Detail {
@@ -202,6 +213,11 @@ impl Detail {
     }
 }
 
+/// 동·층·호로만 이루어진 토큰인지 (`101동`, `3층301호`, `101-1203`).
+pub(crate) fn is_unit(token: &str) -> bool {
+    parse_units(token).is_some()
+}
+
 fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -280,6 +296,21 @@ mod tests {
     fn split_plain(text: &str) -> Detail {
         let tokens: Vec<&str> = text.split_whitespace().collect();
         split(&tokens, &KnownNames::default())
+    }
+
+    #[test]
+    fn name_key_ignores_spaces_commas_and_parentheses() {
+        assert_eq!(name_key("가상 하이츠"), "가상하이츠");
+        assert_eq!(name_key("새벽빌딩(본관)"), "새벽빌딩");
+        assert_eq!(name_key("해돋이빌딩, 달빛상회"), "해돋이빌딩달빛상회");
+        assert_eq!(name_key("(본관)"), "");
+        assert!(same_name(
+            &["해돋이빌딩", "달빛상회"],
+            "해돋이빌딩,달빛상회"
+        ));
+        assert!(same_name(&["새벽빌딩"], "새벽빌딩(본관)"));
+        assert!(!same_name(&["해돋이빌딩"], "해돋이빌딩,달빛상회"));
+        assert!(!same_name(&[""], "(본관)"));
     }
 
     #[test]

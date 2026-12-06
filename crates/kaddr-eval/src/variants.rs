@@ -58,10 +58,16 @@ pub enum Kind {
     Jibun,
     /// 대표지번의 법정동 자리에 행정동을 씀 (역삼1동 …-…). 행정동과 법정동이 다르고 법정리가 없는 지번만
     AdminJibun,
+    /// 시군구 생략 + 건물명 (서울특별시 세종대로 209 정부서울청사). 시군구 건물명이 있는 주소만
+    NoSigunguName,
+    /// 대표지번 주소 + 건물명 (서울특별시 종로구 세종로 77-6 정부서울청사). 시군구 건물명이 있는 주소만
+    JibunName,
+    /// 도로명·지번 없이 시도·시군구·읍면 + 건물명 (서울특별시 종로구 정부서울청사)
+    NameOnly,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 23] = [
+    pub const ALL: [Kind; 26] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -85,6 +91,9 @@ impl Kind {
         Kind::Typo,
         Kind::Jibun,
         Kind::AdminJibun,
+        Kind::NoSigunguName,
+        Kind::JibunName,
+        Kind::NameOnly,
     ];
 
     /// 테스트셋 파일에 적는 이름.
@@ -113,6 +122,9 @@ impl Kind {
             Kind::Typo => "typo",
             Kind::Jibun => "jibun",
             Kind::AdminJibun => "admin_jibun",
+            Kind::NoSigunguName => "no_sigungu_name",
+            Kind::JibunName => "jibun_name",
+            Kind::NameOnly => "name_only",
         }
     }
 
@@ -146,6 +158,9 @@ impl Kind {
             Kind::Typo => "도로명 오타 1자",
             Kind::Jibun => "지번주소 입력",
             Kind::AdminJibun => "행정동 + 지번",
+            Kind::NoSigunguName => "시군구 생략 + 건물명",
+            Kind::JibunName => "지번주소 + 건물명",
+            Kind::NameOnly => "건물명 (도로명·지번 없이)",
         }
     }
 
@@ -175,6 +190,9 @@ impl Kind {
             Kind::Typo => "서울특별시 종로구 세종대러 209",
             Kind::Jibun => "서울특별시 종로구 세종로 77-6",
             Kind::AdminJibun => "서울특별시 강남구 역삼1동 …-… (법정동 자리에 행정동)",
+            Kind::NoSigunguName => "서울특별시 세종대로 209 정부서울청사",
+            Kind::JibunName => "서울특별시 종로구 세종로 77-6 정부서울청사",
+            Kind::NameOnly => "서울특별시 종로구 정부서울청사",
         }
     }
 }
@@ -338,6 +356,14 @@ impl<'a> Parts<'a> {
             out.push(self.level);
         }
         format!("{} {}", out.join(" "), self.number)
+    }
+
+    /// 도로명·건물번호 대신 건물명을 쓴 `시도 시군구 [읍면] 건물명`.
+    fn with_name(&self, name: &str) -> String {
+        let mut out = vec![self.sido];
+        out.extend(self.region.iter().copied());
+        out.push(name);
+        out.join(" ")
     }
 
     /// 시군구·읍면 자리에 `dong`을 넣은 `시도 동 도로명 [지하] 번호`.
@@ -528,6 +554,19 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
     }
     if let Some(input) = admin_jibun(e) {
         out.push((Kind::AdminJibun, input, None));
+    }
+    // 건물명 변형도 난수를 쓰지 않는다.
+    let name = e.building_name();
+    if name.chars().any(char::is_alphabetic) {
+        out.push((
+            Kind::NoSigunguName,
+            format!("{} {name}", p.without_region(p.sido)),
+            None,
+        ));
+        if let Some(jibun) = e.jibun_address() {
+            out.push((Kind::JibunName, format!("{jibun} {name}"), None));
+        }
+        out.push((Kind::NameOnly, p.with_name(name), None));
     }
     out
 }
