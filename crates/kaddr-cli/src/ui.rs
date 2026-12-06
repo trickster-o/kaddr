@@ -8,15 +8,16 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kaddr_core::format::building_number;
 use kaddr_core::parse::decode;
-use kaddr_core::{AddressDb, MatchResult, Stats, Status, Suggestion};
+use kaddr_core::{AddressDb, AddressEntry, Detail, MatchResult, Stats, Status, Suggestion};
 
+use crate::dict::{self, DictEntry, UserDict};
 use crate::excel;
 use crate::{write_json_opt_str, write_json_str};
 
@@ -39,6 +40,7 @@ pub struct UiConfig {
 
 struct AppState {
     db: AddressDb,
+    dict: RwLock<UserDict>,
     stats: Stats,
     source_label: String,
     from_cache: bool,
@@ -48,9 +50,14 @@ struct AppState {
 }
 
 /// 로컬 HTTP 서버를 띄우고 요청을 처리한다.
-pub fn serve(db: AddressDb, config: UiConfig) -> Result<()> {
+pub fn serve(db: AddressDb, dict: UserDict, config: UiConfig) -> Result<()> {
     let stats = db.stats();
     let is_sample = stats.road_addresses <= 50;
+    let dict_count = dict.entries().len();
+    let dict_path_str = dict
+        .path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(메모리)".to_owned());
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr)
         .with_context(|| format!("로컬 서버를 열지 못했습니다: {bind_addr}"))?;
@@ -58,6 +65,7 @@ pub fn serve(db: AddressDb, config: UiConfig) -> Result<()> {
     let url = display_url(local_addr);
     let state = Arc::new(AppState {
         db,
+        dict: RwLock::new(dict),
         stats,
         source_label: config.source_label,
         from_cache: config.from_cache,
@@ -68,10 +76,11 @@ pub fn serve(db: AddressDb, config: UiConfig) -> Result<()> {
 
     eprintln!("kaddr GUI 실행 중: {url}");
     eprintln!(
-        "DB: 도로명주소 {}건 ({}, {:.2}초) — 끝내려면 Ctrl+C를 누르세요.",
+        "DB: 도로명주소 {}건 ({}, {:.2}초) · 내 사전 {}건 ({dict_path_str}) — 끝내려면 Ctrl+C를 누르세요.",
         state.stats.road_addresses,
         if state.from_cache { "캐시" } else { "폴더" },
-        state.load_ms as f64 / 1000.0
+        state.load_ms as f64 / 1000.0,
+        dict_count
     );
 
     if config.open_browser {
@@ -183,6 +192,16 @@ impl Response {
             status: 200,
             reason: "OK",
             content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename: Some(filename),
+            body,
+        }
+    }
+
+    fn tsv(filename: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "text/tab-separated-values; charset=utf-8",
             filename: Some(filename),
             body,
         }
@@ -425,24 +444,43 @@ fn dispatch(req: &Request, state: &AppState) -> Response {
         ("POST", "/api/batch") => api_batch(&req.body, &req.query, state),
         ("POST", "/api/export/xlsx") => api_export_xlsx(&req.body, &req.query),
         ("GET", "/api/sample/xlsx") => api_sample_xlsx(),
+        ("GET", "/api/dict") => api_dict_list(state),
+        ("POST", "/api/dict") => api_dict_upsert(&req.body, state),
+        ("DELETE", "/api/dict") | ("POST", "/api/dict/delete") => {
+            api_dict_delete(&req.query, &req.body, state)
+        }
+        ("GET", "/api/dict/export") => api_dict_export(state),
         (
             _,
             "/api/info" | "/api/search" | "/api/autocomplete" | "/api/suggest" | "/api/decode"
-            | "/api/batch" | "/api/export/xlsx" | "/api/sample/xlsx" | "/",
+            | "/api/batch" | "/api/export/xlsx" | "/api/sample/xlsx" | "/api/dict"
+            | "/api/dict/delete" | "/api/dict/export" | "/",
         ) => Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다"),
         _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
     }
 }
 
 fn api_info(state: &AppState) -> Response {
-    let mut out = Vec::with_capacity(256);
+    let (dict_count, dict_path) = {
+        let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.entries().len(),
+            guard
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        )
+    };
+    let mut out = Vec::with_capacity(320);
     let _ = out.write_all(b"{\"version\":");
     let _ = write_json_str(&mut out, env!("CARGO_PKG_VERSION"));
     let _ = out.write_all(b",\"source\":");
     let _ = write_json_str(&mut out, &state.source_label);
+    let _ = out.write_all(b",\"dict_path\":");
+    let _ = write_json_str(&mut out, &dict_path);
     let _ = write!(
         out,
-        ",\"from_cache\":{},\"load_ms\":{},\"is_sample\":{},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
+        ",\"dict_count\":{dict_count},\"from_cache\":{},\"load_ms\":{},\"is_sample\":{},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
         state.from_cache,
         state.load_ms,
         state.is_sample,
@@ -458,6 +496,34 @@ fn api_info(state: &AppState) -> Response {
 fn api_search(raw: &str, state: &AppState) -> Response {
     let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let started = Instant::now();
+
+    let dict_hit = if query.is_empty() {
+        None
+    } else {
+        let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .lookup(query)
+            .map(|h| (h.entry.clone(), h.detail, h.prefix_match))
+    };
+    if let Some((dict_entry, raw_detail, prefix_match)) = dict_hit {
+        let resolved = dict::resolve_entry(&state.db, &dict_entry);
+        let (detail_text, detail_parsed) = dict::parse_hit_detail(&state.db, resolved, &raw_detail);
+        let elapsed_us = started.elapsed().as_micros();
+        let mut out = Vec::with_capacity(1024);
+        let _ = write_dict_hit_json(
+            &mut out,
+            query,
+            &dict_entry,
+            resolved,
+            &detail_text,
+            detail_parsed.as_ref(),
+            prefix_match,
+            Some(elapsed_us),
+            None,
+        );
+        return Response::json(200, "OK", out);
+    }
+
     let result = state.db.search(query);
     let suggestions = if result.status == Status::NotFound && !query.is_empty() {
         state.db.suggest(query, 5)
@@ -538,6 +604,171 @@ fn api_suggest(raw: &str, limit: usize, state: &AppState) -> Response {
     let _ = write_suggestions_json(&mut out, &suggestions);
     let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
+}
+
+fn api_dict_list(state: &AppState) -> Response {
+    let (path_str, entries) = {
+        let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
+        (
+            guard
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            guard.entries().to_vec(),
+        )
+    };
+    let mut out = Vec::with_capacity(256 + entries.len() * 192);
+    let _ = out.write_all(b"{\"path\":");
+    let _ = write_json_str(&mut out, &path_str);
+    let _ = write!(out, ",\"count\":{},\"entries\":[", entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            let _ = out.write_all(b",");
+        }
+        let resolved = dict::resolve_entry(&state.db, e);
+        let _ = write_dict_entry_json(&mut out, e, resolved);
+    }
+    let _ = out.write_all(b"]}");
+    Response::json(200, "OK", out)
+}
+
+fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
+    let text = decode(body);
+    let fields = parse_json_object_strings(text.trim());
+    let pattern = fields
+        .get("pattern")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let mut mgmt_no = fields
+        .get("mgmt_no")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let mut road_address = fields
+        .get("road_address")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let mut detail = fields
+        .get("detail")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let note = fields
+        .get("note")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+
+    if pattern.is_empty() {
+        return Response::error(400, "Bad Request", "기억할 입력 주소나 별칭을 적어 주세요");
+    }
+    if mgmt_no.is_empty() && road_address.is_empty() {
+        return Response::error(
+            400,
+            "Bad Request",
+            "연결할 표준 도로명주소 또는 건물관리번호를 적어 주세요",
+        );
+    }
+
+    // DB에 연결 가능한 주소면 영구 불변 25자리 건물관리번호와 공식 기본 도로명주소를 자동으로 채운다.
+    if !mgmt_no.is_empty() {
+        if let Some(found) = state.db.get(&mgmt_no) {
+            road_address = found.road_address();
+        }
+    } else if !road_address.is_empty() {
+        let res = state.db.search(&road_address);
+        if res.status == Status::Confirmed {
+            if let Some(best) = res.best() {
+                mgmt_no = best.mgmt_no();
+                road_address = best.road_address();
+                if detail.is_empty() {
+                    let parsed_detail = res.detail.text();
+                    if !parsed_detail.is_empty() {
+                        detail = parsed_detail;
+                    }
+                }
+            }
+        }
+    }
+
+    let entry = DictEntry {
+        pattern,
+        mgmt_no,
+        road_address,
+        detail,
+        note,
+    };
+
+    let count = {
+        let mut guard = state.dict.write().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = guard.upsert(entry.clone()) {
+            return Response::error(500, "Internal Server Error", &err.to_string());
+        }
+        guard.entries().len()
+    };
+
+    let resolved = dict::resolve_entry(&state.db, &entry);
+    let mut out = Vec::with_capacity(256);
+    let _ = write!(out, "{{\"ok\":true,\"count\":{count},\"entry\":");
+    let _ = write_dict_entry_json(&mut out, &entry, resolved);
+    let _ = out.write_all(b"}");
+    Response::json(200, "OK", out)
+}
+
+fn api_dict_delete(query: &str, body: &[u8], state: &AppState) -> Response {
+    let pattern = query_param(query, "pattern").unwrap_or_else(|| {
+        let text = decode(body);
+        let fields = parse_json_object_strings(text.trim());
+        fields.get("pattern").cloned().unwrap_or_default()
+    });
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Response::error(400, "Bad Request", "삭제할 패턴을 지정해 주세요");
+    }
+    let (removed, count) = {
+        let mut guard = state.dict.write().unwrap_or_else(|e| e.into_inner());
+        match guard.remove(pattern) {
+            Ok(removed) => (removed, guard.entries().len()),
+            Err(err) => return Response::error(500, "Internal Server Error", &err.to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity(64);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"removed\":{removed},\"count\":{count}}}"
+    );
+    Response::json(200, "OK", out)
+}
+
+fn api_dict_export(state: &AppState) -> Response {
+    let tsv = {
+        let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
+        guard.to_tsv()
+    };
+    Response::tsv("kaddr-dict.tsv", tsv.into_bytes())
+}
+
+fn write_dict_entry_json(
+    out: &mut impl Write,
+    entry: &DictEntry,
+    resolved: Option<AddressEntry<'_>>,
+) -> io::Result<()> {
+    let resolved_road = resolved
+        .map(|e| e.road_address())
+        .unwrap_or_else(|| entry.road_address.clone());
+    let postal = resolved.map(|e| e.postal_code());
+    out.write_all(b"{\"pattern\":")?;
+    write_json_str(out, &entry.pattern)?;
+    out.write_all(b",\"mgmt_no\":")?;
+    write_json_str(out, &entry.mgmt_no)?;
+    out.write_all(b",\"road_address\":")?;
+    write_json_str(out, &entry.road_address)?;
+    out.write_all(b",\"resolved_road\":")?;
+    write_json_str(out, &resolved_road)?;
+    out.write_all(b",\"postal_code\":")?;
+    write_json_opt_str(out, postal)?;
+    out.write_all(b",\"detail\":")?;
+    write_json_str(out, &entry.detail)?;
+    out.write_all(b",\"note\":")?;
+    write_json_str(out, &entry.note)?;
+    write!(out, ",\"in_db\":{}}}", resolved.is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,12 +941,15 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut total = 0usize;
     let mut confirmed = 0usize;
     let mut auto_approved = 0usize;
+    let mut dict_hits = 0usize;
     let mut ambiguous = 0usize;
     let mut not_found = 0usize;
     let mut truncated = excel_table.as_ref().is_some_and(|t| t.truncated);
     let mut skipped_header = false;
     let mut orig_headers: Vec<String> = Vec::new();
     let mut dup_counts: HashMap<String, usize> = HashMap::new();
+    let dict_snapshot = state.dict.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut dict_resolved_cache: HashMap<String, Option<AddressEntry<'_>>> = HashMap::new();
 
     let mut process_row = |cells: &[&str]| -> bool {
         if cells.iter().all(|c| c.trim().is_empty()) {
@@ -738,6 +972,45 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
             return true;
         }
 
+        if !dict_snapshot.is_empty() {
+            if let Some(hit) = dict_snapshot.lookup(input) {
+                let resolved = *dict_resolved_cache
+                    .entry(hit.entry.pattern.clone())
+                    .or_insert_with(|| dict::resolve_entry(&state.db, hit.entry));
+                let (detail_text, detail_parsed) =
+                    dict::parse_hit_detail(&state.db, resolved, &hit.detail);
+                confirmed += 1;
+                dict_hits += 1;
+                if 1.0 >= threshold {
+                    auto_approved += 1;
+                }
+                let key_id = resolved
+                    .map(|e| e.mgmt_no())
+                    .or_else(|| (!hit.entry.mgmt_no.is_empty()).then(|| hit.entry.mgmt_no.clone()))
+                    .unwrap_or_else(|| hit.entry.road_address.clone());
+                if !key_id.is_empty() {
+                    let key = make_dup_key_opt(&key_id, detail_parsed.as_ref(), &detail_text);
+                    *dup_counts.entry(key).or_insert(0) += 1;
+                }
+                if total > 0 {
+                    let _ = out.write_all(b",");
+                }
+                let _ = write_dict_hit_json(
+                    &mut out,
+                    input,
+                    hit.entry,
+                    resolved,
+                    &detail_text,
+                    detail_parsed.as_ref(),
+                    hit.prefix_match,
+                    None,
+                    Some(cells),
+                );
+                total += 1;
+                return true;
+            }
+        }
+
         let result = state.db.search(input);
         match result.status {
             Status::Confirmed => {
@@ -746,7 +1019,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                     auto_approved += 1;
                 }
                 if let Some(best) = result.best() {
-                    let key = make_dup_key(&best.mgmt_no(), &result.detail.text());
+                    let key = make_dup_key_detail(&best.mgmt_no(), &result.detail);
                     *dup_counts.entry(key).or_insert(0) += 1;
                 }
             }
@@ -791,7 +1064,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let _ = write!(
         out,
-        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"truncated\":{truncated},\"orig_headers\":["
+        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"truncated\":{truncated},\"orig_headers\":["
     );
     for (i, h) in orig_headers.iter().enumerate() {
         if i > 0 {
@@ -846,8 +1119,36 @@ fn api_sample_xlsx() -> Response {
     }
 }
 
-/// 같은 건물·같은 상세 동/층/호를 가리키는 중복 그룹 비교 키.
-fn make_dup_key(mgmt_no: &str, detail: &str) -> String {
+/// 같은 건물·같은 상세 동/층/호를 가리키는 중복 그룹 비교 키 (`A동`↔`가동` 동일 처리).
+fn make_dup_key_detail(mgmt_no: &str, detail: &Detail) -> String {
+    if detail.dong.is_none() && detail.floor.is_none() && detail.ho.is_none() {
+        return format!("{mgmt_no}|");
+    }
+    let mut out = String::with_capacity(mgmt_no.len() + 24);
+    out.push_str(mgmt_no);
+    out.push('|');
+    if let Some(dong) = detail.canonical_dong_key() {
+        out.push_str("d:");
+        out.push_str(&dong);
+        out.push('|');
+    }
+    if let Some(floor) = detail.floor {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("f:{floor}|"));
+    }
+    if let Some(ho) = &detail.ho {
+        out.push_str("h:");
+        for c in ho.chars() {
+            if !c.is_whitespace() {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn make_dup_key_str(mgmt_no: &str, detail: &str) -> String {
     let mut out = String::with_capacity(mgmt_no.len() + 1 + detail.len());
     out.push_str(mgmt_no);
     out.push('|');
@@ -861,12 +1162,144 @@ fn make_dup_key(mgmt_no: &str, detail: &str) -> String {
     out
 }
 
+fn make_dup_key_opt(mgmt_no: &str, parsed: Option<&Detail>, raw_detail: &str) -> String {
+    match parsed {
+        Some(d) => make_dup_key_detail(mgmt_no, d),
+        None => make_dup_key_str(mgmt_no, raw_detail),
+    }
+}
+
 fn status_key(status: Status) -> &'static str {
     match status {
         Status::Confirmed => "confirmed",
         Status::Ambiguous => "ambiguous",
         Status::NotFound => "not_found",
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_dict_hit_json(
+    out: &mut impl Write,
+    input: &str,
+    dict_entry: &DictEntry,
+    resolved: Option<AddressEntry<'_>>,
+    detail: &str,
+    detail_parsed: Option<&Detail>,
+    prefix_match: bool,
+    elapsed_us: Option<u128>,
+    orig_cells: Option<&[&str]>,
+) -> io::Result<()> {
+    let normalized = match resolved {
+        Some(e) => e.road_address_with_detail(detail),
+        None => {
+            if detail.is_empty() {
+                dict_entry.road_address.clone()
+            } else {
+                format!("{}, {detail}", dict_entry.road_address)
+            }
+        }
+    };
+    let english = resolved.map(|e| e.english_road_address());
+    let jibun = resolved.and_then(|e| e.jibun_address());
+    let postal = resolved.map(|e| e.postal_code());
+    let mgmt = resolved
+        .map(|e| e.mgmt_no())
+        .or_else(|| (!dict_entry.mgmt_no.is_empty()).then(|| dict_entry.mgmt_no.clone()));
+    let road_code = resolved.map(|e| e.road_code());
+    let emd_seq = resolved.map(|e| e.emd_seq());
+    let legal_dong_code = resolved.map(|e| e.legal_dong_code());
+    let pnu = resolved.map(|e| e.pnu());
+    let bldg_confirmed = resolved.map(|e| {
+        if !e.building_name().is_empty() {
+            e.building_name()
+        } else {
+            e.building_name_registry()
+        }
+    });
+    let admin_dong = resolved.map(|e| e.admin_dong_name());
+    let dup_key = mgmt
+        .as_deref()
+        .or_else(|| {
+            (!dict_entry.road_address.is_empty()).then_some(dict_entry.road_address.as_str())
+        })
+        .map(|id| make_dup_key_opt(id, detail_parsed, detail));
+
+    out.write_all(b"{\"input\":")?;
+    write_json_str(out, input)?;
+    out.write_all(
+        ",\"status\":\"확정\",\"status_key\":\"confirmed\",\"code\":\"user_dict\",\"code_label\":\"내 사전으로 찾음\",\"from_dict\":true,\"dict_pattern\":"
+            .as_bytes(),
+    )?;
+    write_json_str(out, &dict_entry.pattern)?;
+    out.write_all(b",\"dict_note\":")?;
+    write_json_str(out, &dict_entry.note)?;
+    out.write_all(b",\"confidence\":1.0000,\"normalized\":")?;
+    write_json_str(out, &normalized)?;
+    out.write_all(b",\"english_address\":")?;
+    write_json_opt_str(out, english.as_deref().filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"jibun\":")?;
+    write_json_opt_str(out, jibun.as_deref())?;
+    out.write_all(b",\"postal_code\":")?;
+    write_json_opt_str(out, postal)?;
+    out.write_all(b",\"mgmt_no\":")?;
+    write_json_opt_str(out, mgmt.as_deref())?;
+    out.write_all(b",\"road_code\":")?;
+    write_json_opt_str(out, road_code.as_deref())?;
+    out.write_all(b",\"emd_seq\":")?;
+    write_json_opt_str(out, emd_seq.as_deref())?;
+    out.write_all(b",\"legal_dong_code\":")?;
+    write_json_opt_str(out, legal_dong_code.as_deref().filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"pnu\":")?;
+    write_json_opt_str(out, pnu.as_deref().filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"building_name\":")?;
+    write_json_opt_str(out, bldg_confirmed.filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"admin_dong\":")?;
+    write_json_opt_str(out, admin_dong.filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"dup_key\":")?;
+    write_json_opt_str(out, dup_key.as_deref())?;
+    out.write_all(b",\"detail\":")?;
+    write_json_str(out, detail)?;
+    out.write_all(b",\"total\":1,\"reason\":null")?;
+    if let Some(us) = elapsed_us {
+        write!(out, ",\"elapsed_us\":{us}")?;
+    }
+    if let Some(cells) = orig_cells {
+        out.write_all(b",\"orig\":[")?;
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            write_json_str(out, cell.trim())?;
+        }
+        out.write_all(b"]")?;
+    }
+    let mut explanation = Vec::with_capacity(3);
+    if prefix_match {
+        explanation.push(format!(
+            "내 사전 앞부분 일치: \"{}\" (+ 상세주소 \"{}\")",
+            dict_entry.pattern, detail
+        ));
+    } else {
+        explanation.push(format!("내 사전 정확 일치: \"{}\"", dict_entry.pattern));
+    }
+    if !dict_entry.note.is_empty() {
+        explanation.push(format!("사전 메모: {}", dict_entry.note));
+    }
+    if resolved.is_none() {
+        explanation.push("DB 미수록 사용자 직접 등록 주소".to_owned());
+    }
+    out.write_all(b",\"explanation\":[")?;
+    for (i, line) in explanation.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        write_json_str(out, line)?;
+    }
+    out.write_all(b"],\"candidates\":[")?;
+    if let Some(entry) = resolved {
+        write_candidate_json(out, entry, detail)?;
+    }
+    out.write_all(b"],\"suggestions\":[]}")
 }
 
 fn write_rich_result_json(
@@ -898,7 +1331,9 @@ fn write_rich_result_json(
         }
     });
     let admin_dong = confirmed.map(|e| e.admin_dong_name());
-    let dup_key = mgmt.as_deref().map(|m| make_dup_key(m, &detail));
+    let dup_key = mgmt
+        .as_deref()
+        .map(|m| make_dup_key_detail(m, &result.detail));
 
     out.write_all(b"{\"input\":")?;
     write_json_str(out, input)?;
@@ -910,7 +1345,7 @@ fn write_rich_result_json(
     write_json_str(out, result.code.code())?;
     out.write_all(b",\"code_label\":")?;
     write_json_str(out, result.code.label())?;
-    out.write_all(b",\"confidence\":")?;
+    out.write_all(b",\"from_dict\":false,\"confidence\":")?;
     match result.confidence {
         Some(p) => write!(out, "{p:.4}")?,
         None => out.write_all(b"null")?,
@@ -969,71 +1404,79 @@ fn write_rich_result_json(
         if i > 0 {
             out.write_all(b",")?;
         }
-        let road = entry.road_address_with_detail(&detail);
-        let eng = entry.english_road_address();
-        let j = entry.jibun_address();
-        let mgmt = entry.mgmt_no();
-        let rc = entry.road_code();
-        let seq = entry.emd_seq();
-        let ldc = entry.legal_dong_code();
-        let pnu_str = entry.pnu();
-        let bno = building_number(entry.main_no(), entry.sub_no());
-        let bldg = if !entry.building_name().is_empty() {
-            entry.building_name()
-        } else {
-            entry.building_name_registry()
-        };
-        out.write_all(b"{\"road_address\":")?;
-        write_json_str(out, &road)?;
-        out.write_all(b",\"english_address\":")?;
-        write_json_str(out, &eng)?;
-        out.write_all(b",\"jibun_address\":")?;
-        write_json_opt_str(out, j.as_deref())?;
-        out.write_all(b",\"postal_code\":")?;
-        write_json_str(out, entry.postal_code())?;
-        out.write_all(b",\"mgmt_no\":")?;
-        write_json_str(out, &mgmt)?;
-        out.write_all(b",\"road_code\":")?;
-        write_json_str(out, &rc)?;
-        out.write_all(b",\"emd_seq\":")?;
-        write_json_str(out, &seq)?;
-        out.write_all(b",\"legal_dong_code\":")?;
-        write_json_str(out, &ldc)?;
-        out.write_all(b",\"pnu\":")?;
-        write_json_str(out, &pnu_str)?;
-        out.write_all(b",\"sido\":")?;
-        write_json_str(out, entry.sido())?;
-        out.write_all(b",\"sigungu\":")?;
-        write_json_str(out, entry.sigungu())?;
-        out.write_all(b",\"emd_name\":")?;
-        write_json_str(out, entry.emd_name())?;
-        out.write_all(b",\"road_name\":")?;
-        write_json_str(out, entry.road_name())?;
-        out.write_all(b",\"building_no\":")?;
-        write_json_str(out, &bno)?;
-        out.write_all(b",\"level\":")?;
-        write_json_str(out, entry.level().label())?;
-        out.write_all(b",\"admin_dong\":")?;
-        write_json_str(out, entry.admin_dong_name())?;
-        out.write_all(b",\"building_name\":")?;
-        write_json_str(out, bldg)?;
-        out.write_all(b",\"building_name_registry\":")?;
-        write_json_str(out, entry.building_name_registry())?;
-        write!(
-            out,
-            ",\"is_apartment\":{},\"jibuns\":[",
-            entry.is_apartment()
-        )?;
-        for (ji, jb) in entry.jibuns().take(8).enumerate() {
-            if ji > 0 {
-                out.write_all(b",")?;
-            }
-            write_json_str(out, &jb.address())?;
-        }
-        out.write_all(b"]}")?;
+        write_candidate_json(out, *entry, &detail)?;
     }
     out.write_all(b"],\"suggestions\":[")?;
     write_suggestions_json(out, suggestions)?;
+    out.write_all(b"]}")
+}
+
+fn write_candidate_json(
+    out: &mut impl Write,
+    entry: AddressEntry<'_>,
+    detail: &str,
+) -> io::Result<()> {
+    let road = entry.road_address_with_detail(detail);
+    let eng = entry.english_road_address();
+    let j = entry.jibun_address();
+    let mgmt = entry.mgmt_no();
+    let rc = entry.road_code();
+    let seq = entry.emd_seq();
+    let ldc = entry.legal_dong_code();
+    let pnu_str = entry.pnu();
+    let bno = building_number(entry.main_no(), entry.sub_no());
+    let bldg = if !entry.building_name().is_empty() {
+        entry.building_name()
+    } else {
+        entry.building_name_registry()
+    };
+    out.write_all(b"{\"road_address\":")?;
+    write_json_str(out, &road)?;
+    out.write_all(b",\"english_address\":")?;
+    write_json_str(out, &eng)?;
+    out.write_all(b",\"jibun_address\":")?;
+    write_json_opt_str(out, j.as_deref())?;
+    out.write_all(b",\"postal_code\":")?;
+    write_json_str(out, entry.postal_code())?;
+    out.write_all(b",\"mgmt_no\":")?;
+    write_json_str(out, &mgmt)?;
+    out.write_all(b",\"road_code\":")?;
+    write_json_str(out, &rc)?;
+    out.write_all(b",\"emd_seq\":")?;
+    write_json_str(out, &seq)?;
+    out.write_all(b",\"legal_dong_code\":")?;
+    write_json_str(out, &ldc)?;
+    out.write_all(b",\"pnu\":")?;
+    write_json_str(out, &pnu_str)?;
+    out.write_all(b",\"sido\":")?;
+    write_json_str(out, entry.sido())?;
+    out.write_all(b",\"sigungu\":")?;
+    write_json_str(out, entry.sigungu())?;
+    out.write_all(b",\"emd_name\":")?;
+    write_json_str(out, entry.emd_name())?;
+    out.write_all(b",\"road_name\":")?;
+    write_json_str(out, entry.road_name())?;
+    out.write_all(b",\"building_no\":")?;
+    write_json_str(out, &bno)?;
+    out.write_all(b",\"level\":")?;
+    write_json_str(out, entry.level().label())?;
+    out.write_all(b",\"admin_dong\":")?;
+    write_json_str(out, entry.admin_dong_name())?;
+    out.write_all(b",\"building_name\":")?;
+    write_json_str(out, bldg)?;
+    out.write_all(b",\"building_name_registry\":")?;
+    write_json_str(out, entry.building_name_registry())?;
+    write!(
+        out,
+        ",\"is_apartment\":{},\"jibuns\":[",
+        entry.is_apartment()
+    )?;
+    for (ji, jb) in entry.jibuns().take(8).enumerate() {
+        if ji > 0 {
+            out.write_all(b",")?;
+        }
+        write_json_str(out, &jb.address())?;
+    }
     out.write_all(b"]}")
 }
 
@@ -1298,8 +1741,68 @@ fn extract_search_query(body: &str) -> String {
     body.to_string()
 }
 
-fn parse_json_string(s: &str) -> Option<String> {
-    let mut chars = s.chars();
+/// 평탄한 JSON 객체(`{"key":"value", ...}`)에서 문자열 필드를 안전하게 추출한다.
+fn parse_json_object_strings(s: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut chars = s.chars().peekable();
+    skip_json_ws(&mut chars);
+    if chars.next() != Some('{') {
+        return map;
+    }
+    loop {
+        skip_json_ws(&mut chars);
+        if matches!(chars.peek(), None | Some('}')) {
+            break;
+        }
+        let Some(key) = parse_json_string_iter(&mut chars) else {
+            break;
+        };
+        skip_json_ws(&mut chars);
+        if chars.next() != Some(':') {
+            break;
+        }
+        skip_json_ws(&mut chars);
+        match chars.peek().copied() {
+            Some('"') => {
+                let Some(val) = parse_json_string_iter(&mut chars) else {
+                    break;
+                };
+                map.insert(key, val);
+            }
+            Some(_) => {
+                // null / 숫자 / 불리언 등 단순 리터럴은 쉼표나 닫는 중괄호까지 건너뛴다.
+                while let Some(&c) = chars.peek() {
+                    if c == ',' || c == '}' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            None => break,
+        }
+        skip_json_ws(&mut chars);
+        match chars.peek().copied() {
+            Some(',') => {
+                chars.next();
+            }
+            Some('}') | None => break,
+            Some(_) => break,
+        }
+    }
+    map
+}
+
+fn skip_json_ws(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_json_string_iter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
     if chars.next()? != '"' {
         return None;
     }
@@ -1332,6 +1835,11 @@ fn parse_json_string(s: &str) -> Option<String> {
     None
 }
 
+fn parse_json_string(s: &str) -> Option<String> {
+    let mut chars = s.chars().peekable();
+    parse_json_string_iter(&mut chars)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1345,6 +1853,7 @@ mod tests {
         let stats = db.stats();
         AppState {
             db,
+            dict: RwLock::new(UserDict::in_memory()),
             stats,
             source_label: "sample".to_string(),
             from_cache: false,
@@ -1698,5 +2207,110 @@ mod tests {
         );
         assert_eq!(sample.status, 200);
         assert!(excel::is_xlsx_bytes(&sample.body));
+    }
+
+    #[test]
+    fn user_dict_api_and_equivalent_dong_duplicates_work() {
+        let state = sample_state();
+
+        // 1. 표준 도로명주소만 넣어도 DB에서 25자리 건물관리번호를 자동 연결해 기억한다.
+        let add = dispatch(
+            &Request {
+                method: "POST".to_owned(),
+                path: "/api/dict".to_owned(),
+                query: String::new(),
+                body: r#"{"pattern":"우리회사 본사","road_address":"서울특별시 가상구 가나다로 15-3","note":"사내 약칭"}"#
+                    .as_bytes()
+                    .to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(add.status, 200);
+        let add_str = String::from_utf8(add.body).unwrap();
+        assert!(add_str.contains("\"ok\":true"), "{add_str}");
+        assert!(add_str.contains("\"count\":1"), "{add_str}");
+        assert!(add_str.contains("\"in_db\":true"), "{add_str}");
+
+        // 2. 단건 조회: 패턴 + 뒤쪽 3F 상세주소까지 내 사전 확정 + 3층으로 정규화
+        let hit = dispatch(
+            &Request {
+                method: "POST".to_owned(),
+                path: "/api/search".to_owned(),
+                query: String::new(),
+                body: r#"{"query":"우리회사 본사 3F"}"#.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(hit.status, 200);
+        let hit_str = String::from_utf8(hit.body).unwrap();
+        assert!(hit_str.contains("\"code\":\"user_dict\""), "{hit_str}");
+        assert!(hit_str.contains("\"from_dict\":true"), "{hit_str}");
+        assert!(hit_str.contains("\"detail\":\"3층\""), "{hit_str}");
+        assert!(hit_str.contains("\"postal_code\":\"09902\""), "{hit_str}");
+
+        // 3. 일괄 정제: 내 사전 적중 + A동/가동 동일 세대 중복 묶기 확인
+        let batch_body = "우리회사 본사 A동 1203호\n서울특별시 가상구 가나다로 15-3 가동 1203호\n"
+            .as_bytes()
+            .to_vec();
+        let batch = dispatch(
+            &Request {
+                method: "POST".to_owned(),
+                path: "/api/batch".to_owned(),
+                query: "mode=lines&threshold=0.95".to_owned(),
+                body: batch_body,
+            },
+            &state,
+        );
+        assert_eq!(batch.status, 200);
+        let b_str = String::from_utf8(batch.body).unwrap();
+        assert!(b_str.contains("\"dict_hits\":1"), "{b_str}");
+        assert!(b_str.contains("\"duplicate_groups\":1"), "{b_str}");
+        assert!(b_str.contains("\"duplicate_rows\":2"), "{b_str}");
+
+        // 4. 목록 / TSV 내보내기 / 삭제
+        let list = dispatch(
+            &Request {
+                method: "GET".to_owned(),
+                path: "/api/dict".to_owned(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(list.status, 200);
+        assert!(
+            String::from_utf8(list.body)
+                .unwrap()
+                .contains("우리회사 본사")
+        );
+
+        let export = dispatch(
+            &Request {
+                method: "GET".to_owned(),
+                path: "/api/dict/export".to_owned(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(export.status, 200);
+        let tsv = String::from_utf8(export.body).unwrap();
+        assert!(tsv.starts_with("pattern\tmgmt_no\troad_address"), "{tsv}");
+        assert!(tsv.contains("우리회사 본사"), "{tsv}");
+
+        let del = dispatch(
+            &Request {
+                method: "DELETE".to_owned(),
+                path: "/api/dict".to_owned(),
+                query: "pattern=%EC%9A%B0%EB%A6%AC%ED%9A%8C%EC%82%AC%20%EB%B3%B8%EC%82%AC"
+                    .to_owned(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(del.status, 200);
+        let del_str = String::from_utf8(del.body).unwrap();
+        assert!(del_str.contains("\"removed\":true"), "{del_str}");
+        assert!(del_str.contains("\"count\":0"), "{del_str}");
     }
 }

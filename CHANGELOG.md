@@ -6,9 +6,12 @@
 
 ### 추가
 - **로컬 리퀴드 글래스 웹 GUI 및 HTTP JSON API (`kaddr ui`)**
-  - 외부 네트워크·CDN 의존 없는 단일 내장 웹 UI(단건 조회, 실시간 자동완성·검색어 하이라이트, 영문 도로명주소 및 정부 코드 상세 정보표, 엑셀 `.xlsx`/CSV/TSV 일괄 정제, 원본 열 유지·출력 열 선택, 같은 집·중복 주소 자동 묶기, UTF-8/CP949 자동 판별, `모호` 후보 수동 확정, 2층 추천 채택, `.xlsx`/CSV/TSV/JSONL 내보내기, 예제 엑셀 제공)
-  - 로컬 HTTP API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`)
+  - 외부 네트워크·CDN 의존 없는 단일 내장 웹 UI(단건 조회, 실시간 자동완성·검색어 하이라이트, 영문 도로명주소 및 정부 코드 상세 정보표, 엑셀 `.xlsx`/CSV/TSV 일괄 정제, 원본 열 유지·출력 열 선택, 같은 집·중복 주소 자동 묶기(`A동`↔`가동` 포함), UTF-8/CP949 자동 판별, `모호` 후보 수동 확정, 2층 추천 채택, `내 사전` 탭 및 "다음에도 기억하기" 자동 학습, `.xlsx`/CSV/TSV/JSONL 내보내기, 예제 엑셀 제공)
+  - 로컬 HTTP API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)
   - 헤더 길이 제한(`take`), DNS 리바인딩 방지용 `Host` 검증(`403`), 워커 패닉 복구(`catch_unwind`), 스트리밍 일괄 파싱·응답 직접 기록 적용
+- **실전 배송 상세주소 보강 및 로컬 사용자 사전 (`kaddr-core`, `kaddr-cli`)**
+  - 영문 층 표기(`3F`, `B1F`, `3F301호`), `호실`, 소문자 영문 동·호 대문자화, 뒤집힌 동·호(`1002호 102동`, `114-2호 203동`), 점 구분 숫자(`2.0.8동 5.1.0.1호`), 숫자 속 `o`/`O` 오타(`2o8-5oo1호`), 전각 숫자·하이픈 및 `Detail::canonical_dong_key` (`A동`↔`가동`) 지원
+  - 로컬 사용자 사전(`kaddr-dict.tsv`, `kaddr search --dict`, `kaddr ui --dict`, `/api/dict`)으로 수동 확정·직접 등록한 약칭·주소를 기억하고 앞부분 패턴 + 뒤쪽 상세주소까지 자동 정규화
 - **영문 도로명주소·정부 코드·실시간 자동완성 및 캐시 v2 (`kaddr-core`)**
   - `AddressEntry::english_road_address`, `road_code`, `emd_seq`, `legal_dong_code`, `pnu` 및 `AddressDb::autocomplete` 추가
   - 바이너리 캐시 v2(로마자 도로명 포함, 기존 v1 캐시 하위 호환 로드 유지)

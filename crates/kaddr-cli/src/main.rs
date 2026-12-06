@@ -12,6 +12,7 @@ use kaddr_core::{
     AddressDb, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
 };
 
+mod dict;
 mod excel;
 mod ui;
 
@@ -80,6 +81,9 @@ enum Command {
         /// 1층 엄격 조회가 `없음`일 때 2층 유연 추천 후보를 함께 보여줍니다
         #[arg(long)]
         suggest: bool,
+        /// 내가 고친 주소·사내 약칭을 우선 적용할 로컬 사용자 사전 파일(TSV)
+        #[arg(long)]
+        dict: Option<PathBuf>,
     },
     /// 도로명과 건물번호로 주소를 찾습니다.
     Lookup {
@@ -111,6 +115,9 @@ enum Command {
         /// 시작할 때 기본 브라우저를 자동으로 열지 않습니다
         #[arg(long)]
         no_open: bool,
+        /// 로컬 사용자 사전 파일 경로 (생략하면 DB 옆의 kaddr-dict.tsv 사용)
+        #[arg(long)]
+        dict: Option<PathBuf>,
     },
 }
 
@@ -127,6 +134,7 @@ fn main() -> Result<()> {
             format,
             quiet,
             suggest,
+            dict,
         } => search(
             db,
             &address.join(" "),
@@ -135,6 +143,7 @@ fn main() -> Result<()> {
             format,
             quiet,
             suggest,
+            dict,
         ),
         Command::Lookup {
             db,
@@ -148,11 +157,18 @@ fn main() -> Result<()> {
             host,
             port,
             no_open,
-        } => run_ui(db, host, port, !no_open),
+            dict,
+        } => run_ui(db, host, port, !no_open, dict),
     }
 }
 
-fn run_ui(db_path: PathBuf, host: String, port: u16, open_browser: bool) -> Result<()> {
+fn run_ui(
+    db_path: PathBuf,
+    host: String,
+    port: u16,
+    open_browser: bool,
+    dict_path: Option<PathBuf>,
+) -> Result<()> {
     let started = Instant::now();
     let (db, from_cache) = load(&db_path, false)?;
     if !from_cache {
@@ -160,6 +176,8 @@ fn run_ui(db_path: PathBuf, host: String, port: u16, open_browser: bool) -> Resu
         db.build_index();
         eprintln!("색인: {:.2}초", idx_started.elapsed().as_secs_f64());
     }
+    let resolved_dict = dict_path.unwrap_or_else(|| dict::UserDict::default_path_for(&db_path));
+    let user_dict = dict::UserDict::load(resolved_dict)?;
     let load_ms = started.elapsed().as_millis() as u64;
     let source_label = db_path
         .file_name()
@@ -168,6 +186,7 @@ fn run_ui(db_path: PathBuf, host: String, port: u16, open_browser: bool) -> Resu
         .unwrap_or_else(|| db_path.display().to_string());
     ui::serve(
         db,
+        user_dict,
         ui::UiConfig {
             host,
             port,
@@ -300,6 +319,7 @@ fn parse_number(number: &str) -> Result<(u32, u32)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search(
     db_path: PathBuf,
     address: &str,
@@ -308,11 +328,17 @@ fn search(
     format: OutputFormat,
     quiet: bool,
     with_suggest: bool,
+    dict_path: Option<PathBuf>,
 ) -> Result<()> {
     let has_address = !address.trim().is_empty();
     if has_address && input.is_some() {
         bail!("주소 인자와 --input 옵션은 함께 쓸 수 없습니다");
     }
+
+    let user_dict = match dict_path {
+        Some(p) => Some(dict::UserDict::load(p)?),
+        None => None,
+    };
 
     let (db, from_cache) = load(&db_path, quiet)?;
     let mut out: Box<dyn Write> = match &output {
@@ -330,15 +356,20 @@ fn search(
 
     if has_address {
         let query = address.trim();
+        if format == OutputFormat::Tsv {
+            write_tsv_header(&mut out)?;
+        }
+        if let Some(hit) = user_dict.as_ref().and_then(|d| d.lookup(query)) {
+            write_dict_formatted(&mut out, &db, query, &hit, format, false)?;
+            out.flush()?;
+            return Ok(());
+        }
         let result = db.search(query);
         let sugs = if with_suggest && result.status == Status::NotFound {
             db.suggest(query, 5)
         } else {
             Vec::new()
         };
-        if format == OutputFormat::Tsv {
-            write_tsv_header(&mut out)?;
-        }
         write_formatted(&mut out, query, &result, &sugs, format, false)?;
         out.flush()?;
         return Ok(());
@@ -357,6 +388,7 @@ fn search(
             .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
         search_lines(
             &db,
+            user_dict.as_ref(),
             BufReader::new(file),
             &mut out,
             false,
@@ -376,6 +408,7 @@ fn search(
         }
         search_lines(
             &db,
+            user_dict.as_ref(),
             stdin.lock(),
             &mut out,
             interactive_in,
@@ -391,8 +424,10 @@ fn search(
 /// 주소를 한 줄씩 읽어 찾는다. 빈 줄은 건너뛰며 UTF-8과 CP949를 모두 읽는다.
 /// `accept_quit`이면 터미널 입력으로 보고 종료 명령(`q`·`종료`)에서 멈춘다.
 /// `prompt`이면 출력도 터미널 텍스트 모드이므로 `주소>` 프롬프트와 검색 시간을 함께 출력한다.
+#[allow(clippy::too_many_arguments)]
 fn search_lines(
     db: &AddressDb,
+    user_dict: Option<&dict::UserDict>,
     mut input: impl BufRead,
     out: &mut impl Write,
     accept_quit: bool,
@@ -423,6 +458,17 @@ fn search_lines(
             break;
         }
         let started = Instant::now();
+        if let Some(hit) = user_dict.and_then(|d| d.lookup(address)) {
+            let elapsed = started.elapsed();
+            write_dict_formatted(out, db, address, &hit, format, !prompt)?;
+            if prompt {
+                writeln!(out, "({:.2}ms)", elapsed.as_secs_f64() * 1000.0)?;
+            }
+            if accept_quit {
+                out.flush()?;
+            }
+            continue;
+        }
         let result = db.search(address);
         let sugs = if with_suggest && result.status == Status::NotFound {
             db.suggest(address, 5)
@@ -439,6 +485,79 @@ fn search_lines(
         }
     }
     Ok(())
+}
+
+fn write_dict_formatted(
+    out: &mut impl Write,
+    db: &AddressDb,
+    input: &str,
+    hit: &dict::DictHit<'_>,
+    format: OutputFormat,
+    show_input: bool,
+) -> io::Result<()> {
+    let resolved = dict::resolve_entry(db, hit.entry);
+    let detail = dict::normalize_hit_detail(db, resolved, &hit.detail);
+    let road = match resolved {
+        Some(e) => e.road_address_with_detail(&detail),
+        None if !detail.is_empty() => format!("{}, {detail}", hit.entry.road_address),
+        None => hit.entry.road_address.clone(),
+    };
+    let jibun = resolved.and_then(|e| e.jibun_address());
+    let postal = resolved.map(|e| e.postal_code()).unwrap_or("");
+    let note_part = if hit.entry.note.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", hit.entry.note)
+    };
+    let explain = format!("내 사전 적용: {}{note_part}", hit.entry.pattern);
+
+    match format {
+        OutputFormat::Text => {
+            if show_input {
+                writeln!(out)?;
+                writeln!(out, "입력        {input}")?;
+            }
+            writeln!(out, "상태        확정")?;
+            writeln!(out, "신뢰도      1.0000")?;
+            writeln!(out, "처리 코드   user_dict (내 사전으로 찾음)")?;
+            writeln!(out, "읽은 내용   {explain}")?;
+            writeln!(out)?;
+            writeln!(out, "1. {road}")?;
+            if let Some(j) = &jibun {
+                writeln!(out, "   지번 {j}")?;
+            }
+            if !postal.is_empty() {
+                writeln!(out, "   우편번호 {postal}")?;
+            }
+            Ok(())
+        }
+        OutputFormat::Tsv => writeln!(
+            out,
+            "{}\t확정\tuser_dict\t{}\t{}\t{}\t{}\t1\t\t1.0000",
+            sanitize_tsv(input),
+            sanitize_tsv(&road),
+            sanitize_tsv(jibun.as_deref().unwrap_or("")),
+            sanitize_tsv(postal),
+            sanitize_tsv(&detail),
+        ),
+        OutputFormat::Jsonl => {
+            out.write_all(b"{\"input\":")?;
+            write_json_str(out, input)?;
+            out.write_all(
+                ",\"status\":\"확정\",\"code\":\"user_dict\",\"normalized\":".as_bytes(),
+            )?;
+            write_json_str(out, &road)?;
+            out.write_all(b",\"jibun\":")?;
+            write_json_opt_str(out, jibun.as_deref())?;
+            out.write_all(b",\"postal_code\":")?;
+            write_json_opt_str(out, (!postal.is_empty()).then_some(postal))?;
+            out.write_all(b",\"detail\":")?;
+            write_json_str(out, &detail)?;
+            out.write_all(b",\"total\":1,\"reason\":null,\"confidence\":1.0000,\"explanation\":[")?;
+            write_json_str(out, &explain)?;
+            writeln!(out, "]}}")
+        }
+    }
 }
 
 fn write_formatted(
@@ -732,6 +851,7 @@ mod tests {
         let mut out = Vec::new();
         search_lines(
             &sample(),
+            None,
             input.as_bytes(),
             &mut out,
             accept_quit,
@@ -809,6 +929,7 @@ mod tests {
         let mut out = Vec::new();
         search_lines(
             &sample(),
+            None,
             cp949.as_slice(),
             &mut out,
             false,
@@ -831,6 +952,7 @@ mod tests {
         let mut out = Vec::new();
         search_lines(
             &sample(),
+            None,
             input.as_slice(),
             &mut out,
             false,
@@ -919,6 +1041,7 @@ mod tests {
         let mut tsv = Vec::new();
         search_lines(
             &db,
+            None,
             "중앙로 10\n".as_bytes(),
             &mut tsv,
             false,
@@ -942,6 +1065,7 @@ mod tests {
         let mut jsonl = Vec::new();
         search_lines(
             &db,
+            None,
             "중앙로 10\n".as_bytes(),
             &mut jsonl,
             false,
@@ -967,5 +1091,54 @@ mod tests {
         assert_eq!(parse_number("15-3").unwrap(), (15, 3));
         assert!(parse_number("열두").is_err());
         assert!(parse_number("15-").is_err());
+    }
+
+    #[test]
+    fn search_lines_uses_user_dict_for_exact_and_prefix_queries() {
+        let mut dict = crate::dict::UserDict::in_memory();
+        dict.upsert(crate::dict::DictEntry {
+            pattern: "우리회사 본사".to_owned(),
+            mgmt_no: "1199010100100020000000001".to_owned(),
+            road_address: "서울특별시 가상구 가나다로 15-3 (가상동, 가상파크)".to_owned(),
+            detail: String::new(),
+            note: "사내 약칭".to_owned(),
+        })
+        .unwrap();
+
+        let mut tsv = Vec::new();
+        search_lines(
+            &sample(),
+            Some(&dict),
+            "우리회사 본사 3F\n".as_bytes(),
+            &mut tsv,
+            false,
+            false,
+            OutputFormat::Tsv,
+            false,
+        )
+        .unwrap();
+        let tsv = String::from_utf8(tsv).unwrap();
+        let row: Vec<&str> = tsv.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(row[1], "확정");
+        assert_eq!(row[2], "user_dict");
+        assert!(row[3].contains("가나다로 15-3, 3층"), "{row:?}");
+        assert_eq!(row[6], "3층");
+        assert_eq!(row[9], "1.0000");
+
+        let mut jsonl = Vec::new();
+        search_lines(
+            &sample(),
+            Some(&dict),
+            "우리회사 본사\n".as_bytes(),
+            &mut jsonl,
+            false,
+            false,
+            OutputFormat::Jsonl,
+            false,
+        )
+        .unwrap();
+        let jsonl = String::from_utf8(jsonl).unwrap();
+        assert!(jsonl.contains("\"code\":\"user_dict\""), "{jsonl}");
+        assert!(jsonl.contains("\"postal_code\":\"09902\""), "{jsonl}");
     }
 }

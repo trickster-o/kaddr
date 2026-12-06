@@ -27,6 +27,7 @@
 //! 숫자만 있는 토큰(`1203`)처럼 판별할 수 없는 값, `1층일부`의 `일부` 같은 보조어, 여러 개나 범위로 적은
 //! 층·호(`104 105호`, `1~3층`)는 버리지 않고 [`Detail::other`]에 남긴다.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// 건물번호 뒤에 적힌 상세주소를 나눈 것.
@@ -75,6 +76,15 @@ impl Detail {
             push(format_args!("{ho}호"));
         }
         out
+    }
+
+    /// 동·층·호 비교용 정규화 키.
+    ///
+    /// 빌라 등에서 `A동`과 `가동`, `B동`과 `나동`을 섞어 적는 경우를 같은 동으로 비교할 수 있도록
+    /// 영문 한 글자(`A`–`N`)와 한글 동(`가`–`하`)을 공통 순번으로 맞춘 값을 함께 지원한다.
+    pub fn canonical_dong_key(&self) -> Option<String> {
+        let dong = self.dong.as_deref()?;
+        Some(canonical_dong_token(dong))
     }
 
     /// 읽은 내용을 설명 줄로.
@@ -338,23 +348,33 @@ fn floor_at(tokens: &[&str], i: usize) -> Option<(i32, usize)> {
 /// 번호 뒤에 단위만 띄어 쓴 것(`1 층`, `102 호`, `상가 동`).
 fn spaced_unit(body: &str, unit: &str) -> Option<Part> {
     match unit {
-        "동" => dong_body(body).map(|d| Part::Dong(d.to_owned())),
-        "층" => floor_body(body).map(Part::Floor),
-        "호" => ho_body(body).map(|h| Part::Ho(h.to_owned())),
+        "동" => dong_body(body).map(Part::Dong),
+        "층" | "F" | "f" => floor_body(body).map(Part::Floor),
+        "호" | "호실" => ho_body(body).map(Part::Ho),
         _ => None,
     }
 }
 
 /// 여러 개를 적은 층·호를 찾아 [`Kind::Listed`]로 바꾼다.
 fn mark_lists(items: &mut [Item<'_, '_>]) {
-    // 동·층 뒤의 `114-2호`는 동·호 줄임 표기가 아니라 호수다. 상세주소는 동, 층, 호 순서로 쓴다.
+    // 동·층이 함께 적혀 있으면(앞이든 뒤든) `114-2호`처럼 `호`가 붙은 하이픈 번호는
+    // 동·호 줄임 표기가 아니라 호수다(`1층 114-2호`, `114-2호 1층`, `114-2호 203동`).
+    let has_explicit_dong_or_floor = items.iter().any(|item| {
+        !item.short_form
+            && matches!(
+                &item.kind,
+                Kind::Units(parts)
+                    if parts.iter().any(|p| matches!(p, Part::Dong(_) | Part::Floor(_)))
+            )
+    });
     let mut after_dong_or_floor = false;
     for item in items.iter_mut() {
         let short_form = item.short_form;
+        let has_ho_suffix = item.text.ends_with("호실") || item.text.ends_with('호');
         let Kind::Units(parts) = &mut item.kind else {
             continue;
         };
-        if short_form && after_dong_or_floor {
+        if short_form && (after_dong_or_floor || (has_explicit_dong_or_floor && has_ho_suffix)) {
             if let [Part::Dong(dong), Part::Ho(ho)] = parts.as_slice() {
                 *parts = vec![Part::Ho(format!("{dong}-{ho}"))];
             }
@@ -436,16 +456,102 @@ fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// 공식 줄임 표기 `101-1203`(끝에 `호`를 붙인 `101-1203호`도 받는다)의 (동, 호).
-fn short_form(token: &str) -> Option<(&str, &str)> {
-    let (dong, ho) = token.split_once('-')?;
-    let ho = ho.strip_suffix('호').unwrap_or(ho);
-    (is_digits(dong) && is_digits(ho)).then_some((dong, ho))
+/// 전각 숫자·전각 하이픈을 ASCII로 정규화한다. 해당 문자가 없으면 할당하지 않는다.
+fn normalize_fullwidth(s: &str) -> Cow<'_, str> {
+    let needs = s
+        .chars()
+        .any(|c| ('０'..='９').contains(&c) || matches!(c, '－' | '―' | '–' | '—'));
+    if !needs {
+        return Cow::Borrowed(s);
+    }
+    let out: String = s
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            '－' | '―' | '–' | '—' => '-',
+            _ => c,
+        })
+        .collect();
+    Cow::Owned(out)
+}
+
+/// 배송지 변화구 숫자 정규화:
+/// - `2.0.8`처럼 한 자리 숫자를 점(`.`)으로 2번 이상 띄어 적은 경우 → `208`
+/// - `2o8`, `5oo1`처럼 숫자와 섞여 들어간 알파벳 `o`/`O` → `208`, `5001`
+///
+/// 순수 문자 `O`나 소수점 `1.5`는 건드리지 않는다.
+fn normalize_quirky_digits(s: &str) -> Option<String> {
+    if is_digits(s) {
+        return Some(s.to_owned());
+    }
+    if s.contains('.') {
+        let mut dots = 0usize;
+        let mut out = String::with_capacity(s.len());
+        let mut parts = s.split('.');
+        for part in &mut parts {
+            if part.len() != 1 || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            out.push_str(part);
+            dots += 1;
+        }
+        // 최소 `2.0.8` 형태(세 조각, 점 2개 이상)만 허용해 `1.5층` 같은 소수와 구별한다.
+        return (dots >= 3).then_some(out);
+    }
+    if s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().any(|b| b == b'o' || b == b'O')
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'o' || b == b'O')
+    {
+        let fixed: String = s
+            .bytes()
+            .map(|b| {
+                if b == b'o' || b == b'O' {
+                    '0'
+                } else {
+                    b as char
+                }
+            })
+            .collect();
+        return Some(fixed);
+    }
+    None
+}
+
+/// 빌라 등에서 `A동`↔`가동`, `B동`↔`나동` 혼용 비교용 정규화 키.
+fn canonical_dong_token(dong: &str) -> String {
+    const KO_ORDER: [char; 14] = [
+        '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
+    ];
+    let mut chars = dong.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if let Some(pos) = KO_ORDER.iter().position(|&k| k == c) {
+            return format!("#{}", pos + 1);
+        }
+        let up = c.to_ascii_uppercase();
+        if ('A'..='N').contains(&up) {
+            return format!("#{}", (up as u8 - b'A') as usize + 1);
+        }
+    }
+    dong.to_ascii_uppercase()
+}
+
+/// 공식 줄임 표기 `101-1203`(끝에 `호`·`호실`, 전각 숫자, `2o8-5oo1호` 포함)의 (동, 호).
+fn short_form(token: &str) -> Option<(String, String)> {
+    let norm = normalize_fullwidth(token);
+    let (dong, ho) = norm.split_once('-')?;
+    let ho = ho
+        .strip_suffix("호실")
+        .or_else(|| ho.strip_suffix('호'))
+        .unwrap_or(ho);
+    let dong = normalize_quirky_digits(dong)?;
+    let ho = normalize_quirky_digits(ho)?;
+    Some((dong, ho))
 }
 
 /// 단위 없이 층이나 호의 번호만 적은 토큰인지 (`104`, `B101`, `1-13`, `C-104`, `지상1`).
 fn bare_number(token: &str) -> bool {
-    !token.contains(['동', '층', '호']) && (ho_like(token) || floor_like(token))
+    !token.contains(['동', '층', '호', 'F', 'f']) && (ho_like(token) || floor_like(token))
 }
 
 fn ho_like(token: &str) -> bool {
@@ -458,20 +564,36 @@ fn floor_like(token: &str) -> bool {
 
 /// 토큰 하나를 동·층·호로 파싱한다. 토큰 전체를 소비하지 못하면 `None`.
 fn parse_units(token: &str) -> Option<Vec<Part>> {
+    let norm = normalize_fullwidth(token);
+    let token = norm.as_ref();
     if let Some((dong, ho)) = short_form(token) {
-        return Some(vec![Part::Dong(dong.to_owned()), Part::Ho(ho.to_owned())]);
+        return Some(vec![Part::Dong(dong), Part::Ho(ho)]);
     }
     let mut parts: Vec<Part> = Vec::new();
     let mut rest = token;
     while !rest.is_empty() {
-        let (at, unit) = rest
-            .char_indices()
-            .find(|&(_, c)| matches!(c, '동' | '층' | '호'))?;
+        let (at, unit) = rest.char_indices().find(|&(idx, c)| {
+            matches!(c, '동' | '층' | '호')
+                || (matches!(c, 'F' | 'f')
+                    && idx > 0
+                    && rest.as_bytes()[..idx]
+                        .last()
+                        .is_some_and(u8::is_ascii_digit))
+        })?;
         let body = &rest[..at];
-        let part = match unit {
-            '동' => Part::Dong(dong_body(body)?.to_owned()),
-            '층' => Part::Floor(floor_body(body)?),
-            _ => Part::Ho(ho_body(body)?.to_owned()),
+        let (part, step) = match unit {
+            '동' => (Part::Dong(dong_body(body)?), unit.len_utf8()),
+            '층' | 'F' | 'f' => (Part::Floor(floor_body(body)?), unit.len_utf8()),
+            _ => {
+                // `301호실`은 `301호`와 동일하게 읽는다.
+                let after = &rest[at + unit.len_utf8()..];
+                let extra = if after.starts_with('실') {
+                    '실'.len_utf8()
+                } else {
+                    0
+                };
+                (Part::Ho(ho_body(body)?), unit.len_utf8() + extra)
+            }
         };
         // 한 토큰에 같은 단위(동/층/호)가 중복되면 파싱하지 않는다.
         if parts
@@ -481,7 +603,7 @@ fn parse_units(token: &str) -> Option<Vec<Part>> {
             return None;
         }
         parts.push(part);
-        rest = &rest[at + unit.len_utf8()..];
+        rest = &rest[at + step..];
     }
     (!parts.is_empty()).then_some(parts)
 }
@@ -510,21 +632,26 @@ const BUILDING_PARTS: [&str; 18] = [
 ];
 
 /// 동번호: 숫자, 로마자 한 글자, 한글 한 글자 (`101`, `A`, `가`). 앞의 `제`는 뗀다(`제1동`).
-/// 건물 부분 이름 뒤에 번호를 붙인 것(`상가1`, `상가A`, `근린생활시설-1`, `주건축물제1`, `주2`)은
-/// 그대로 받는다.
-fn dong_body(body: &str) -> Option<&str> {
-    let plain = |s: &str| {
+/// 건물 부분 이름 뒤에 번호를 붙인 것(`상가1`, `상가A`, `근린생활시설-1`, `주건축물제1`, `주2`)과
+/// 배송지 변화구(`2.0.8`, `2o8`, 소문자 `a`)도 정규화해 받는다.
+fn dong_body(body: &str) -> Option<String> {
+    let norm = normalize_fullwidth(body);
+    let body = norm.as_ref();
+    let plain = |s: &str| -> Option<String> {
+        if let Some(digits) = normalize_quirky_digits(s) {
+            return Some(digits);
+        }
         let mut chars = s.chars();
-        let single = match (chars.next(), chars.next()) {
-            (Some(c), None) => c.is_ascii_alphabetic() || ('가'..='힣').contains(&c),
-            _ => false,
-        };
-        is_digits(s) || single
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase().to_string()),
+            (Some(c), None) if ('가'..='힣').contains(&c) => Some(c.to_string()),
+            _ => None,
+        }
     };
-    if plain(body) {
-        return Some(body);
+    if let Some(p) = plain(body) {
+        return Some(p);
     }
-    if let Some(number) = body.strip_prefix('제').filter(|n| plain(n)) {
+    if let Some(number) = body.strip_prefix('제').and_then(plain) {
         return Some(number);
     }
     // 건물 부분 이름 + 번호
@@ -537,13 +664,25 @@ fn dong_body(body: &str) -> Option<&str> {
     let suffix = suffix.strip_prefix('제').unwrap_or(suffix);
     let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
     let alpha = suffix.len() == 1 && suffix.bytes().all(|b| b.is_ascii_alphabetic());
-    (suffix.is_empty() || is_digits(suffix) || alpha).then_some(body)
+    if suffix.is_empty() || is_digits(suffix) {
+        return Some(body.to_owned());
+    }
+    if alpha {
+        let prefix_len = body.len() - suffix.len();
+        return Some(format!(
+            "{}{}",
+            &body[..prefix_len],
+            suffix.to_ascii_uppercase()
+        ));
+    }
+    None
 }
 
 /// 층수: `3`, `지상3`, `지하1`, `지1`, `B1` (지하는 음수). 앞의 `제`는 뗀다(`제2층`).
 /// 층수 없이 지하층만 적은 `지층`·`지하층`은 지하 1층으로 본다.
 fn floor_body(body: &str) -> Option<i32> {
-    let body = body.strip_prefix('제').unwrap_or(body);
+    let norm = normalize_fullwidth(body);
+    let body = norm.strip_prefix('제').unwrap_or(norm.as_ref());
     if body == "지하" || body == "지" {
         return Some(-1);
     }
@@ -566,14 +705,31 @@ fn floor_body(body: &str) -> Option<i32> {
 }
 
 /// 호수: 숫자, 앞에 로마자 한 글자를 붙인 것, 하이픈으로 이은 것
-/// (`1203`, `B101`, `114-2`, `B-141`, `B126-1`). 앞의 `제`는 뗀다(`제1호`).
-fn ho_body(body: &str) -> Option<&str> {
-    let body = body.strip_prefix('제').unwrap_or(body);
-    let number = match body.strip_prefix(|c: char| c.is_ascii_alphabetic()) {
-        Some(rest) => rest.strip_prefix('-').unwrap_or(rest),
-        None => body,
-    };
-    number.split('-').all(is_digits).then_some(body)
+/// (`1203`, `B101`, `114-2`, `B-141`, `B126-1`) 및 변화구(`5.1.0.1`, `5oo1`, `b101`).
+/// 앞의 `제`는 뗀다(`제1호`).
+fn ho_body(body: &str) -> Option<String> {
+    let norm = normalize_fullwidth(body);
+    let body = norm.strip_prefix('제').unwrap_or(norm.as_ref());
+    if let Some(digits) = normalize_quirky_digits(body) {
+        return Some(digits);
+    }
+    if let Some(first) = body.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+        let rest = &body[first.len_utf8()..];
+        let (has_dash, num_part) = match rest.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        if !num_part.is_empty() && num_part.split('-').all(is_digits) {
+            let up = first.to_ascii_uppercase();
+            return Some(if has_dash {
+                format!("{up}-{num_part}")
+            } else {
+                format!("{up}{num_part}")
+            });
+        }
+        return None;
+    }
+    body.split('-').all(is_digits).then(|| body.to_owned())
 }
 
 #[cfg(test)]
@@ -776,6 +932,53 @@ mod tests {
         assert_eq!(
             lines,
             ["상세주소: 101동 1203호", "상세주소로 읽지 못한 부분: 상가"]
+        );
+    }
+
+    #[test]
+    fn real_delivery_detail_variants_are_normalized() {
+        for (input, expected) in [
+            // 영문 층 표기 및 호실
+            ("3F", "3층"),
+            ("3f 301호실", "3층 301호"),
+            ("B1F 102호", "지하1층 102호"),
+            ("3F301호", "3층 301호"),
+            // 동·호수 역순 및 하이픈 호수 역순
+            ("1002호 102동", "102동 1002호"),
+            ("1002호102동", "102동 1002호"),
+            ("114-2호 1층", "1층 114-2호"),
+            ("114-2호 203동", "203동 114-2호"),
+            // 소문자 알파벳 동·호 대문자 정규화
+            ("a동 b101호", "A동 B101호"),
+            ("상가a동 2F", "상가A동 2층"),
+            // 배송지 특이 표기(점 구분, 숫자 0↔알파벳 o 오타, 전각 숫자)
+            ("2.0.8동 5.1.0.1호", "208동 5101호"),
+            ("2o8동 5oo1호", "208동 5001호"),
+            ("2o8-5oo1호", "208동 5001호"),
+            ("１０１동 １２０３호", "101동 1203호"),
+            ("１０１－１２０３", "101동 1203호"),
+        ] {
+            let d = split_plain(input);
+            assert_eq!(d.text(), expected, "{input}: {d:?}");
+            assert!(d.other.is_empty(), "{input}: {:?}", d.other);
+        }
+
+        // 순수 알파벳 O동과 소수점 층수(1.5층)는 오해석하지 않는다.
+        assert_eq!(split_plain("O동").text(), "O동");
+        assert_eq!(split_plain("1.5층").other, ["1.5층"]);
+
+        // 영문·한글 동 혼용 비교 키(`A동` ↔ `가동`, `B동` ↔ `나동`)
+        assert_eq!(
+            split_plain("A동 201호").canonical_dong_key(),
+            split_plain("가동 201호").canonical_dong_key()
+        );
+        assert_eq!(
+            split_plain("b동").canonical_dong_key(),
+            split_plain("나동").canonical_dong_key()
+        );
+        assert_ne!(
+            split_plain("A동").canonical_dong_key(),
+            split_plain("나동").canonical_dong_key()
         );
     }
 }
