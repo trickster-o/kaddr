@@ -58,6 +58,10 @@ pub enum Kind {
     Typo,
     /// 도로명의 한 글자에서 모음 하나가 틀리고 건물번호와 붙여 씀 (세종대러209)
     TypoGlued,
+    /// 도로명에서 끝 글자가 아닌 한글 한 글자가 빠짐 (세대로 209)
+    TypoMissing,
+    /// 도로명에서 끝 글자가 아닌 한글 한 글자가 겹침 (세종대대로 209)
+    TypoExtra,
     /// 대표지번 주소로 입력
     Jibun,
     /// 대표지번의 법정동 자리에 행정동을 씀 (역삼1동 …-…). 행정동과 법정동이 다르고 법정리가 없는 지번만
@@ -86,7 +90,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 35] = [
+    pub const ALL: [Kind; 37] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -110,6 +114,8 @@ impl Kind {
         Kind::DetailBasement,
         Kind::Typo,
         Kind::TypoGlued,
+        Kind::TypoMissing,
+        Kind::TypoExtra,
         Kind::Jibun,
         Kind::AdminJibun,
         Kind::NoSigunguName,
@@ -150,6 +156,8 @@ impl Kind {
             Kind::DetailBasement => "detail_basement",
             Kind::Typo => "typo",
             Kind::TypoGlued => "typo_glued",
+            Kind::TypoMissing => "typo_missing",
+            Kind::TypoExtra => "typo_extra",
             Kind::Jibun => "jibun",
             Kind::AdminJibun => "admin_jibun",
             Kind::NoSigunguName => "no_sigungu_name",
@@ -195,6 +203,8 @@ impl Kind {
             Kind::DetailBasement => "상세주소 (지하층)",
             Kind::Typo => "도로명 오타 1자",
             Kind::TypoGlued => "도로명 오타 + 번호 붙여 쓰기",
+            Kind::TypoMissing => "도로명 한 글자 빠짐",
+            Kind::TypoExtra => "도로명 한 글자 겹침",
             Kind::Jibun => "지번주소 입력",
             Kind::AdminJibun => "행정동 + 지번",
             Kind::NoSigunguName => "시군구 생략 + 건물명",
@@ -236,6 +246,8 @@ impl Kind {
             Kind::DetailBasement => "서울특별시 종로구 세종대로 209 지하 1층",
             Kind::Typo => "서울특별시 종로구 세종대러 209",
             Kind::TypoGlued => "서울특별시 종로구 세종대러209",
+            Kind::TypoMissing => "서울특별시 종로구 세대로 209",
+            Kind::TypoExtra => "서울특별시 종로구 세종대대로 209",
             Kind::Jibun => "서울특별시 종로구 세종로 77-6",
             Kind::AdminJibun => "서울특별시 강남구 역삼1동 …-… (법정동 자리에 행정동)",
             Kind::NoSigunguName => "서울특별시 세종대로 209 정부서울청사",
@@ -706,7 +718,46 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
         let input = p.body(Some(p.sido), Some(&wrong), true);
         out.push((Kind::TypoGlued, input, None));
     }
+    // 한 글자 빠짐·겹침 오타도 난수를 쓰지 않고 맨 뒤에 둔다.
+    if let Some(missing) = missing_syllable(p.road_name, e.main_no()) {
+        let input = p.body(Some(p.sido), Some(&missing), false);
+        out.push((Kind::TypoMissing, input, None));
+    }
+    if let Some(extra) = extra_syllable(p.road_name, e.main_no()) {
+        let input = p.body(Some(p.sido), Some(&extra), false);
+        out.push((Kind::TypoExtra, input, None));
+    }
     out
+}
+
+/// 도로명에서 끝 글자가 아닌 한글 음절 하나를 뺀 이름. 뺀 뒤에도 한글이 2음절 이상 남을 때만 만든다.
+/// 위치는 `which`로 결정적으로 고른다.
+pub fn missing_syllable(road: &str, which: u32) -> Option<String> {
+    let hangul_total = road.chars().filter(|c| ('가'..='힣').contains(c)).count();
+    if hangul_total < 3 {
+        return None;
+    }
+    let candidates: Vec<(usize, char)> = road
+        .char_indices()
+        .filter(|&(at, c)| ('가'..='힣').contains(&c) && at + c.len_utf8() < road.len())
+        .collect();
+    let &(at, c) = candidates.get(which as usize % candidates.len().max(1))?;
+    Some(format!("{}{}", &road[..at], &road[at + c.len_utf8()..]))
+}
+
+/// 도로명에서 끝 글자가 아닌 한글 음절 하나를 한 번 더 쓴 이름 (`세종대대로`). 한글이 2음절 이상일 때만 만든다.
+/// 위치는 `which`로 결정적으로 고른다.
+pub fn extra_syllable(road: &str, which: u32) -> Option<String> {
+    let hangul_total = road.chars().filter(|c| ('가'..='힣').contains(c)).count();
+    if hangul_total < 2 {
+        return None;
+    }
+    let candidates: Vec<(usize, char)> = road
+        .char_indices()
+        .filter(|&(at, c)| ('가'..='힣').contains(&c) && at + c.len_utf8() < road.len())
+        .collect();
+    let &(at, c) = candidates.get(which as usize % candidates.len().max(1))?;
+    Some(format!("{}{c}{}", &road[..at], &road[at..]))
 }
 
 /// `○○로N길`·`○○로N번길`·`○○로N가길`을 띄어 쓴 이름. `which`(0~2)를 3으로 나눈 나머지로 띄우는 자리를
@@ -798,6 +849,19 @@ mod tests {
             }
         }
         assert_eq!(typo("123", &mut rng), None);
+    }
+
+    #[test]
+    fn missing_and_extra_syllable_pick_non_last_hangul() {
+        assert_eq!(missing_syllable("세종대로", 0).as_deref(), Some("종대로"));
+        assert_eq!(missing_syllable("세종대로", 1).as_deref(), Some("세대로"));
+        assert_eq!(missing_syllable("세종대로", 2).as_deref(), Some("세종로"));
+        assert_eq!(missing_syllable("별빛로8길", 2).as_deref(), Some("별빛8길"));
+        // 2음절 도로명은 빠짐 변형을 만들지 않고, 겹침은 만든다.
+        assert_eq!(missing_syllable("중로", 0), None);
+        assert_eq!(extra_syllable("중로", 0).as_deref(), Some("중중로"));
+        assert_eq!(extra_syllable("세종대로", 2).as_deref(), Some("세종대대로"));
+        assert_eq!(extra_syllable("1길", 0), None);
     }
 
     #[test]

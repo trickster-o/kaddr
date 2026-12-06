@@ -72,39 +72,65 @@ pub(crate) struct Index {
 
 /// 오타를 고쳐 읽을 때 견줄 이름(도로명·법정동·법정리·행정동)의 색인.
 ///
-/// 이름마다 한글 음절을 하나씩 비운 키를 둔다(`세종대로` → `_종대로`, `세_대로`, `세종_로`, `세종대_`).
-/// 한 글자만 다른 두 이름은 그 글자를 비운 키가 같으므로, 적은 이름의 키로 찾은 이름만 견주면 된다.
+/// - `by_key`: 이름마다 한글 음절을 하나씩 비운 키(`세종대로` → `_종대로`, `세_대로`, `세종_로`, `세종대_`).
+///   한 글자만 다른 두 이름은 그 글자를 비운 키가 같으므로 적은 이름의 키로 찾은 이름만 견주면 된다.
+/// - `by_deleted`: 끝 글자가 아닌 한글 음절 하나를 뺀 키(`세종대로` → `종대로`, `세대로`, `세종로`).
+///   한 글자가 빠진 입력 자체의 해시로 찾으면 원래 이름 후보가 바로 나온다.
+///
 /// 캐시에 넣지 않고 처음 쓸 때 만든다.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct TypoIndex {
-    /// (키의 해시, 이름 번호). 해시 순.
+    /// 한 글자를 비운 키의 (해시, 이름 번호). 해시 순.
     by_key: Vec<(u32, Sym)>,
+    /// 끝 글자가 아닌 한글 음절 하나를 뺀 키의 (해시, 이름 번호). 해시 순.
+    by_deleted: Vec<(u32, Sym)>,
 }
 
 impl TypoIndex {
     pub fn build(db: &AddressDb) -> TypoIndex {
         let index = db.index();
         let mut by_key = Vec::new();
+        let mut by_deleted = Vec::new();
         for sym in 0..crate::db::to_u32(db.names.len()) {
             if index.kinds_of(sym) & (ROAD | PLACE | ADMIN) != 0 {
                 let name = db.names.get(sym);
                 by_key.extend(blank_keys(name).map(|key| (key, sym)));
+                by_deleted.extend(deleted_keys(name).map(|key| (key, sym)));
             }
         }
         by_key.sort_unstable();
-        TypoIndex { by_key }
+        by_key.shrink_to_fit();
+        by_deleted.sort_unstable();
+        by_deleted.dedup();
+        by_deleted.shrink_to_fit();
+        TypoIndex { by_key, by_deleted }
     }
 
     /// `name`과 한글 음절 하나를 빼고 같은 이름의 번호. 해시만 같은 이름이 섞일 수 있다.
     pub fn one_syllable_apart<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Sym> + 'a {
-        blank_keys(name).flat_map(|key| {
-            let start = self.by_key.partition_point(|&(k, _)| k < key);
-            self.by_key[start..]
-                .iter()
-                .take_while(move |&&(k, _)| k == key)
-                .map(|&(_, sym)| sym)
-        })
+        blank_keys(name).flat_map(|key| lookup_hash(&self.by_key, key))
     }
+
+    /// 끝 글자가 아닌 한글 음절 하나를 뺐을 때 `name`과 같아지는 이름의 번호.
+    /// 해시만 같은 이름이 섞일 수 있으므로 부르는 쪽에서 문자열을 다시 확인한다.
+    pub fn one_syllable_longer(&self, name: &str) -> impl Iterator<Item = Sym> + '_ {
+        lookup_hash(&self.by_deleted, fnv_chars(name.chars()))
+    }
+}
+
+fn lookup_hash(table: &[(u32, Sym)], key: u32) -> impl Iterator<Item = Sym> + '_ {
+    let start = table.partition_point(|&(k, _)| k < key);
+    table[start..]
+        .iter()
+        .take_while(move |&&(k, _)| k == key)
+        .map(|&(_, sym)| sym)
+}
+
+fn fnv_chars(chars: impl Iterator<Item = char>) -> u32 {
+    let hash = chars.fold(0xcbf2_9ce4_8422_2325_u64, |hash, c| {
+        (hash ^ u64::from(u32::from(c))).wrapping_mul(0x0100_0000_01b3)
+    });
+    (hash ^ (hash >> 32)) as u32
 }
 
 /// 한글 음절을 하나씩 비운 키의 해시 (FNV-1a).
@@ -113,13 +139,26 @@ fn blank_keys(name: &str) -> impl Iterator<Item = u32> + '_ {
     name.char_indices()
         .filter(move |&(_, c)| syllable(c))
         .map(move |(at, _)| {
-            let hash = name
-                .char_indices()
-                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, (i, c)| {
-                    let c = if i == at { '_' } else { c };
-                    (hash ^ u64::from(u32::from(c))).wrapping_mul(0x0100_0000_01b3)
-                });
-            (hash ^ (hash >> 32)) as u32
+            fnv_chars(
+                name.char_indices()
+                    .map(move |(i, c)| if i == at { '_' } else { c }),
+            )
+        })
+}
+
+/// 끝 글자가 아닌 한글 음절을 하나씩 뺀 키의 해시 (FNV-1a).
+/// 빠짐 교정은 적은 이름에 한글 음절이 2개 이상일 때만 찾으므로 원래 이름은 3음절 이상만 넣는다.
+fn deleted_keys(name: &str) -> impl Iterator<Item = u32> + '_ {
+    let syllable = |c: char| ('가'..='힣').contains(&c);
+    let enough = name.chars().filter(|&c| syllable(c)).count() >= 3;
+    name.char_indices()
+        .filter(move |&(at, c)| enough && syllable(c) && at + c.len_utf8() < name.len())
+        .map(move |(at, _)| {
+            fnv_chars(
+                name.char_indices()
+                    .filter(move |&(i, _)| i != at)
+                    .map(|(_, c)| c),
+            )
         })
 }
 

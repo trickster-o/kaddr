@@ -2216,6 +2216,197 @@ fn glued_road_typo_is_corrected() {
     );
 }
 
+#[test]
+fn missing_and_extra_syllable_typos_are_corrected() {
+    let db = typo_roads();
+    for (input, fixed, mgmt) in [
+        (
+            "누리시 새터면 들로 7",
+            "도로명 오타로 보고 고쳐 읽음: 들로 → 들판로 (한 글자 빠짐)",
+            "4599031021000300000000011",
+        ),
+        (
+            "가상도 누리시 별빛8길 5",
+            "도로명 오타로 보고 고쳐 읽음: 별빛8길 → 별빛로8길 (한 글자 빠짐)",
+            "4599010100000100000000011",
+        ),
+        (
+            "누리시 새터면 들들판로 7",
+            "도로명 오타로 보고 고쳐 읽음: 들들판로 → 들판로 (한 글자 겹침)",
+            "4599031021000300000000011",
+        ),
+        (
+            "가상도 누리시 가람람로 9",
+            "도로명 오타로 보고 고쳐 읽음: 가람람로 → 가람로 (한 글자 겹침)",
+            "4599010100000220000000011",
+        ),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(result.status, Status::Confirmed, "{input}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+        assert!(
+            has_line(&result, fixed),
+            "{input}: {:?}",
+            result.explanation
+        );
+    }
+
+    // 붙여 쓴 입력에서도 한 글자 빠짐·겹침을 고쳐 읽는다.
+    let result = db.search("누리시 새터면 들로7");
+    assert_eq!(result.code, Code::CorrectedRoad, "{result:?}");
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "4599031021000300000000011"
+    );
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 들로 → 들판로 (한 글자 빠짐)"
+    ));
+
+    let result = db.search("누리시 새터면 들들판로7");
+    assert_eq!(result.code, Code::CorrectedRoad, "{result:?}");
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "4599031021000300000000011"
+    );
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 들들판로 → 들판로 (한 글자 겹침)"
+    ));
+}
+
+#[test]
+fn missing_and_extra_syllable_typos_keep_guards() {
+    let db = typo_roads();
+    // `가로`는 가람로·가름로 두 도로명에서 한 글자가 빠진 이름이라 모호로 둔다.
+    let result = db.search("가로 5");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 2);
+
+    // 마지막 음절 빠짐·겹침과 숫자 빠짐·겹침은 고치지 않는다.
+    for input in [
+        "누리시 새터면 들판 7",
+        "누리시 새터면 들판로가 7",
+        "가상도 누리시 별빛로길 5",
+        "가상도 누리시 별빛로88길 5",
+        "누리시 새터면 로 7",
+    ] {
+        assert_eq!(db.search(input).code, Code::UnknownRoad, "{input}");
+    }
+
+    // 한 자모 후보가 있으면 빠짐·겹침 후보를 섞지 않고, 지번으로도 읽히면 고치지 않는다.
+    let mut guarded_db = AddressDb::new();
+    guarded_db
+        .add_text(
+            "\
+119909000001|가람로|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||
+119909000002|가럼나로|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||
+119909000003|남빛큰로|A|01|가상특별시|A|가상구|A|남빛새로|A|1|101|0||||
+119909000004|남빛가나로|A|01|가상특별시|A|가상구|A|남빛로|A|1|101|0||||
+",
+            "road_code.txt",
+        )
+        .unwrap();
+    guarded_db
+        .add_text(
+            "\
+1199090100100090000000001|119909000001|01|0|9|0|09991||||0
+1199090100100100000000001|119909000002|01|0|9|0|09991||||0
+1199090200100100000000001|119909000003|01|0|10|0|09992||||0
+1199090300100100000000001|119909000004|01|0|10|0|09993||||0
+",
+            "address.txt",
+        )
+        .unwrap();
+    guarded_db
+        .add_text(
+            "\
+1199090100100090000000001|1|1199090100|가상특별시|가상구|가람동||0|9|0|1
+1199090100100100000000001|1|1199090100|가상특별시|가상구|가람동||0|10|0|1
+1199090200100100000000001|1|1199090200|가상특별시|가상구|남빛새로||0|10|0|1
+1199090300100100000000001|1|1199090300|가상특별시|가상구|남빛로||0|10|0|1
+",
+            "jibun.txt",
+        )
+        .unwrap();
+
+    // `가럼로`는 한 자모(가람로)와 빠짐(가럼나로)에 모두 가깝지만 한 자모 후보만 쓴다.
+    let result = guarded_db.search("가상구 가럼로 9");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "1199090100100090000000001"
+    );
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 가럼로 → 가람로"
+    ));
+
+    // `남빛로 10`은 법정동 `남빛새로 10`(빠짐)으로도 읽히므로 고치지 않는다.
+    assert_eq!(
+        guarded_db.search("가상구 남빛로 10").code,
+        Code::Jibun,
+        "남빛로는 실제 법정동이므로 지번으로 읽힌다"
+    );
+    // `남빛가로 10`은 도로명 `남빛가나로`(빠짐)이자 법정동 `남빛로`(겹침)라 고치지 않는다.
+    assert_eq!(
+        guarded_db.search("가상구 남빛가로 10").code,
+        Code::UnknownRoad
+    );
+    // `남빛큰새로 10`이 아니라 법정동 `남빛새로`에서 빠짐으로 읽히는 `남빛새`는 끝 글자 규칙으로 제외되지만,
+    // `빛새로 10`은 법정동 `남빛새로 10`(빠짐)과 충돌한다.
+    let mut missing_jibun_db = AddressDb::new();
+    missing_jibun_db
+        .add_text(
+            "119909000005|새빛큰로|A|01|가상특별시|A|가상구|A|새빛작로|A|1|101|0||||\n",
+            "road_code.txt",
+        )
+        .unwrap();
+    missing_jibun_db
+        .add_text(
+            "1199090500100100000000001|119909000005|01|0|10|0|09995||||0\n",
+            "address.txt",
+        )
+        .unwrap();
+    missing_jibun_db
+        .add_text(
+            "1199090500100100000000001|1|1199090500|가상특별시|가상구|새빛작로||0|10|0|1\n",
+            "jibun.txt",
+        )
+        .unwrap();
+    // `빛길`처럼 두 글자 `○길`도 앞에 숫자가 없으면 띄어 쓴 도로명 조각이 아니므로 빠짐 오타로 고쳐 읽는다.
+    let mut short_gil_db = AddressDb::new();
+    short_gil_db
+        .add_text(
+            "119909000006|한빛길|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||\n",
+            "road_code.txt",
+        )
+        .unwrap();
+    short_gil_db
+        .add_text(
+            "1199090600100100000000001|119909000006|01|0|10|0|09996||||0\n",
+            "address.txt",
+        )
+        .unwrap();
+    let result = short_gil_db.search("가상구 빛길 10");
+    assert_eq!(result.code, Code::CorrectedRoad, "{result:?}");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "1199090600100100000000001"
+    );
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 빛길 → 한빛길 (한 글자 빠짐)"
+    ));
+    // 숫자 뒤에 오는 `빛길`은 띄어 쓴 도로명 끝부분이라 고쳐 읽지 않는다.
+    assert_eq!(
+        short_gil_db.search("가상구 가람로 3 빛길 10").code,
+        Code::UnknownRoad
+    );
+}
+
 /// 띄어 쓴 도로명 시험용 데이터. 가상도 누리시 새터동의 별빛로, 별빛로8길, 별빛로12번길.
 fn branch_roads() -> AddressDb {
     let mut db = AddressDb::new();

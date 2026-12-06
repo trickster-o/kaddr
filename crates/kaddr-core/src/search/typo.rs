@@ -1,10 +1,11 @@
 //! 주소DB에 없는 도로명을 오타로 보고 고쳐 읽기.
 //!
 //! 도로명주소·지번·건물명 어느 것으로도 찾지 못했고, 건물번호 앞의 이름이 주소DB에 없을 때만 쓴다.
-//! 고쳐 읽는 차이는 두 가지다.
+//! 우선순위가 높은 쪽에서 후보가 나오면 아래 단계는 보지 않는다.
 //!
-//! - 한 글자에서 초성·중성·종성 가운데 하나만 다름 (`세종대러` → `세종대로`, `백율로` → `백률로`)
-//! - 숫자 뒤의 `번길`과 `길` (`사직로8번길` → `사직로8길`)
+//! 1. 한 글자에서 초성·중성·종성 가운데 하나만 다름 (`세종대러` → `세종대로`, `백율로` → `백률로`),
+//!    또는 숫자 뒤의 `번길`과 `길` (`사직로8번길` → `사직로8길`)
+//! 2. 끝 글자가 아닌 한글 음절 하나가 빠지거나 더 들어감 (`세대로` → `세종대로`, `세종대대로` → `세종대로`)
 //!
 //! 숫자·영문은 고치지 않는다(`1길`과 `11길`은 다른 도로다). 적은 지역에 그 건물번호가 있는 도로명만 후보로
 //! 남긴다. 법정동·법정리·행정동 이름과도 그만큼 가깝고(`남산뢔` → `남산로`·`남산리`) 그 이름으로 읽은 지번이
@@ -14,12 +15,34 @@ use crate::db::AddressDb;
 use crate::index::{ADMIN, PLACE, ROAD};
 
 use super::road::numbered_after;
-use super::tokenize::is_road_piece;
+use super::tokenize::{is_road_piece, is_road_suffix};
+
+/// 오타를 고쳐 읽은 방식.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypoKind {
+    /// 한 자모 차이 또는 숫자 뒤 `번길`·`길`
+    OneJamo,
+    /// 한글 한 음절 빠짐 (`세대로` → `세종대로`)
+    MissingSyllable,
+    /// 한글 한 음절 겹침 (`세종대대로` → `세종대로`)
+    ExtraSyllable,
+}
+
+impl TypoKind {
+    /// 설명 줄 끝에 붙일 방식 표시. 한 자모 교정은 빈 문자열이다.
+    pub fn note(self) -> &'static str {
+        match self {
+            TypoKind::OneJamo => "",
+            TypoKind::MissingSyllable => " (한 글자 빠짐)",
+            TypoKind::ExtraSyllable => " (한 글자 겹침)",
+        }
+    }
+}
 
 /// 적은 이름과 비슷한 이름.
 #[derive(Default)]
 struct Similar<'a> {
-    roads: Vec<&'a str>,
+    roads: Vec<(&'a str, TypoKind)>,
     /// 도로명이 아닌 법정동·법정리·행정동 이름
     places: Vec<&'a str>,
 }
@@ -27,7 +50,7 @@ struct Similar<'a> {
 /// 고쳐 읽을 자리와 그 자리에 들어갈 수 있는 도로명.
 pub(super) struct TypoRoads<'a> {
     pub at: usize,
-    pub roads: Vec<&'a str>,
+    pub roads: Vec<(&'a str, TypoKind)>,
 }
 
 impl AddressDb {
@@ -49,38 +72,66 @@ impl AddressDb {
         references: &[&str],
     ) -> Option<TypoRoads<'a>> {
         let written = *tokens.get(at)?;
-        // 띄어 쓴 도로명의 뒷부분 토큰(`번길`, `23길`)은 도로명 전체가 아니다.
-        if is_road_piece(written)
+        // 띄어 쓴 도로명의 뒷부분 토큰(`번길`, `23길`, 숫자 뒤의 `가길`)은 도로명 전체가 아니다.
+        if is_spaced_road_piece(tokens, at)
             || numbered_after(tokens, at).is_none()
             || self.names.lookup(written).is_some()
         {
             return None;
         }
-        let similar = self.similar_names(written);
-        let jibun_reading = similar.places.iter().any(|&place| {
+        // 1단계: 한 자모 차이·`번길`↔`길`. 지번 읽기가 있으면 더 먼 오타로 넘어가지 않는다.
+        let one_jamo = self.similar_one_jamo(written);
+        if self.has_jibun_reading(&one_jamo.places, tokens, at, references) {
+            return None;
+        }
+        let roads = self.filter_matching_roads(one_jamo.roads, tokens, at, references);
+        if !roads.is_empty() {
+            return Some(TypoRoads { at, roads });
+        }
+        // 2단계: 한 음절 빠짐·겹침. 1단계 후보가 없을 때만 본다.
+        let syllable_edit = self.similar_syllable_edit(written);
+        if self.has_jibun_reading(&syllable_edit.places, tokens, at, references) {
+            return None;
+        }
+        let roads = self.filter_matching_roads(syllable_edit.roads, tokens, at, references);
+        (!roads.is_empty()).then_some(TypoRoads { at, roads })
+    }
+
+    fn has_jibun_reading(
+        &self,
+        places: &[&str],
+        tokens: &[&str],
+        at: usize,
+        references: &[&str],
+    ) -> bool {
+        places.iter().any(|&place| {
             let mut read = tokens.to_vec();
             read[at] = place;
             self.search_jibun(&read, references, &mut Vec::new())
                 .is_some_and(|draft| !draft.found.is_empty())
-        });
-        if jibun_reading {
-            return None;
-        }
-        let roads: Vec<&str> = similar
-            .roads
+        })
+    }
+
+    fn filter_matching_roads<'a>(
+        &'a self,
+        candidates: Vec<(&'a str, TypoKind)>,
+        tokens: &[&str],
+        at: usize,
+        references: &[&str],
+    ) -> Vec<(&'a str, TypoKind)> {
+        candidates
             .into_iter()
-            .filter(|road| {
+            .filter(|&(road, _)| {
                 self.road_part_at(tokens, at, road).is_some_and(|part| {
                     let draft = self.search_road(&part, tokens, references, Vec::new());
                     !draft.found.is_empty()
                 })
             })
-            .collect();
-        (!roads.is_empty()).then_some(TypoRoads { at, roads })
+            .collect()
     }
 
     /// 한 자모만 다른 도로명·동·리 이름과 `번길`·`길`만 다른 도로명.
-    fn similar_names(&self, written: &str) -> Similar<'_> {
+    fn similar_one_jamo(&self, written: &str) -> Similar<'_> {
         let index = self.index();
         let mut similar = Similar::default();
         for sym in self.typo_index().one_syllable_apart(written) {
@@ -91,17 +142,112 @@ impl AddressDb {
             let kinds = index.kinds_of(sym);
             // 동 이름이기도 한 도로명(`세종로`)은 도로명으로 찾을 때 지번으로도 맞춰 본다.
             if kinds & ROAD != 0 {
-                similar.roads.push(name);
-            } else if kinds & (PLACE | ADMIN) != 0 {
+                if !similar.roads.iter().any(|&(r, _)| r == name) {
+                    similar.roads.push((name, TypoKind::OneJamo));
+                }
+            } else if kinds & (PLACE | ADMIN) != 0 && !similar.places.contains(&name) {
                 similar.places.push(name);
             }
         }
         let other = gil_variant(written).and_then(|name| self.names.lookup(&name));
         if let Some(sym) = other.filter(|&sym| index.kinds_of(sym) & ROAD != 0) {
-            similar.roads.push(self.names.get(sym));
+            let name = self.names.get(sym);
+            if !similar.roads.iter().any(|&(r, _)| r == name) {
+                similar.roads.push((name, TypoKind::OneJamo));
+            }
         }
         similar
     }
+
+    /// 끝 글자가 아닌 한글 음절 하나가 빠지거나 더 들어간 도로명·동·리 이름.
+    fn similar_syllable_edit(&self, written: &str) -> Similar<'_> {
+        let index = self.index();
+        let mut similar = Similar::default();
+        // 빠짐: 적은 이름의 한글 음절이 2개 이상일 때만 찾는다.
+        if hangul_count(written) >= 2 {
+            for sym in self.typo_index().one_syllable_longer(written) {
+                let name = self.names.get(sym);
+                if !one_hangul_deleted(written, name) {
+                    continue;
+                }
+                let kinds = index.kinds_of(sym);
+                if kinds & ROAD != 0 {
+                    if !similar.roads.iter().any(|&(r, _)| r == name) {
+                        similar.roads.push((name, TypoKind::MissingSyllable));
+                    }
+                } else if kinds & (PLACE | ADMIN) != 0 && !similar.places.contains(&name) {
+                    similar.places.push(name);
+                }
+            }
+        }
+        // 겹침: 끝 글자가 아닌 한글 음절을 하나 뺀 이름이 주소DB에 있고 한글 2음절 이상일 때.
+        let mut shortened = String::with_capacity(written.len());
+        for (at, c) in written.char_indices() {
+            if syllable(c).is_none() || at + c.len_utf8() == written.len() {
+                continue;
+            }
+            shortened.clear();
+            shortened.push_str(&written[..at]);
+            shortened.push_str(&written[at + c.len_utf8()..]);
+            if hangul_count(&shortened) < 2 {
+                continue;
+            }
+            let Some(sym) = self.names.lookup(&shortened) else {
+                continue;
+            };
+            let name = self.names.get(sym);
+            let kinds = index.kinds_of(sym);
+            if kinds & ROAD != 0 {
+                if !similar.roads.iter().any(|&(r, _)| r == name) {
+                    similar.roads.push((name, TypoKind::ExtraSyllable));
+                }
+            } else if kinds & (PLACE | ADMIN) != 0 && !similar.places.contains(&name) {
+                similar.places.push(name);
+            }
+        }
+        similar
+    }
+}
+
+fn is_spaced_road_piece(tokens: &[&str], at: usize) -> bool {
+    let written = tokens[at];
+    if matches!(written, "길" | "번길") {
+        return true;
+    }
+    if written.starts_with(|c: char| c.is_ascii_digit()) {
+        return is_road_piece(written);
+    }
+    at > 0 && tokens[at - 1].ends_with(|c: char| c.is_ascii_digit()) && is_road_suffix(written)
+}
+
+fn hangul_count(s: &str) -> usize {
+    s.chars().filter(|&c| syllable(c).is_some()).count()
+}
+
+/// `longer`에서 끝 글자가 아닌 한글 음절 하나를 빼면 `shorter`가 되는지.
+fn one_hangul_deleted(shorter: &str, longer: &str) -> bool {
+    if shorter.len() + 3 != longer.len() {
+        return false;
+    }
+    let (Some(s_last), Some(l_last)) = (shorter.chars().next_back(), longer.chars().next_back())
+    else {
+        return false;
+    };
+    if s_last != l_last {
+        return false;
+    }
+    let s_head = &shorter[..shorter.len() - s_last.len_utf8()];
+    let l_head = &longer[..longer.len() - l_last.len_utf8()];
+    let prefix = s_head
+        .char_indices()
+        .zip(l_head.char_indices())
+        .take_while(|&((_, sc), (_, lc))| sc == lc)
+        .last()
+        .map_or(0, |((i, c), _)| i + c.len_utf8());
+    let Some(skipped) = l_head[prefix..].chars().next() else {
+        return false;
+    };
+    syllable(skipped).is_some() && l_head[prefix + skipped.len_utf8()..] == s_head[prefix..]
 }
 
 /// 한 글자에서만 다르고, 그 글자는 둘 다 한글 음절이며 초성·중성·종성 가운데 하나만 다른지.
@@ -161,6 +307,21 @@ mod tests {
         assert!(!one_jamo_apart("가나A로", "가나B로"));
         assert!(!one_jamo_apart("세종로", "세종대로"));
         assert!(!one_jamo_apart("세종대로", "세종대로"));
+    }
+
+    #[test]
+    fn one_hangul_deleted_skips_last_char_and_non_hangul() {
+        assert!(one_hangul_deleted("세대로", "세종대로"));
+        assert!(one_hangul_deleted("종대로", "세종대로"));
+        assert!(one_hangul_deleted("세종로", "세종대로"));
+        assert!(one_hangul_deleted("세종대23길", "세종대로23길"));
+        assert!(one_hangul_deleted("미로", "미로로"));
+        // 마지막 음절 빠짐과 숫자 빠짐은 고치지 않는다.
+        assert!(!one_hangul_deleted("세종대", "세종대로"));
+        assert!(!one_hangul_deleted("세종대로23", "세종대로23길"));
+        assert!(!one_hangul_deleted("가나로1길", "가나로11길"));
+        assert!(!one_hangul_deleted("세종대로", "세종대123로"));
+        assert!(!one_hangul_deleted("세종대로", "세종대로"));
     }
 
     #[test]

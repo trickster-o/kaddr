@@ -5,7 +5,7 @@
 //!
 //! 주요 처리 범위:
 //! - 공백·쉼표 구분 및 괄호 참고항목 무시
-//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7`, 한 자모 오타 `세종대러209`·`마바사갈지하7` 포함)
+//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7`, 도로명 오타 `세종대러209`·`세대로209`·`마바사갈지하7` 포함)
 //! - 시도·시군구·읍면동까지 붙여 쓴 입력 분리(`서울특별시종로구세종대로209`)
 //! - 시도 약칭 및 행정구역 개편 옛 명칭 매핑(`alias` 모듈)
 //! - 시군구 약칭과 일반구가 있는 시의 시·구 이름(`종로`, `수원 팔달구`, `분당구`)
@@ -17,9 +17,9 @@
 //! - 결과를 어떻게 얻었는지, 왜 하나로 정하지 못했는지를 나눈 처리 코드([`Code`])
 //! - `번지`를 붙인 지번(`77-6번지`, `77번지 6호`)과 도로명 건물번호 뒤에 잘못 붙인 `번지`
 //! - 띄어 쓴 도로명(`세종대로 23길`, `중성로32 번길`, `중성로 32 번길`). 이어 붙인 이름이 DB에 있을 때만 잇는다
-//! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`(`typo` 모듈)
+//! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`, 한 글자 빠짐·겹침(`세대로`, `세종대대로`) (`typo` 모듈)
 //!
-//! 아직 처리하지 않는 입력: 자모 둘 이상이 틀리거나 글자가 빠진 오타, 시도부터 모두 붙여 쓴 도로명 오타.
+//! 아직 처리하지 않는 입력: 자모 둘 이상이 틀린 오타, 시도부터 모두 붙여 쓴 도로명 오타.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 mod building;
@@ -307,8 +307,11 @@ impl AddressDb {
             return not_found(explanation, code, reason);
         };
         let written = tokens[typo.at];
-        if let [road] = typo.roads[..] {
-            explanation.push(format!("도로명 오타로 보고 고쳐 읽음: {written} → {road}"));
+        if let [(road, kind)] = typo.roads[..] {
+            let note = kind.note();
+            explanation.push(format!(
+                "도로명 오타로 보고 고쳐 읽음: {written} → {road}{note}"
+            ));
             tokens[typo.at] = road;
             if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
                 let mut result =
@@ -321,13 +324,14 @@ impl AddressDb {
             return not_found(explanation, code, reason);
         }
         // 고쳐 읽을 수 있는 도로명이 여럿이면 모두 후보로 둔다.
+        let names: Vec<&str> = typo.roads.iter().map(|&(r, _)| r).collect();
         explanation.push(format!(
             "도로명 오타로 볼 수 있는 도로명이 여럿: {written} → {}",
-            typo.roads.join(", ")
+            names.join(", ")
         ));
         let mut found = Vec::new();
         let mut next = typo.at + 1;
-        for road in typo.roads {
+        for (road, _) in typo.roads {
             if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
                 next = road.next;
                 found.extend(
