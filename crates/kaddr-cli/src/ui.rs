@@ -5,7 +5,7 @@
 //! JSON 직렬화, UTF-8/CP949 일괄 파일 디코딩·열 추출만 담당한다.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -232,20 +232,31 @@ fn read_bounded_line<R: BufRead>(
     Ok(n)
 }
 
-/// DNS 리바인딩 방지: 로컬 루프백(`localhost`, `127.0.0.1`, `[::1]`) 또는 바인딩된 호스트만 허용한다.
+/// DNS 리바인딩 방지: `localhost`, 루프백 IP, 바인딩된 호스트만 허용한다.
+///
+/// 모든 인터페이스(`0.0.0.0`, `::`)에 바인딩하면 다른 기기의 IP 리터럴 접속도 허용하지만,
+/// 도메인 이름 Host는 여전히 거부해 외부 도메인을 로컬 서버로 돌리는 공격을 막는다.
 fn is_allowed_host(host_header: &str, allowed_host: &str) -> bool {
-    if allowed_host == "0.0.0.0" || allowed_host == "::" {
-        return true;
-    }
     let host_only = if let Some(rest) = host_header.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
         host_header.split(':').next().unwrap_or("")
     };
-    host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "::1"
-        || host_only.eq_ignore_ascii_case(allowed_host)
+    if host_only.eq_ignore_ascii_case("localhost") || host_only.eq_ignore_ascii_case(allowed_host) {
+        return true;
+    }
+    let Ok(ip) = host_only.parse::<IpAddr>() else {
+        return false;
+    };
+    ip.is_loopback() || is_unspecified_host(allowed_host)
+}
+
+/// 바인딩 주소가 모든 인터페이스(`0.0.0.0`, `::`, `[::]`)인지 확인한다.
+fn is_unspecified_host(host: &str) -> bool {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
 }
 
 fn read_request(
@@ -537,7 +548,10 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         .unwrap_or(0.99);
 
     let started = Instant::now();
-    let mut rows_json = Vec::with_capacity(body.len().min(512 * 1024));
+    let mut out = Vec::with_capacity(body.len().min(512 * 1024) + 256);
+    let _ = out.write_all(b"{\"encoding\":");
+    let _ = write_json_str(&mut out, encoding);
+    let _ = out.write_all(b",\"rows\":[");
     let mut total = 0usize;
     let mut confirmed = 0usize;
     let mut auto_approved = 0usize;
@@ -579,23 +593,18 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         }
 
         if total > 0 {
-            let _ = rows_json.write_all(b",");
+            let _ = out.write_all(b",");
         }
-        let _ = write_rich_result_json(&mut rows_json, input, &result, &[], None);
+        let _ = write_rich_result_json(&mut out, input, &result, &[], None);
         total += 1;
         true
     });
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let mut out = Vec::with_capacity(rows_json.len() + 256);
-    let _ = out.write_all(b"{\"encoding\":");
-    let _ = write_json_str(&mut out, encoding);
     let _ = write!(
         out,
-        ",\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"truncated\":{truncated},\"rows\":["
+        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"truncated\":{truncated}}}"
     );
-    let _ = out.write_all(&rows_json);
-    let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
 }
 
@@ -1094,7 +1103,7 @@ mod tests {
         assert!(b_str.contains("\"confirmed\":1"), "{b_str}");
 
         // CSV 특정 열 선택 + 헤더 건너뛰기
-        let csv_body = "이름,주소\n홍길동,\"서울특별시 가상구 가나다로 15-3, 3층\"\n"
+        let csv_body = "상호,주소\n가상상점,\"서울특별시 가상구 가나다로 15-3, 3층\"\n"
             .as_bytes()
             .to_vec();
         let csv_batch = dispatch(
@@ -1214,5 +1223,34 @@ mod tests {
         // 5. 워커 패닉 가드가 패닉을 흡수하고 스레드를 살린다.
         assert!(!run_guarded(|| panic!("simulated worker panic")));
         assert!(run_guarded(|| {}));
+    }
+
+    #[test]
+    fn host_check_allows_ip_literals_but_not_domains_on_wildcard_bind() {
+        // 루프백 바인딩: 로컬 이름·루프백 IP만 허용한다.
+        assert!(is_allowed_host("localhost:7878", "127.0.0.1"));
+        assert!(is_allowed_host("127.0.0.1:7878", "127.0.0.1"));
+        assert!(is_allowed_host("[::1]:7878", "127.0.0.1"));
+        assert!(!is_allowed_host("192.168.0.10:7878", "127.0.0.1"));
+        assert!(!is_allowed_host("evil.example:7878", "127.0.0.1"));
+
+        // 모든 인터페이스 바인딩: 다른 기기의 IP 리터럴은 허용하되 도메인 이름은 거부한다.
+        for wildcard in ["0.0.0.0", "::", "[::]"] {
+            assert!(is_allowed_host("192.168.0.10:7878", wildcard), "{wildcard}");
+            assert!(is_allowed_host("[fe80::1]:7878", wildcard), "{wildcard}");
+            assert!(is_allowed_host("localhost", wildcard), "{wildcard}");
+            assert!(
+                !is_allowed_host("evil.example:7878", wildcard),
+                "{wildcard}"
+            );
+            assert!(
+                !is_allowed_host("127.0.0.1.evil.example", wildcard),
+                "{wildcard}"
+            );
+        }
+
+        // 특정 주소 바인딩: 그 주소와 루프백만 허용한다.
+        assert!(is_allowed_host("192.168.0.10:7878", "192.168.0.10"));
+        assert!(!is_allowed_host("192.168.0.11:7878", "192.168.0.10"));
     }
 }
