@@ -371,6 +371,9 @@ fn write_formatted(
 
 fn write_result(out: &mut impl Write, result: &MatchResult<'_>) -> io::Result<()> {
     writeln!(out, "상태        {}", result.status.label())?;
+    if let Some(p) = result.confidence {
+        writeln!(out, "신뢰도      {p:.4}")?;
+    }
     writeln!(
         out,
         "처리 코드   {} ({})",
@@ -413,7 +416,7 @@ fn write_result(out: &mut impl Write, result: &MatchResult<'_>) -> io::Result<()
 fn write_tsv_header(out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
-        "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason"
+        "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason\tconfidence"
     )
 }
 
@@ -440,9 +443,13 @@ fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) ->
         .unwrap_or_default();
     let postal = confirmed.map(|e| e.postal_code()).unwrap_or("");
     let reason = result.reason.as_deref().unwrap_or("");
+    let conf = result
+        .confidence
+        .map(|p| format!("{p:.4}"))
+        .unwrap_or_default();
     writeln!(
         out,
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         sanitize_tsv(input),
         result.status.label(),
         result.code.code(),
@@ -451,7 +458,8 @@ fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) ->
         sanitize_tsv(postal),
         sanitize_tsv(&detail),
         result.total,
-        sanitize_tsv(reason)
+        sanitize_tsv(reason),
+        conf
     )
 }
 
@@ -505,6 +513,11 @@ fn write_jsonl_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) 
     write!(out, ",\"total\":{}", result.total)?;
     out.write_all(b",\"reason\":")?;
     write_json_opt_str(out, result.reason.as_deref())?;
+    out.write_all(b",\"confidence\":")?;
+    match result.confidence {
+        Some(p) => write!(out, "{p:.4}")?,
+        None => out.write_all(b"null")?,
+    }
     out.write_all(b",\"candidates\":[")?;
     for (i, entry) in result.candidates.iter().enumerate() {
         if i > 0 {
@@ -595,11 +608,11 @@ mod tests {
             OutputFormat::Text,
         );
         assert!(
-            out.contains("입력        가나다로 12\n상태        확정\n"),
+            out.contains("입력        가나다로 12\n상태        확정\n신뢰도      "),
             "{out}"
         );
         assert!(
-            out.contains("입력        하늘로 12\n상태        없음\n"),
+            out.contains("입력        하늘로 12\n상태        없음\n처리 코드"),
             "{out}"
         );
         assert!(out.contains("처리 코드   unknown_road"), "{out}");
@@ -700,10 +713,10 @@ mod tests {
         assert_eq!(lines.len(), 3, "{out}");
         assert_eq!(
             lines[0],
-            "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason"
+            "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason\tconfidence"
         );
         let cols: Vec<&str> = lines[1].split('\t').collect();
-        assert_eq!(cols.len(), 9);
+        assert_eq!(cols.len(), 10);
         assert_eq!(cols[1], "확정");
         assert_eq!(cols[2], "road");
         assert_eq!(
@@ -713,8 +726,12 @@ mod tests {
         assert_eq!(cols[5], "09902");
         assert_eq!(cols[6], "101동 1203호");
         assert_eq!(cols[7], "1");
-        // 입력에 탭이 있어도 열 개수가 깨지지 않는다.
-        assert_eq!(lines[2].split('\t').count(), 9);
+        let p: f64 = cols[9].parse().expect("valid confidence");
+        assert!((0.9..=1.0).contains(&p), "{cols:?}");
+        // 입력에 탭이 있어도 열 개수가 깨지지 않고, 없음이면 신뢰도 칸이 비어 있다.
+        let bad_cols: Vec<&str> = lines[2].split('\t').collect();
+        assert_eq!(bad_cols.len(), 10);
+        assert_eq!(bad_cols[9], "");
     }
 
     #[test]
@@ -730,9 +747,11 @@ mod tests {
         assert!(lines[0].contains("\"status\":\"확정\""));
         assert!(lines[0].contains("\"code\":\"road\""));
         assert!(lines[0].contains("\"normalized\":\"서울특별시 가상구 가나다로 12 (가상동)\""));
+        assert!(lines[0].contains("\"confidence\":0.99"));
         assert!(lines[0].contains("\"candidates\":[{\"road_address\":"));
         assert!(lines[1].contains("\"input\":\"\\\"인용\\\"\\\\테스트\""));
         assert!(lines[1].contains("\"normalized\":null"));
+        assert!(lines[1].contains("\"confidence\":null"));
     }
 
     #[test]
@@ -768,7 +787,10 @@ mod tests {
         assert_eq!(row[3], "");
         assert_eq!(row[4], "");
         assert_eq!(row[5], "");
+        assert_eq!(row.len(), 10);
         assert_eq!(row[7], "2");
+        let p: f64 = row[9].parse().expect("ambiguous confidence");
+        assert!((0.0..1.0).contains(&p), "{row:?}");
 
         let mut jsonl = Vec::new();
         search_lines(
@@ -786,6 +808,7 @@ mod tests {
             jsonl.contains("\"normalized\":null,\"jibun\":null,\"postal_code\":null"),
             "{jsonl}"
         );
+        assert!(jsonl.contains("\"confidence\":0."), "{jsonl}");
         assert!(jsonl.contains("서울특별시 가상구 중앙로 10"), "{jsonl}");
         assert!(jsonl.contains("부산광역시 가상구 중앙로 10"), "{jsonl}");
     }

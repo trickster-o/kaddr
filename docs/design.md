@@ -38,11 +38,11 @@
 | `kaddr-core::cache` | 적재·색인된 `AddressDb`의 바이너리 캐시 저장(`save_cache`)과 검증 기반 로드(`load_cache`) |
 | `kaddr-core::alias` | 시도 약칭 및 행정구역 개편(전남광주 통합, 인천 행정체제 개편 등) 옛 명칭을 현재 지역(`Area`)으로 매핑 |
 | `kaddr-core::detail` | 매칭된 건물번호·지번 뒤에 남은 토큰을 동·층·호, 건물명, 참고항목으로 분리 |
-| `kaddr-core::search` | 검색 파이프라인(`mod.rs`, `tokenize.rs`, `region.rs`, `road.rs`, `jibun.rs`, `building.rs`)과 처리 코드(`Code`) 판정 |
+| `kaddr-core::search` | 검색 파이프라인(`mod.rs`, `tokenize.rs`, `region.rs`, `road.rs`, `jibun.rs`, `building.rs`, `typo.rs`, `confidence.rs`)과 처리 코드(`Code`)·신뢰도 점수 산출 |
 | `kaddr-core::format` | 표준 도로명주소·상세주소·지번주소 문자열 포맷팅 |
 | `kaddr-core::check` | 전체 적재 없이 파일을 순회하며 형식·건수·참조 무결성 검사 |
 | `kaddr-cli` | `kaddr` 바이너리 (`check`, `stats`, `build`, `search`, `lookup`) |
-| `kaddr-eval` | 합성 테스트셋 생성기(`gen`)와 변형별 정확도 측정기(`run`, 폴더·캐시 파일 지원) |
+| `kaddr-eval` | 합성 테스트셋 생성기(`gen`), 변형별 정확도·ECE 측정기(`run`), 신뢰도 보정 표 생성기(`calibrate`) |
 
 ## 주요 설계 결정
 
@@ -66,6 +66,7 @@
 
 - `status`: `Confirmed`(후보 1건) / `Ambiguous`(후보 2건 이상) / `NotFound`(0건)
 - `code`: 상태를 더 잘게 나눈 처리 코드(아래 9절)
+- `confidence`: 1순위 후보(`best()`)가 정답일 확률의 추정치(`Confirmed`·`Ambiguous`이면 `Some(0..=1)`, `NotFound`이면 `None`, 아래 15절). 측정 데이터로 보정한 추정치이며 보장이 아니다
 - `candidates`: 정렬된 후보 목록(최대 `MAX_CANDIDATES`, 전체 건수는 `total`)
 - `explanation` / `reason`: 입력 해석 과정과 모호·미매칭 사유
 - `rest` / `detail`: 건물번호 뒤 원문과 파싱된 상세주소(`Detail`)
@@ -212,6 +213,29 @@
 - 앞 토큰과 이어 붙인 이름이 주소DB의 도로명일 때만 하나로 읽고 설명에 남긴다. 이어 붙일지는 뒤 토큰의 모양(숫자로 시작해 `길`로 끝남, `길`·`번길`·`가길`)으로 먼저 거르므로 대부분의 토큰은 이름을 조회하지 않는다.
 - 바로 뒤에 `길`·`번길`·`가길`이 오는 번호는 건물번호로 읽지 않는다. 그렇지 않으면 `중성로 32 번길 23`을 `중성로 32`로 확정한다. 이어 붙인 도로명이 주소DB에 없으면 `unknown_road`로 그 이름을 알린다.
 - 띄어 쓴 도로명의 오타(`세종대러 23길`)와 띄어 쓴 `번길`·`길` 혼동(`사직로 8번길`)은 고쳐 읽지 않는다.
+
+### 15. 신뢰도 점수
+
+`MatchResult::confidence`는 1순위 후보(`best()`)가 정답일 확률을 0~1 사이 값으로 추정한 점수다. `Confirmed`와 `Ambiguous` 결과에 `Some(p)`를 채우고, 후보가 없는 `NotFound`는 `None`으로 둔다. `status`·`code`·후보 목록 등 기존 필드는 바꾸지 않는다.
+
+- **신호(버킷 키)**: `explanation` 문자열을 파싱하지 않고, 검색 과정에서 이미 아는 범주형 사실만 모아 4단계 계층 키(`Code` → `Core` → `Detail` → `Full`)를 만든다.
+  - `Code`: 최종 처리 코드(확정·모호 6종)
+  - `Core`: 처리 코드 + 검색 경로(`road`·`jibun`·`building_name`·`corrected_road`) + 전체 후보 수 구간(`1` / `2` / `3–5` / `6+`) + 오타 교정 방식(없음·한 자모·`번길`↔`길`·빠짐·겹침·자모 둘)
+  - `Detail`: `Core` + 건물명 후보 좁힘 여부 + 이중 해석 여부(도로명·지번 병기, 번지·호, 법정동·행정동) + 상세주소 미해석 토큰(`Detail::other`) 존재 여부
+  - `Full`: `Detail` + 입력 지역 깊이(없음·시도·시군구·읍면동) + 약칭·옛 명칭·행정동 사용 여부 + 붙여 쓰기 나눔·띄어 쓴 도로명 이어 읽기 여부
+- **추정 방법(계층적 베타-이항 사후 평균)**:
+  - 최상위(`Code`) 버킷은 라플라스 사전 `(k + 1) / (n + 2)`로 추정하고 `[0.0001, 0.9999]`로 제한한다(추정치이므로 0·1 단정을 피한다).
+  - 하위 버킷은 `p = (k + m·p_parent) / (n + m)`으로 상위 버킷 확률 `p_parent` 쪽으로 당긴다(`m = 20`). 사전 강도 `m = 20`은 표본 20건에서 관측 비율과 상위 사전확률이 같은 비중(50:50)을 갖도록 정한 값으로, 소수 표본 버킷의 과적합을 막고 수백 건 이상인 버킷은 관측 비율을 그대로 따른다.
+  - 상위 버킷과 표본 수가 같은 단일 분할 자식은 같은 표본을 중복 반영하지 않도록 상위 확률을 그대로 물려받는다.
+  - 검색 시 정적 보정 표(`confidence_table.rs`, 130개 버킷, 키 순 정렬)에서 `Full` → `Detail` → `Core` → `Code` 순으로 이진 탐색해 처음 일치하는 항목을 돌려준다. 표에는 주소·관리번호 등 행 단위 정보를 담지 않고 버킷별 집계 수 `(n, k, p)`만 저장한다.
+- **보정 데이터와 가정**: 기본은 실제 입력 분포를 반영하는 Dev 실데이터(정답 있는 행 중 `confidence`가 있는 59,433건)이며, 결과가 없어야 하는 행(`-`)은 제외한다. 실데이터 표본이 5건 미만인 처리 코드(`corrected_road` 0건, `multiple_regions` 1건)만 합성 데이터(51,141건)로 보완하고 상한 `0.99`를 둔다. **가정**: 합성 오타와 모호 입력은 실제 입력 분포와 다르므로 합성 전용 버킷은 보수적으로 상한을 적용한다.
+- **한계와 운영 규칙**: 신뢰도 점수는 측정 데이터로 보정한 추정치이며 정답을 보장하지 않는다. 입력 도메인이 크게 달라지면 보정 오차가 커질 수 있으며, **매칭 규칙을 바꾸면 아래 명령으로 보정 표를 다시 생성한다**.
+
+```console
+cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx data/eval/real_dev.tsv \
+  --fallback data/eval/synthetic.tsv \
+  --out crates/kaddr-core/src/search/confidence_table.rs
+```
 
 ## 성능
 
