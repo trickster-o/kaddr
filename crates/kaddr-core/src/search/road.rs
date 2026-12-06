@@ -5,6 +5,7 @@ use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
 use crate::model::{BuildingLevel, EmdKind};
 
 use super::building::{NameGuard, mentions_name, narrow_by_building_name};
+use super::confidence::SearchSignals;
 use super::region::{Region, narrow_by_dong};
 use super::tokenize::{
     is_road_suffix, parse_building_number, parse_level, spaced_road_len, strip_beonji,
@@ -118,6 +119,7 @@ impl AddressDb {
         // 지하층 가게를 `지하 229`처럼 적은 입력. 그 번호의 지하 건물이 없을 때만 지상 건물로 찾는다.
         // 적은 건물명이 같은 도로의 다른 건물 이름이면 그 번호가 다른 건물을 가리킬 수 있어 찾지 않는다.
         let words = [&tokens[road.next..], references];
+        let mut fallback_used = false;
         if found.is_empty() && level == BuildingLevel::Underground {
             let ground = self.numbered_on_road(road, BuildingLevel::Ground, &region, written_emd);
             let named_elsewhere = || {
@@ -131,6 +133,7 @@ impl AddressDb {
                 explanation.push("지하 건물번호가 없어 지상 건물로 찾음".to_owned());
                 level = BuildingLevel::Ground;
                 found = ground;
+                fallback_used = true;
             }
         }
         // 읍면 일부가 동으로 나뉜 지역(`평택시 고덕면` → `고덕동`). 시군구를 적었고, 적은 읍면 이름의
@@ -151,6 +154,7 @@ impl AddressDb {
                         "읍면 '{written}'에 없어 같은 시군구의 '{dong}'에서 찾음 (읍면 일부가 동으로 바뀐 지역)"
                     ));
                     found = moved;
+                    fallback_used = true;
                 }
             }
         }
@@ -159,18 +163,25 @@ impl AddressDb {
             |name| found.iter().any(|e| e.sigungu() == name),
             &mut explanation,
         );
-        if let Some(dong) = region.dong {
-            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
-        }
+        let used_admin = region.dong.is_some_and(|dong| {
+            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation)
+        });
         // 도로명주소에는 관련지번이 없고, 후보는 모두 적은 지역 안에 있다.
         let guard = NameGuard {
             representative: &|_| false,
             in_region: &|_| true,
         };
-        narrow_by_building_name(&mut found, |e| *e, &words, &guard, &mut explanation);
+        let narrowed_by_name =
+            narrow_by_building_name(&mut found, |e| *e, &words, &guard, &mut explanation);
         found.sort_by(region_order);
         region.explain_old_sigungu(&found, &mut explanation);
-        Draft::new(
+        let signals = SearchSignals {
+            region_depth: region.depth(),
+            narrowed_by_name,
+            alias_or_admin: region.used_alias(&found) || used_admin || fallback_used,
+            ..SearchSignals::default()
+        };
+        let mut draft = Draft::new(
             found,
             explanation,
             &tokens[road.next..],
@@ -190,7 +201,9 @@ impl AddressDb {
                 }
             },
             |n| format!("같은 도로명·건물번호가 {n}곳에 있습니다"),
-        )
+        );
+        draft.signals = signals;
+        draft
     }
 }
 

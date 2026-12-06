@@ -4,6 +4,7 @@ use crate::db::{AddressDb, AddressEntry, JibunRef};
 use crate::index::{ADMIN, PLACE};
 
 use super::building::{NameGuard, narrow_by_building_name};
+use super::confidence::SearchSignals;
 use super::region::Region;
 use super::tokenize::{ho_number, parse_building_number, parse_jibun_list, strip_beonji};
 use super::{Code, Draft, region_order};
@@ -207,6 +208,7 @@ impl AddressDb {
                 legal_names.join(", ")
             ));
         }
+        let used_admin = !admin.is_empty();
         // 법정동(법정리)으로 읽은 후보를 앞에 둔다. 지번주소는 법정동으로 적는 것이 공식 표기다.
         let mut found_by: Vec<Found<'_>> = legal
             .into_iter()
@@ -217,7 +219,7 @@ impl AddressDb {
             representative: &|f: &Found<'_>| f.representative,
             in_region: &|f: &Found<'_>| region.matches(f.entry.sido(), f.entry.sigungu()),
         };
-        narrow_by_building_name(
+        let narrowed_by_name = narrow_by_building_name(
             &mut found_by,
             |f| f.entry,
             &[&tokens[jibun.next..], references],
@@ -227,7 +229,14 @@ impl AddressDb {
         let both = found_by.iter().any(|f| f.by_admin) && found_by.iter().any(|f| !f.by_admin);
         let found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|f| f.entry).collect();
         region.explain_old_sigungu(&found, explanation);
-        Some(Draft::new(
+        let signals = SearchSignals {
+            region_depth: region.depth(),
+            narrowed_by_name,
+            dual_reading: ho_reading == Some(true) || both || parts.len() > 1,
+            alias_or_admin: region.used_alias(&found) || used_admin,
+            ..SearchSignals::default()
+        };
+        let mut draft = Draft::new(
             found,
             std::mem::take(explanation),
             &tokens[jibun.next..],
@@ -258,7 +267,9 @@ impl AddressDb {
                     format!("같은 지번에 건물이 {n}개 있습니다")
                 }
             },
-        ))
+        );
+        draft.signals = signals;
+        Some(draft)
     }
 
     /// 지번 색인에서 찾은 짝을 후보로 바꾼다. 지역이 맞는 것만 남기고, 입력한 지번이 그 건물의

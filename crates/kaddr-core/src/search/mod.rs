@@ -23,6 +23,9 @@
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 mod building;
+#[doc(hidden)]
+pub mod confidence;
+mod confidence_table;
 mod jibun;
 mod region;
 mod road;
@@ -39,6 +42,7 @@ use crate::model::EmdKind;
 pub use tokenize::parse_building_number;
 pub(crate) use tokenize::strip_parentheses;
 
+use confidence::{CandBin, ConfidenceKey, Correction, MatchSource, OutcomeCode, SearchSignals};
 use road::RoadPart;
 
 use tokenize::{
@@ -188,6 +192,9 @@ pub struct MatchResult<'a> {
     pub status: Status,
     /// 처리 코드
     pub code: Code,
+    /// 1순위 후보가 정답일 확률 추정치 (`Confirmed`·`Ambiguous`이면 `Some(0..=1)`, `NotFound`이면 `None`).
+    /// 측정 데이터로 보정한 추정치이며 보장이 아니다.
+    pub confidence: Option<f64>,
     /// 후보. 시도·시군구·관리번호 순으로 정렬하고 최대 [`MAX_CANDIDATES`]개만 담는다.
     pub candidates: Vec<AddressEntry<'a>>,
     /// 잘라 내기 전의 후보 수
@@ -219,6 +226,14 @@ impl MatchResult<'_> {
 impl AddressDb {
     /// 주소 문자열을 검색한다. 도로명주소 → 지번주소 → 건물명 순으로 조회한다.
     pub fn search(&self, input: &str) -> MatchResult<'_> {
+        self.search_with_signals(input).0
+    }
+
+    /// 주소 문자열을 검색하고 신뢰도 보정용 버킷 키도 함께 돌려준다.
+    ///
+    /// 보정 도구(`kaddr-eval calibrate`)가 표를 만들 때 쓰는 내부용 진입점이다.
+    #[doc(hidden)]
+    pub fn search_with_signals(&self, input: &str) -> (MatchResult<'_>, Option<ConfidenceKey>) {
         let mut explanation = Vec::new();
         let (text, references) = strip_parentheses(input);
         for reference in references.iter().filter(|r| !r.is_empty()) {
@@ -236,6 +251,7 @@ impl AddressDb {
         let mut tokens = Vec::new();
         // 지역 이름을 붙여 쓴 토큰은 도로명이 나오기 전까지만 나눈다. 상세주소는 건드리지 않는다.
         let mut before_road = true;
+        let mut split_or_joined = false;
         let raw = tokenize(&text);
         let mut next = 0;
         while let Some(&token) = raw.get(next) {
@@ -245,6 +261,7 @@ impl AddressDb {
                 explanation.push(format!("띄어 쓴 도로명 이어 읽음: {written} → {road}"));
                 tokens.push(road);
                 before_road = false;
+                split_or_joined = true;
                 next += len - 1;
                 continue;
             }
@@ -258,6 +275,7 @@ impl AddressDb {
             if let Some((number, tail)) = self.split_tail(token, tokens.last().copied()) {
                 explanation.push(format!("붙여 쓴 부분 나눔: {token} → {number} {tail}"));
                 tokens.extend([number, tail]);
+                split_or_joined = true;
                 continue;
             }
             let parts = glued_parts(token, is_road).or_else(|| {
@@ -269,42 +287,58 @@ impl AddressDb {
                 Some(parts) => {
                     explanation.push(format!("붙여 쓴 부분 나눔: {token} → {}", parts.join(" ")));
                     before_road &= !parts.iter().any(|t| is_road(t));
+                    split_or_joined = true;
                     tokens.extend(parts);
                 }
                 None => tokens.push(token),
             }
         }
 
-        self.read_admin_ri(&mut tokens, &mut explanation);
+        let admin_ri = self.read_admin_ri(&mut tokens, &mut explanation);
         if !hanja.is_empty() {
             self.pick_hanja_places(&mut tokens, &hanja, &mut explanation);
         }
 
+        let base_signals = SearchSignals {
+            split_or_joined,
+            alias_or_admin: admin_ri,
+            ..SearchSignals::default()
+        };
         let base_len = explanation.len();
         if let Some(road) = self.find_road_part(&tokens) {
-            return self.search_by_road(&road, &tokens, &references, explanation, base_len);
+            let mut draft = self.search_by_road(&road, &tokens, &references, explanation, base_len);
+            draft.signals.split_or_joined |= split_or_joined;
+            draft.signals.alias_or_admin |= admin_ri;
+            return draft.finish_with_key();
         }
         // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
-        if let Some(by_jibun) = self.search_jibun(&tokens, &references, &mut explanation) {
-            return by_jibun.finish();
+        if let Some(mut by_jibun) = self.search_jibun(&tokens, &references, &mut explanation) {
+            by_jibun.signals.split_or_joined |= split_or_joined;
+            by_jibun.signals.alias_or_admin |= admin_ri;
+            return by_jibun.finish_with_key();
         }
         explanation.truncate(base_len);
-        if let Some(by_name) = self.search_name(&tokens, &explanation) {
+        if let Some(by_name) = self.search_name(&tokens, &explanation, base_signals) {
             return by_name;
         }
         let (code, reason) = self.why_unread(&tokens);
         // 번호 앞의 이름을 모르면 도로명 오타인지 본다. 붙여 쓴 토큰(`세종대러209`)은
         // 고칠 도로명이 나올 때만 나눠서 쓴다.
+        let mut glued_typo = false;
         let typo = if code == Code::UnknownRoad {
             match self.typo_roads(&tokens, &references) {
                 Some(typo) => Some(typo),
-                None => self.glued_typo_roads(&mut tokens, &references, &mut explanation),
+                None => {
+                    let found = self.glued_typo_roads(&mut tokens, &references, &mut explanation);
+                    glued_typo = found.is_some();
+                    found
+                }
             }
         } else {
             None
         };
         let Some(typo) = typo else {
-            return not_found(explanation, code, reason);
+            return (not_found(explanation, code, reason), None);
         };
         let written = tokens[typo.at];
         if let [(road, kind)] = typo.roads[..] {
@@ -314,23 +348,37 @@ impl AddressDb {
             ));
             tokens[typo.at] = road;
             if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
-                let mut result =
+                let mut draft =
                     self.search_by_road(&road, &tokens, &references, explanation, base_len);
-                if result.code == Code::Road {
-                    result.code = Code::CorrectedRoad;
+                if draft.matched == Code::Road {
+                    draft.matched = Code::CorrectedRoad;
                 }
-                return result;
+                draft.signals.correction = Correction::from_typo(kind);
+                draft.signals.split_or_joined |= split_or_joined || glued_typo;
+                draft.signals.alias_or_admin |= admin_ri;
+                return draft.finish_with_key();
             }
-            return not_found(explanation, code, reason);
+            return (not_found(explanation, code, reason), None);
         }
         // 고쳐 읽을 수 있는 도로명이 여럿이면 모두 후보로 둔다.
         let names: Vec<&str> = typo.roads.iter().map(|&(r, _)| r).collect();
+        let correction = typo
+            .roads
+            .first()
+            .map_or(Correction::None, |&(_, kind)| Correction::from_typo(kind));
         explanation.push(format!(
             "도로명 오타로 볼 수 있는 도로명이 여럿: {written} → {}",
             names.join(", ")
         ));
         let mut found = Vec::new();
         let mut next = typo.at + 1;
+        let region_depth = self
+            .read_region(
+                &tokens[..typo.at],
+                |t| self.has_name(t, EUP_MYEON),
+                |t| self.has_name(t, PLACE | ADMIN),
+            )
+            .depth();
         for (road, _) in typo.roads {
             if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
                 next = road.next;
@@ -341,15 +389,22 @@ impl AddressDb {
             }
         }
         found.sort_by(region_order);
-        Draft::new(
+        let mut draft = Draft::new(
             found,
             explanation,
             &tokens[next..],
             Code::CorrectedRoad,
             || (code, reason),
             |n| format!("오타로 볼 수 있는 도로명이 여럿이라 후보가 {n}곳입니다"),
-        )
-        .finish()
+        );
+        draft.signals = SearchSignals {
+            region_depth,
+            correction,
+            split_or_joined: split_or_joined || glued_typo,
+            alias_or_admin: admin_ri,
+            ..SearchSignals::default()
+        };
+        draft.finish_with_key()
     }
 
     /// 붙여 쓴 토큰(`세종대러209`, `별빛러8길5`, `마바사갈지하7`, `서울특별시종로구세종대러209`)을 나눠
@@ -467,14 +522,14 @@ impl AddressDb {
     }
 
     /// 도로명·건물번호로 찾는다. 같은 입력을 지번으로도 읽을 수 있으면 지번으로도 찾아 맞춰 본다.
-    fn search_by_road<'a>(
+    fn search_by_road<'a, 'r>(
         &'a self,
         road: &RoadPart<'_>,
-        tokens: &[&str],
+        tokens: &'r [&'r str],
         references: &[&str],
         explanation: Vec<String>,
         base_len: usize,
-    ) -> MatchResult<'a> {
+    ) -> Draft<'a, 'r> {
         let by_road = self.search_road(road, tokens, references, explanation);
         if by_road.status() != Status::NotFound {
             // 도로명 앞에 지번이 있거나(`봉선동 1028-10 봉선중앙로 63`), 도로명이 동 이름이기도 해서
@@ -489,21 +544,21 @@ impl AddressDb {
             let head = &tokens[..tokens.len().min(end)];
             let jibun = self.find_jibun_part(head).filter(|j| j.at <= road.at);
             let Some(jibun) = jibun else {
-                return by_road.finish();
+                return by_road;
             };
             let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
             return match self.search_jibun(tokens, references, &mut jibun_explanation) {
                 Some(by_jibun) if by_jibun.status() != Status::NotFound => {
-                    reconcile(by_road, &by_jibun, &jibun.text(), jibun.at == road.at).finish()
+                    reconcile(by_road, &by_jibun, &jibun.text(), jibun.at == road.at)
                 }
-                _ => by_road.finish(),
+                _ => by_road,
             };
         }
         // 지번으로도 못 찾으면 도로명 쪽 이유를 알린다.
         let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
         match self.search_jibun(tokens, references, &mut jibun_explanation) {
-            Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun.finish(),
-            _ => by_road.finish(),
+            Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun,
+            _ => by_road,
         }
     }
 
@@ -525,7 +580,8 @@ impl AddressDb {
 
     /// 주소DB에 없는 행정리(`광령1리`) 바로 뒤에 지번이 오면 숫자를 뺀 법정리(`광령리`)로 읽는다.
     /// 건물명의 일부(`가곡2리 마을회관`)일 수 있어 지번이 뒤따를 때만 바꾼다.
-    fn read_admin_ri<'a>(&'a self, tokens: &mut [&'a str], explanation: &mut Vec<String>) {
+    fn read_admin_ri<'a>(&'a self, tokens: &mut [&'a str], explanation: &mut Vec<String>) -> bool {
+        let mut changed = false;
         for i in 0..tokens.len().saturating_sub(1) {
             if !tokens[i].ends_with('리') {
                 continue;
@@ -535,8 +591,10 @@ impl AddressDb {
             if let Some(ri) = self.legal_ri(tokens[i]).filter(|_| numbered) {
                 explanation.push(format!("행정리로 보고 법정리로 읽음: {} → {ri}", tokens[i]));
                 tokens[i] = ri;
+                changed = true;
             }
         }
+        changed
     }
 
     /// 주소DB에 없는 행정리(`광령1리`)를 법정리 이름(`광령리`)으로. 그런 법정리가 있을 때만.
@@ -691,6 +749,7 @@ fn reconcile<'a, 'r>(
         if jibun_only.is_empty() {
             return by_road;
         }
+        by_road.signals.dual_reading = true;
         by_road
             .explanation
             .push(format!("동 이름으로도 읽음: 지번 {jibun_text}"));
@@ -698,6 +757,7 @@ fn reconcile<'a, 'r>(
         by_road.set_ambiguous_reason("도로명주소로 읽은 건물과 지번주소로 읽은 건물이 다릅니다");
         return by_road;
     }
+    by_road.signals.dual_reading = true;
     by_road
         .explanation
         .push(format!("지번도 적혀 있음: {jibun_text}"));
@@ -718,7 +778,7 @@ fn reconcile<'a, 'r>(
     by_road
 }
 
-/// 후보를 자르기 전의 검색 결과. [`Draft::finish`]로 [`MatchResult`]를 만든다.
+/// 후보를 자르기 전의 검색 결과. [`Draft::finish_with_key`]로 [`MatchResult`]를 만든다.
 pub(super) struct Draft<'a, 'r> {
     /// 정렬된 후보 전체
     pub found: Vec<AddressEntry<'a>>,
@@ -731,6 +791,8 @@ pub(super) struct Draft<'a, 'r> {
     pub not_found: Option<(Code, String)>,
     /// 후보가 여럿일 때의 이유. 후보가 여럿일 때만 채운다.
     pub ambiguous_reason: Option<String>,
+    /// 신뢰도 보정용 검색 신호
+    pub signals: SearchSignals,
 }
 
 impl<'a, 'r> Draft<'a, 'r> {
@@ -752,6 +814,7 @@ impl<'a, 'r> Draft<'a, 'r> {
             matched,
             not_found,
             ambiguous_reason,
+            signals: SearchSignals::default(),
         }
     }
 
@@ -769,8 +832,8 @@ impl<'a, 'r> Draft<'a, 'r> {
         self.ambiguous_reason = (n > 1).then(|| format!("{reason} ({n}곳)"));
     }
 
-    /// 상태·처리 코드를 정하고 후보를 [`MAX_CANDIDATES`]개로 자른 뒤 상세주소를 분리한다.
-    pub fn finish(self) -> MatchResult<'a> {
+    /// 상태·처리 코드를 정하고 후보를 [`MAX_CANDIDATES`]개로 자른 뒤 상세주소와 신뢰도를 채운다.
+    pub fn finish_with_key(self) -> (MatchResult<'a>, Option<ConfidenceKey>) {
         let Draft {
             mut found,
             mut explanation,
@@ -778,6 +841,7 @@ impl<'a, 'r> Draft<'a, 'r> {
             matched,
             not_found,
             ambiguous_reason,
+            signals,
         } = self;
         let total = found.len();
         let (code, reason) = match found.as_slice() {
@@ -804,16 +868,33 @@ impl<'a, 'r> Draft<'a, 'r> {
         }
         let detail = crate::detail::split(rest, &names);
         detail.explain(&mut explanation);
-        MatchResult {
-            status: code.status(),
-            code,
-            candidates: found,
-            total,
-            explanation,
-            reason,
-            rest: rest.join(" "),
-            detail,
-        }
+        let key = OutcomeCode::from_code(code).map(|outcome| ConfidenceKey {
+            code: outcome,
+            source: MatchSource::from_matched(matched),
+            cand_bin: CandBin::from_total(total),
+            correction: signals.correction,
+            narrowed_by_name: signals.narrowed_by_name,
+            dual_reading: signals.dual_reading,
+            has_other_detail: !detail.other.is_empty(),
+            region_depth: signals.region_depth,
+            alias_or_admin: signals.alias_or_admin,
+            split_or_joined: signals.split_or_joined,
+        });
+        let confidence = key.map(confidence::lookup);
+        (
+            MatchResult {
+                status: code.status(),
+                code,
+                confidence,
+                candidates: found,
+                total,
+                explanation,
+                reason,
+                rest: rest.join(" "),
+                detail,
+            },
+            key,
+        )
     }
 }
 
@@ -821,6 +902,7 @@ fn not_found<'a>(explanation: Vec<String>, code: Code, reason: String) -> MatchR
     MatchResult {
         status: code.status(),
         code,
+        confidence: None,
         candidates: Vec::new(),
         total: 0,
         explanation,

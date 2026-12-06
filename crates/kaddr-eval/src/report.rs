@@ -15,7 +15,7 @@ use crate::variants::Kind;
 
 const HEADER: &str = "kind\texpected\tinput\tdetail";
 /// 행 단위 결과 TSV 머리줄. 입력 문자열은 기록하지 않는다.
-pub const ROWS_HEADER: &str = "line\tkind\texpected\tstatus\tcode\tbest\ttotal";
+pub const ROWS_HEADER: &str = "line\tkind\texpected\tstatus\tcode\tbest\ttotal\tconfidence";
 /// 정답 관리번호 자리에 적는, 결과가 없어야 한다는 표시.
 pub const NO_ANSWER: &str = "-";
 /// v4까지의 머리줄
@@ -101,9 +101,13 @@ pub fn write_row(
     result: &MatchResult<'_>,
 ) -> std::io::Result<()> {
     let best = result.best().map(|e| e.mgmt_no()).unwrap_or_default();
+    let conf = result
+        .confidence
+        .map(|p| format!("{p:.4}"))
+        .unwrap_or_default();
     writeln!(
         out,
-        "{line}\t{}\t{}\t{}\t{}\t{best}\t{}",
+        "{line}\t{}\t{}\t{}\t{}\t{best}\t{}\t{conf}",
         case.kind,
         case.expected,
         result.status.label(),
@@ -237,6 +241,181 @@ pub struct Miss {
     pub got: String,
 }
 
+/// 자동 승인 평가에 쓰는 신뢰도 임계값.
+pub const AUTO_APPROVE_THRESHOLDS: [f64; 4] = [0.9, 0.95, 0.99, 0.999];
+
+/// 신뢰도 구간(0.1 간격 10구간 중 하나)의 집계.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CalibrationBin {
+    pub n: usize,
+    pub sum_p: f64,
+    pub correct: usize,
+}
+
+/// 신뢰도 보정 지표 집계 (`confidence`가 `Some`인 정답 있는 행 기준).
+#[derive(Debug, Clone, Default)]
+pub struct CalibrationStats {
+    scored: usize,
+    unscored: usize,
+    brier_sum: f64,
+    bins: [CalibrationBin; 10],
+    confirmed_n: usize,
+    confirmed_sum_p: f64,
+    confirmed_correct: usize,
+    /// [`AUTO_APPROVE_THRESHOLDS`]별 (승인 건수, 오답 건수)
+    thresholds: [(usize, usize); 4],
+}
+
+impl CalibrationStats {
+    /// `confidence`가 `Some`인 정답 있는 행 1건을 더한다.
+    pub fn add_scored(&mut self, p: f64, top1_correct: bool, confirmed: bool) {
+        self.scored += 1;
+        let y = if top1_correct { 1.0 } else { 0.0 };
+        self.brier_sum += (p - y) * (p - y);
+        let idx = ((p * 10.0).floor() as usize).min(9);
+        self.bins[idx].n += 1;
+        self.bins[idx].sum_p += p;
+        if top1_correct {
+            self.bins[idx].correct += 1;
+        }
+        if confirmed {
+            self.confirmed_n += 1;
+            self.confirmed_sum_p += p;
+            if top1_correct {
+                self.confirmed_correct += 1;
+            }
+        }
+        for (i, &thr) in AUTO_APPROVE_THRESHOLDS.iter().enumerate() {
+            if p >= thr {
+                self.thresholds[i].0 += 1;
+                if !top1_correct {
+                    self.thresholds[i].1 += 1;
+                }
+            }
+        }
+    }
+
+    /// `NotFound`라서 `confidence`가 없는 정답 있는 행 수를 더한다.
+    pub fn add_unscored(&mut self, count: usize) {
+        self.unscored += count;
+    }
+
+    pub fn scored(&self) -> usize {
+        self.scored
+    }
+
+    pub fn unscored(&self) -> usize {
+        self.unscored
+    }
+
+    /// 0.1 간격 10구간 ECE (건수 가중 평균 `|평균 신뢰도 - 1순위 정답률|`).
+    pub fn ece(&self) -> f64 {
+        if self.scored == 0 {
+            return 0.0;
+        }
+        let sum: f64 = self
+            .bins
+            .iter()
+            .filter(|b| b.n > 0)
+            .map(|b| {
+                let avg_p = b.sum_p / b.n as f64;
+                let acc = b.correct as f64 / b.n as f64;
+                (avg_p - acc).abs() * b.n as f64
+            })
+            .sum();
+        sum / self.scored as f64
+    }
+
+    /// Brier 점수.
+    pub fn brier(&self) -> f64 {
+        if self.scored == 0 {
+            return 0.0;
+        }
+        self.brier_sum / self.scored as f64
+    }
+
+    /// 확정 행의 (건수, 평균 신뢰도, 실제 1순위 정답률).
+    pub fn confirmed_calibration(&self) -> (usize, f64, f64) {
+        if self.confirmed_n == 0 {
+            return (0, 0.0, 0.0);
+        }
+        (
+            self.confirmed_n,
+            self.confirmed_sum_p / self.confirmed_n as f64,
+            self.confirmed_correct as f64 / self.confirmed_n as f64,
+        )
+    }
+
+    /// 임계값별 (임계값, 승인 건수, 오답 건수).
+    pub fn threshold_rows(&self) -> [(f64, usize, usize); 4] {
+        let mut out = [(0.0, 0, 0); 4];
+        for i in 0..4 {
+            out[i] = (
+                AUTO_APPROVE_THRESHOLDS[i],
+                self.thresholds[i].0,
+                self.thresholds[i].1,
+            );
+        }
+        out
+    }
+
+    /// "신뢰도 보정" 마크다운 보고서.
+    pub fn format_markdown(&self) -> String {
+        if self.scored == 0 {
+            return String::new();
+        }
+        let total = self.scored + self.unscored;
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "- **ECE (10구간)**: {:.4} / **Brier 점수**: {:.5} (신뢰도 있음 {}건, 없음 {}건)",
+            self.ece(),
+            self.brier(),
+            self.scored,
+            self.unscored
+        );
+        let (cn, c_mean, c_acc) = self.confirmed_calibration();
+        if cn > 0 {
+            let _ = writeln!(
+                s,
+                "- **확정 행 평균 신뢰도**: {c_mean:.4} / **실제 정답률**: {c_acc:.4} (차이 {:+.4}, 확정 {cn}건)",
+                c_mean - c_acc
+            );
+        }
+        s.push('\n');
+        s.push_str("| 신뢰도 구간 | 건수 | 평균 신뢰도 | 1순위 정답률 |\n");
+        s.push_str("|---|---:|---:|---:|\n");
+        for (i, b) in self.bins.iter().enumerate().filter(|(_, b)| b.n > 0) {
+            let lo = i as f64 / 10.0;
+            let hi = (i + 1) as f64 / 10.0;
+            let avg_p = b.sum_p / b.n as f64;
+            let acc = b.correct as f64 / b.n as f64;
+            let _ = writeln!(
+                s,
+                "| {lo:.1}–{hi:.1} | {} | {avg_p:.4} | {:.1}% |",
+                b.n,
+                acc * 100.0
+            );
+        }
+        s.push('\n');
+        s.push_str("| 자동 승인 임계값 | 승인 건수 | 전체 비율 | 오답 수 |\n");
+        s.push_str("|---|---:|---:|---:|\n");
+        for (thr, approved, wrong) in self.threshold_rows() {
+            let label = if thr == 0.999 {
+                format!("≥ {thr:.3}")
+            } else {
+                format!("≥ {thr:.2}")
+            };
+            let _ = writeln!(
+                s,
+                "| {label} | {approved} | {} | {wrong} |",
+                percent(approved, total)
+            );
+        }
+        s
+    }
+}
+
 /// 변형별 집계. 변형은 [`Kind::ALL`] 순서, 모르는 변형은 처음 나온 순서로 둔다.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -247,6 +426,8 @@ pub struct Report {
     negatives: Vec<(String, NegativeTally, Vec<Miss>)>,
     /// 정답이 있는 테스트의 처리 코드별 건수 ([`Code::ALL`] 순서)
     codes: [usize; Code::ALL.len()],
+    /// 신뢰도 보정 집계 (정답이 있는 테스트)
+    calibration: CalibrationStats,
     keep_misses: usize,
 }
 
@@ -261,6 +442,7 @@ impl Report {
             details: Vec::new(),
             negatives: Vec::new(),
             codes: [0; Code::ALL.len()],
+            calibration: CalibrationStats::default(),
             keep_misses,
         }
     }
@@ -287,7 +469,14 @@ impl Report {
         let (_, tally, misses) = &mut self.rows[at];
         let before = tally.top1;
         tally.add(result, &case.expected);
-        if tally.top1 == before && misses.len() < self.keep_misses {
+        let top1_ok = tally.top1 > before;
+        match result.confidence {
+            Some(p) => self
+                .calibration
+                .add_scored(p, top1_ok, result.status == Status::Confirmed),
+            None => self.calibration.add_unscored(1),
+        }
+        if !top1_ok && misses.len() < self.keep_misses {
             let got = match (result.best(), &result.reason) {
                 (Some(best), _) => best.road_address(),
                 (None, Some(reason)) => reason.clone(),
@@ -521,6 +710,16 @@ impl Report {
         s
     }
 
+    /// 신뢰도 보정 집계.
+    pub fn calibration(&self) -> &CalibrationStats {
+        &self.calibration
+    }
+
+    /// 신뢰도 보정 마크다운 절. `confidence`가 있는 행이 없으면 빈 문자열.
+    pub fn calibration_section(&self) -> String {
+        self.calibration.format_markdown()
+    }
+
     /// 변형별 실패 예. 주소를 틀린 예, 상세주소를 틀린 예, 결과가 없어야 하는데 다르게 나온 예 순이다.
     pub fn misses(&self) -> String {
         let mut s = String::new();
@@ -631,6 +830,7 @@ mod tests {
         let result = |dong: &str, other: &[&str]| MatchResult {
             status: Status::NotFound,
             code: Code::NotAddress,
+            confidence: None,
             candidates: Vec::new(),
             total: 0,
             explanation: Vec::new(),
@@ -686,6 +886,7 @@ mod tests {
         let result = |code: Code| MatchResult {
             status: code.status(),
             code,
+            confidence: None,
             candidates: Vec::new(),
             total: 0,
             explanation: Vec::new(),
@@ -724,5 +925,30 @@ mod tests {
     fn percent_handles_empty() {
         assert_eq!(percent(0, 0), "-");
         assert_eq!(percent(1, 3), "33.3%");
+    }
+
+    #[test]
+    fn calibration_computes_ece_brier_and_thresholds() {
+        let mut stats = CalibrationStats::default();
+        // 구간 0.9-1.0에 2건(0.95 정답, 0.99 오답 -> 평균 0.97, 정답률 0.50, 차이 0.47)
+        stats.add_scored(0.95, true, true);
+        stats.add_scored(0.99, false, true);
+        // 구간 0.5-0.6에 2건(0.55 정답, 0.55 오답 -> 평균 0.55, 정답률 0.50, 차이 0.05)
+        stats.add_scored(0.55, true, false);
+        stats.add_scored(0.55, false, false);
+        stats.add_unscored(1);
+
+        assert!((stats.ece() - (0.47 * 2.0 + 0.05 * 2.0) / 4.0).abs() < 1e-9);
+        let expected_brier =
+            (0.05_f64.powi(2) + 0.99_f64.powi(2) + 0.45_f64.powi(2) + 0.55_f64.powi(2)) / 4.0;
+        assert!((stats.brier() - expected_brier).abs() < 1e-9);
+        let rows = stats.threshold_rows();
+        assert_eq!(rows[0], (0.9, 2, 1));
+        assert_eq!(rows[1], (0.95, 2, 1));
+        assert_eq!(rows[2], (0.99, 1, 1));
+        assert_eq!(rows[3], (0.999, 0, 0));
+        let md = stats.format_markdown();
+        assert!(md.contains("ECE (10구간)"), "{md}");
+        assert!(md.contains("없음 1건"), "{md}");
     }
 }

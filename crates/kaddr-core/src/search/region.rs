@@ -5,6 +5,8 @@ use crate::db::{AddressDb, AddressEntry};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, SIDO, SIGUNGU};
 use crate::model::EmdKind;
 
+use super::confidence::RegionDepth;
+
 /// 도로명·지번·건물명 앞에 적힌 지역.
 #[derive(Default)]
 pub(super) struct Region<'t> {
@@ -139,6 +141,38 @@ impl<'t> Region<'t> {
             .is_none_or(|s| emd == s || self.emd_sigungus.contains(&sigungu))
     }
 
+    /// 입력에 적힌 지역의 깊이(신뢰도 신호용).
+    pub fn depth(&self) -> RegionDepth {
+        if self.emd.is_some() || self.dong.is_some() {
+            RegionDepth::Emd
+        } else if self.sigungu.is_some() {
+            RegionDepth::Sigungu
+        } else if self.areas.is_some() {
+            RegionDepth::Sido
+        } else {
+            RegionDepth::None
+        }
+    }
+
+    /// 시도·시군구 약칭이나 옛 명칭을 통해 읽었는지(신뢰도 신호용).
+    pub fn used_alias(&self, found: &[AddressEntry<'_>]) -> bool {
+        if self.area_alias.is_some()
+            || !self.emd_sigungus.is_empty()
+            || !self.dong_sigungus.is_empty()
+        {
+            return true;
+        }
+        if let Some(written) = self.sigungu.as_deref() {
+            if self.sigungus.len() > 1
+                || self.sigungus.first().copied() != Some(written)
+                || found.iter().any(|e| e.sigungu() != written)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 옛 시군구명으로 찾은 후보가 있으면 설명에 남긴다.
     pub fn explain_old_sigungu(&self, found: &[AddressEntry<'_>], explanation: &mut Vec<String>) {
         let Some(name) = self.sigungu.as_deref() else {
@@ -262,14 +296,15 @@ impl AddressDb {
 
 /// 도로명 앞에 적힌 동 이름으로 후보를 필터링한다. 맞는 후보가 없으면 무시한다.
 /// `sigungus`는 그 이름을 시군구 약칭으로 읽었을 때의 시군구명이다.
+/// 행정동이나 시군구 약칭으로 맞은 후보가 있으면 `true`를 돌려준다.
 pub(super) fn narrow_by_dong(
     found: &mut Vec<AddressEntry<'_>>,
     dong: &str,
     sigungus: &[&str],
     explanation: &mut Vec<String>,
-) {
+) -> bool {
     if found.is_empty() {
-        return;
+        return false;
     }
     let kept: Vec<(AddressEntry<'_>, &str)> = found
         .iter()
@@ -281,7 +316,7 @@ pub(super) fn narrow_by_dong(
         .collect();
     if kept.is_empty() {
         explanation.push(format!("후보와 맞지 않아 무시한 동 이름: {dong}"));
-        return;
+        return false;
     }
     let mut kinds: Vec<&str> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
@@ -303,7 +338,9 @@ pub(super) fn narrow_by_dong(
         ["시군구"] => format!("시군구: {} (입력: {dong})", names.join(", ")),
         _ => format!("{}: {dong}", kinds.join("·")),
     });
+    let used_admin_or_alias = kinds.contains(&"행정동") || kinds.contains(&"시군구");
     *found = kept.into_iter().map(|(e, _)| e).collect();
+    used_admin_or_alias
 }
 
 /// `dong`이 후보의 법정리·법정동·행정동 중 어느 이름인지. 법정 이름을 먼저 본다.

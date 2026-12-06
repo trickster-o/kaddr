@@ -22,8 +22,10 @@ use super::tokenize::{is_road_piece, is_road_suffix};
 /// 오타를 고쳐 읽은 방식.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TypoKind {
-    /// 한 자모 차이 또는 숫자 뒤 `번길`·`길`
+    /// 한 자모 차이 (`세종대러` → `세종대로`)
     OneJamo,
+    /// 숫자 뒤 `번길`·`길` (`사직로8번길` → `사직로8길`)
+    GilVariant,
     /// 한글 한 음절 빠짐 (`세대로` → `세종대로`)
     MissingSyllable,
     /// 한글 한 음절 겹침 (`세종대대로` → `세종대로`)
@@ -33,10 +35,10 @@ pub(super) enum TypoKind {
 }
 
 impl TypoKind {
-    /// 설명 줄 끝에 붙일 방식 표시. 한 자모 교정은 빈 문자열이다.
+    /// 설명 줄 끝에 붙일 방식 표시. 한 자모·`번길`/`길` 교정은 빈 문자열이다.
     pub fn note(self) -> &'static str {
         match self {
-            TypoKind::OneJamo => "",
+            TypoKind::OneJamo | TypoKind::GilVariant => "",
             TypoKind::MissingSyllable => " (한 글자 빠짐)",
             TypoKind::ExtraSyllable => " (한 글자 겹침)",
             TypoKind::TwoJamo => " (자모 둘 차이)",
@@ -189,7 +191,7 @@ impl AddressDb {
         if let Some(sym) = other.filter(|&sym| index.kinds_of(sym) & ROAD != 0) {
             let name = self.names.get(sym);
             if !similar.roads.iter().any(|&(r, _)| r == name) {
-                similar.roads.push((name, TypoKind::OneJamo));
+                similar.roads.push((name, TypoKind::GilVariant));
             }
         }
         similar

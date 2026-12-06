@@ -5,6 +5,7 @@
 //!
 //! 테스트셋과 결과 파일은 저장소에 커밋하지 않는다.
 
+pub mod calibrate;
 pub mod report;
 pub mod rng;
 pub mod variants;

@@ -201,7 +201,7 @@ fn rows_dump_has_expected_columns_and_omits_input() {
 
     for (line, (expected_line, case)) in data_lines.iter().zip(&numbered) {
         let cols: Vec<&str> = line.split('\t').collect();
-        assert_eq!(cols.len(), 7, "{line}");
+        assert_eq!(cols.len(), 8, "{line}");
         assert_eq!(cols[0], expected_line.to_string());
         assert_eq!(cols[1], case.kind);
         assert_eq!(cols[2], case.expected);
@@ -209,8 +209,11 @@ fn rows_dump_has_expected_columns_and_omits_input() {
         if cols[3] == "없음" {
             assert_eq!(cols[5], "", "{line}");
             assert_eq!(cols[6], "0", "{line}");
+            assert_eq!(cols[7], "", "{line}");
         } else {
             assert_eq!(cols[5].len(), 25, "{line}");
+            let p: f64 = cols[7].parse().expect("valid confidence float");
+            assert!((0.0..=1.0).contains(&p), "{line}");
         }
     }
 }

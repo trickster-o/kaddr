@@ -4,6 +4,7 @@ use crate::db::{AddressDb, AddressEntry};
 use crate::detail::{MAX_NAME_TOKENS, is_unit, name_key, same_name};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
 
+use super::confidence::{ConfidenceKey, SearchSignals};
 use super::region::{dong_kind, narrow_by_dong};
 use super::tokenize::{is_number, parse_level};
 use super::{Code, Draft, MatchResult, Status, region_order};
@@ -18,11 +19,14 @@ impl AddressDb {
         &'a self,
         tokens: &[&str],
         base_explanation: &[String],
-    ) -> Option<MatchResult<'a>> {
+        base_signals: SearchSignals,
+    ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
         let mut last = None;
         for (at, len, fallback) in self.name_parts(tokens) {
-            let found = self.search_name_at(tokens, at, len, base_explanation);
-            let settled = found.as_ref().is_some_and(|r| r.status != Status::NotFound);
+            let found = self.search_name_at(tokens, at, len, base_explanation, base_signals);
+            let settled = found
+                .as_ref()
+                .is_some_and(|(r, _)| r.status != Status::NotFound);
             if settled || !fallback {
                 return found.or(last);
             }
@@ -38,7 +42,8 @@ impl AddressDb {
         at: usize,
         len: usize,
         base_explanation: &[String],
-    ) -> Option<MatchResult<'a>> {
+        base_signals: SearchSignals,
+    ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
         // 앞에 적힌 도로명(건물번호가 없어 도로명으로는 찾지 못했다)은 무시하지 않고 후보 조건으로 쓴다.
         // 지역 이름이기도 하면(`세종로`: 도로명이자 법정동) 지금처럼 지역으로 읽는다.
         let (roads, before): (Vec<&str>, Vec<&str>) = tokens[..at]
@@ -83,6 +88,7 @@ impl AddressDb {
             |name| found.iter().any(|e| e.sigungu() == name),
             &mut explanation,
         );
+        let mut used_admin = false;
         if let Some(dong) = region.dong {
             // 도로명·건물번호가 없으므로 동 이름도 지역 조건으로 쓴다. 맞지 않는 후보는 뺀다.
             found.retain(|e| {
@@ -91,29 +97,34 @@ impl AddressDb {
             if found.is_empty() {
                 explanation.push(format!("동 이름: {dong}"));
             }
-            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
+            used_admin = narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
         }
         found.sort_by(region_order);
         region.explain_old_sigungu(&found, &mut explanation);
-        Some(
-            Draft::new(
-                found,
-                explanation,
-                &tokens[at + len..],
-                Code::BuildingName,
-                // 건물명 색인에 있는 이름만 맞춰 보므로 그 이름의 건물은 어딘가에 있다.
-                || {
-                    let reason = if roads.is_empty() {
-                        "건물명은 있지만 적은 지역에 없습니다"
-                    } else {
-                        "건물명은 있지만 적은 지역·도로명에 없습니다"
-                    };
-                    (Code::NotInRegion, reason.to_owned())
-                },
-                |n| format!("같은 건물명이 {n}곳에 있습니다"),
-            )
-            .finish(),
-        )
+        let signals = SearchSignals {
+            region_depth: region.depth(),
+            alias_or_admin: base_signals.alias_or_admin || region.used_alias(&found) || used_admin,
+            split_or_joined: base_signals.split_or_joined,
+            ..SearchSignals::default()
+        };
+        let mut draft = Draft::new(
+            found,
+            explanation,
+            &tokens[at + len..],
+            Code::BuildingName,
+            // 건물명 색인에 있는 이름만 맞춰 보므로 그 이름의 건물은 어딘가에 있다.
+            || {
+                let reason = if roads.is_empty() {
+                    "건물명은 있지만 적은 지역에 없습니다"
+                } else {
+                    "건물명은 있지만 적은 지역·도로명에 없습니다"
+                };
+                (Code::NotInRegion, reason.to_owned())
+            },
+            |n| format!("같은 건물명이 {n}곳에 있습니다"),
+        );
+        draft.signals = signals;
+        Some(draft.finish_with_key())
     }
 
     /// 건물명 색인에 있는 부분의 (위치, 토큰 수, 다음 부분으로 넘어갈 수 있는지).
@@ -197,9 +208,9 @@ pub(super) fn narrow_by_building_name<'a, T>(
     groups: &[&[&str]],
     guard: &NameGuard<'_, T>,
     explanation: &mut Vec<String>,
-) {
+) -> bool {
     if found.len() < 2 {
-        return;
+        return false;
     }
     for (g, words) in groups.iter().enumerate() {
         for at in 0..words.len() {
@@ -230,7 +241,7 @@ pub(super) fn narrow_by_building_name<'a, T>(
                             "건물명으로 좁히지 않음: {} ({why})",
                             part.join(" ")
                         ));
-                        return;
+                        return false;
                     }
                     explanation.push(format!(
                         "건물명으로 좁힘: {} ({}곳 → {kept}곳)",
@@ -238,11 +249,13 @@ pub(super) fn narrow_by_building_name<'a, T>(
                         found.len()
                     ));
                     found.retain(|item| named(item));
+                    return true;
                 }
-                return;
+                return false;
             }
         }
     }
+    false
 }
 
 /// 건물명이 맞지 않은 후보(`dropped`)를 빼면 안 되는 이유. 빼도 되면 `None`.

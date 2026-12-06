@@ -2620,6 +2620,30 @@ fn region_glued_road_typo_is_corrected() {
     );
 }
 
+#[test]
+fn confidence_is_populated_only_when_candidates_exist() {
+    let db = sample();
+    let confirmed = db.search("서울특별시 가상구 가나다로 12");
+    assert_eq!(confirmed.status, Status::Confirmed);
+    let p_road = confirmed.confidence.expect("확정은 신뢰도가 있다");
+    assert!(p_road > 0.99 && p_road < 1.0, "{p_road}");
+
+    let typo = db.search("서울특별시 가상구 가나다러 12");
+    assert_eq!(typo.code, Code::CorrectedRoad);
+    let p_typo = typo.confidence.expect("오타 교정도 신뢰도가 있다");
+    assert!(p_typo > 0.9 && p_typo <= 0.99, "{p_typo}");
+
+    let not_found = db.search("서울특별시 가상구 가나다로 9999");
+    assert_eq!(not_found.status, Status::NotFound);
+    assert_eq!(not_found.confidence, None);
+
+    let amb_db = typo_roads();
+    let ambiguous = amb_db.search("가럼로 5");
+    assert_eq!(ambiguous.status, Status::Ambiguous);
+    let p_amb = ambiguous.confidence.expect("모호도 신뢰도가 있다");
+    assert!(p_amb > 0.0 && p_amb < p_road, "{p_amb} vs {p_road}");
+}
+
 /// 띄어 쓴 도로명 시험용 데이터. 가상도 누리시 새터동의 별빛로, 별빛로8길, 별빛로12번길.
 fn branch_roads() -> AddressDb {
     let mut db = AddressDb::new();

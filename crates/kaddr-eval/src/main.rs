@@ -5,9 +5,10 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use kaddr_core::AddressDb;
+use kaddr_eval::calibrate::{collect_samples, cross_validate, fit_table, render_table_rs};
 use kaddr_eval::report::{read_cases_with_lines, write_cases};
 use kaddr_eval::variants::Kind;
 use kaddr_eval::{evaluate, evaluate_rows, generate};
@@ -48,6 +49,23 @@ enum Command {
         #[arg(long)]
         rows: Option<PathBuf>,
     },
+    /// 테스트셋으로 신뢰도 보정 표를 생성하거나 교차 검증합니다.
+    Calibrate {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 기본 보정 테스트셋 (예: Dev 실데이터)
+        #[arg(required = true)]
+        sets: Vec<PathBuf>,
+        /// 주 테스트셋에 없는 버킷(오타 교정 등)을 채울 보조 테스트셋 (상한 0.99)
+        #[arg(long)]
+        fallback: Vec<PathBuf>,
+        /// 생성된 보정 표 Rust 소스를 쓸 파일 경로
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// 교차 검증 분할 수 (예: 5). 지정하면 행 번호 mod folds로 out-of-fold ECE를 출력합니다.
+        #[arg(long)]
+        folds: Option<usize>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -64,6 +82,13 @@ fn main() -> Result<()> {
             examples,
             rows,
         } => run_cmd(db, set, examples, rows),
+        Command::Calibrate {
+            db,
+            sets,
+            fallback,
+            out,
+            folds,
+        } => calibrate_cmd(db, sets, fallback, out, folds),
     }
 }
 
@@ -166,10 +191,82 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize, rows: Option<PathBuf>) -
         println!();
         print!("{details}");
     }
+    let calibration = report.calibration_section();
+    if !calibration.is_empty() {
+        println!();
+        println!("신뢰도 보정");
+        println!();
+        print!("{calibration}");
+    }
     if examples > 0 {
         println!();
         println!("실패 예");
         print!("{}", report.misses());
+    }
+    Ok(())
+}
+
+fn calibrate_cmd(
+    dir: PathBuf,
+    sets: Vec<PathBuf>,
+    fallback_paths: Vec<PathBuf>,
+    out: Option<PathBuf>,
+    folds: Option<usize>,
+) -> Result<()> {
+    let mut primary_cases = Vec::new();
+    for path in &sets {
+        let file = File::open(path)
+            .with_context(|| format!("테스트셋을 열지 못했습니다: {}", path.display()))?;
+        primary_cases.extend(read_cases_with_lines(BufReader::new(file))?);
+    }
+    let mut fallback_cases = Vec::new();
+    for path in &fallback_paths {
+        let file = File::open(path)
+            .with_context(|| format!("보조 테스트셋을 열지 못했습니다: {}", path.display()))?;
+        fallback_cases.extend(read_cases_with_lines(BufReader::new(file))?);
+    }
+    let (db, load_secs) = load(&dir)?;
+    let started = Instant::now();
+    db.build_index();
+    let index_secs = started.elapsed().as_secs_f64();
+
+    let started = Instant::now();
+    let primary = collect_samples(&db, &primary_cases);
+    let fallback = collect_samples(&db, &fallback_cases);
+    let collect_secs = started.elapsed().as_secs_f64();
+
+    println!(
+        "적재 {load_secs:.2}초, 색인 {index_secs:.2}초, 신호 수집 {collect_secs:.2}초 (주 {}건+없음 {}건, 보조 {}건)",
+        primary.samples.len(),
+        primary.unscored,
+        fallback.samples.len()
+    );
+
+    if let Some(k) = folds {
+        if k < 2 {
+            bail!("--folds는 2 이상이어야 합니다: {k}");
+        }
+        let cv = cross_validate(&primary, &fallback.samples, k);
+        println!();
+        println!("신뢰도 보정 ({k}-겹 교차 검증)");
+        println!();
+        print!("{}", cv.format_markdown());
+    }
+
+    let entries = fit_table(&primary.samples, &fallback.samples);
+    println!("생성된 버킷: {}개", entries.len());
+    if let Some(path) = out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+        }
+        let mut file = BufWriter::new(
+            File::create(&path)
+                .with_context(|| format!("출력 파일을 만들지 못했습니다: {}", path.display()))?,
+        );
+        file.write_all(render_table_rs(&entries).as_bytes())?;
+        file.flush()?;
+        println!("보정 표 저장: {}", path.display());
     }
     Ok(())
 }
