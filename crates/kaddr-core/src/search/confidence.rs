@@ -148,7 +148,10 @@ impl Correction {
             TypoKind::GilVariant => Self::GilVariant,
             TypoKind::MissingSyllable => Self::MissingSyllable,
             TypoKind::ExtraSyllable => Self::ExtraSyllable,
-            TypoKind::TwoJamo => Self::TwoJamo,
+            TypoKind::TwoJamo
+            | TypoKind::SyllableSwap
+            | TypoKind::JamoSequence
+            | TypoKind::SuffixOmitted => Self::TwoJamo,
         }
     }
 
@@ -323,12 +326,18 @@ pub fn lookup(key: ConfidenceKey) -> f64 {
 
 /// 정렬된 `entries` 슬라이스에서 `key`의 신뢰도 점수를 찾는다. 교차 검증 평가에서도 사용한다.
 pub fn lookup_in(entries: &[TableEntry], key: ConfidenceKey) -> f64 {
+    let mut p = 0.5;
     for bucket in key.ladder() {
         if let Ok(i) = entries.binary_search_by_key(&bucket, |e| e.key) {
-            return entries[i].p;
+            p = entries[i].p;
+            break;
         }
     }
-    0.5
+    // 지역·지번 오타 교정처럼 보정 표에 별도 버킷이 없는 교정 확정 결과는 보수적으로 상한 0.99를 적용한다.
+    if key.correction != Correction::None && key.code != OutcomeCode::CorrectedRoad {
+        p = p.min(0.99);
+    }
+    p
 }
 
 #[cfg(test)]

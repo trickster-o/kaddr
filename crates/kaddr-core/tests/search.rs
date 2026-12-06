@@ -2609,8 +2609,8 @@ fn region_glued_road_typo_is_corrected() {
         "1199092100100100000000001"
     );
 
-    // 고칠 수 없는 붙여 쓴 입력은 나누지 않고 원래 이유 그대로 못 찾는다.
-    let result = sample_db.search("서울특별시가상구가너도로12");
+    // 고칠 수 없는 붙여 쓴 입력(자모 셋 이상 차이)은 나누지 않고 원래 이유 그대로 못 찾는다.
+    let result = sample_db.search("서울특별시가상구가너도루12");
     assert_eq!(result.code, Code::UnknownRoad, "{result:?}");
     assert!(
         !result
@@ -2793,4 +2793,157 @@ fn omitted_branch_suffix_is_corrected_with_guards() {
     assert_eq!(ambiguous.status, Status::Ambiguous, "{ambiguous:?}");
     assert_eq!(ambiguous.code, Code::MultipleBuildings);
     assert_eq!(ambiguous.total, 2);
+}
+
+#[test]
+fn spaced_road_typos_and_gil_variants_are_corrected() {
+    let db = branch_roads();
+    for (input, mgmt, detail) in [
+        ("누리시 별빛러 8길 5", "4599010100000320000000021", ""),
+        ("누리시 별빛로 8번길 5", "4599010100000320000000021", ""),
+        ("누리시 별빛러 12번길 3", "4599010100000330000000021", ""),
+        ("누리시 별빛러 12 번길 3", "4599010100000330000000021", ""),
+        ("누리시 별빛로 12길 3", "4599010100000330000000021", ""),
+        (
+            "누리시 별빛러 12번길3 2층",
+            "4599010100000330000000021",
+            "2층",
+        ),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+        assert_eq!(result.detail.text(), detail, "{input}");
+    }
+}
+
+#[test]
+fn jamo_sequence_swap_and_omitted_suffix_typos_work_in_region() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119908000001|테헤란로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+119908000002|세종대로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+119908000003|중부대로223번길|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+119908000004|화곡로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|119908000001|01|0|152|0|09981||||0
+1199080100100020000000001|119908000002|01|0|209|0|09981||||0
+1199080100100030000000001|119908000003|01|0|54|13|09981||||0
+1199080100100040000000001|119908000004|01|0|10|0|09981||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|1|1199080100|가상특별시|가상구|새빛동||0|101|0|1
+1199080100100020000000001|1|1199080100|가상특별시|가상구|새빛동||0|102|0|1
+1199080100100030000000001|1|1199080100|가상특별시|가상구|새빛동||0|103|0|1
+1199080100100040000000001|1|1199080100|가상특별시|가상구|새빛동||0|104|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    for (input, mgmt) in [
+        // 받침 밀림 (`테헤란로` → `테헤라노`)
+        ("가상구 테헤라노 152", "1199080100100010000000001"),
+        // 두 글자 경계 (`세종대로` → `세조애로`), 2자모 분산 (`새종대러`)
+        ("가상구 세조애로 209", "1199080100100020000000001"),
+        ("가상구 새종대러 209", "1199080100100020000000001"),
+        // 인접 한글 음절 자리 바꿈 (`종세대로` → `세종대로`)
+        ("가상구 종세대로 209", "1199080100100020000000001"),
+        // 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `중부대로223번` → `중부대로223번길`)
+        ("가상구 세종대 209", "1199080100100020000000001"),
+        ("가상구 중부대로223번 54-13", "1199080100100030000000001"),
+        // 미완성 자모 (`중부대ㄹ 223번길 54-13`)
+        ("가상구 중부대ㄹ 223번길 54-13", "1199080100100030000000001"),
+        // 겹모음 1타 누락 (`화곡로` → `호곡로`)
+        ("가상구 호곡로 10", "1199080100100040000000001"),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+    }
+
+    // 시군구·동 없이 4단계 자모 열 오타는 고치지 않는다.
+    assert_eq!(db.search("테헤라노 152").code, Code::UnknownRoad);
+    assert_eq!(db.search("종세대로 209").code, Code::UnknownRoad);
+}
+
+#[test]
+fn region_and_jibun_typos_are_corrected_with_guards() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+411150000001|중앙로|A|01|경기도|A|수원시 팔달구|A|새빛동|A|1|101|0||||
+411170000001|중앙로|A|01|경기도|A|수원시 영통구|A|별빛동|A|1|101|0||||
+411350000001|중앙로|A|01|경기도|A|성남시 분당구|A|푸른동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4111510100100100000000001|411150000001|01|0|10|0|16001||||0
+4111710100100100000000001|411170000001|01|0|10|0|16002||||0
+4113510100100100000000001|411350000001|01|0|10|0|13001||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4111510100100100000000001|1|4111510100|경기도|수원시 팔달구|새빛동||0|32|0|1
+4111710100100100000000001|1|4111710100|경기도|수원시 영통구|별빛동||0|32|0|1
+4113510100100100000000001|1|4113510100|경기도|성남시 분당구|푸른동||0|77|6|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    // 시군구 오타로 모호(`MultipleRegions`: 팔달구·영통구)였던 도로명을 해당 시군구로 좁힌다.
+    let reg = db.search("경기도 수원시 팔달규 중앙로 10");
+    assert_eq!(reg.status, Status::Confirmed, "{reg:?}");
+    assert_eq!(reg.best().unwrap().mgmt_no(), "4111510100100100000000001");
+    assert!(reg.confidence.unwrap() <= 0.99);
+    assert!(
+        reg.explanation
+            .iter()
+            .any(|line| line.contains("지역 오타로 보고 고쳐 읽음: 팔달규 → 팔달구")),
+        "{:?}",
+        reg.explanation
+    );
+
+    // 시군구 오타 + 도로명 오타 동시 복원.
+    let both = db.search("경기도 성남시 분당규 중아로 10");
+    assert_eq!(both.code, Code::CorrectedRoad, "{both:?}");
+    assert_eq!(both.best().unwrap().mgmt_no(), "4113510100100100000000001");
+
+    // 지번 동 이름 오타 (`새빛둥` → `새빛동`, `푸르농` → `푸른동` 받침 밀림).
+    let jib1 = db.search("수원시 팔달구 새빛둥 32");
+    assert_eq!(jib1.code, Code::Jibun, "{jib1:?}");
+    assert_eq!(jib1.best().unwrap().mgmt_no(), "4111510100100100000000001");
+    assert!(jib1.confidence.unwrap() <= 0.99);
+
+    let jib2 = db.search("성남시 분당구 푸르농 77-6");
+    assert_eq!(jib2.code, Code::Jibun, "{jib2:?}");
+    assert_eq!(jib2.best().unwrap().mgmt_no(), "4113510100100100000000001");
+
+    // 시군구 오타 + 지번 동 이름 오타 동시 복원.
+    let reg_jib = db.search("경기도 수원시 팔달규 새빛둥 32");
+    assert_eq!(reg_jib.code, Code::Jibun, "{reg_jib:?}");
+    assert_eq!(
+        reg_jib.best().unwrap().mgmt_no(),
+        "4111510100100100000000001"
+    );
+
+    // 시군구 없는 지번 동 오타는 고치지 않는다.
+    assert_eq!(db.search("새빛둥 32").code, Code::UnknownRoad);
 }

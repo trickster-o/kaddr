@@ -84,6 +84,12 @@ pub(crate) struct TypoIndex {
     by_key: Vec<(u32, Sym)>,
     /// 끝 글자가 아닌 한글 음절 하나를 뺀 키의 (해시, 이름 번호). 해시 순.
     by_deleted: Vec<(u32, Sym)>,
+    /// 지역(시군구, 단층제 시도는 시도)별 도로명: (지역 번호, 도로명 번호). 정렬·중복 제거됨.
+    roads_by_area: Vec<(Sym, Sym)>,
+    /// 지역(시군구, 단층제 시도는 시도)별 법정동·법정리·행정동: (지역 번호, 장소 번호). 정렬·중복 제거됨.
+    places_by_area: Vec<(Sym, Sym)>,
+    /// 주소DB에 있는 공식 시도명 번호 목록.
+    sidos: Vec<Sym>,
 }
 
 impl TypoIndex {
@@ -91,8 +97,13 @@ impl TypoIndex {
         let index = db.index();
         let mut by_key = Vec::new();
         let mut by_deleted = Vec::new();
+        let mut sidos = Vec::new();
         for sym in 0..crate::db::to_u32(db.names.len()) {
-            if index.kinds_of(sym) & (ROAD | PLACE | ADMIN) != 0 {
+            let kinds = index.kinds_of(sym);
+            if kinds & SIDO != 0 {
+                sidos.push(sym);
+            }
+            if kinds & (ROAD | PLACE | ADMIN) != 0 {
                 let name = db.names.get(sym);
                 by_key.extend(blank_keys(name).map(|key| (key, sym)));
                 by_deleted.extend(deleted_keys(name).map(|key| (key, sym)));
@@ -103,7 +114,63 @@ impl TypoIndex {
         by_deleted.sort_unstable();
         by_deleted.dedup();
         by_deleted.shrink_to_fit();
-        TypoIndex { by_key, by_deleted }
+
+        let area_of = |sido: Sym, sigungu: Sym| if sigungu != EMPTY { sigungu } else { sido };
+
+        let mut roads_by_area = Vec::with_capacity(db.roads.len() / 2);
+        for road in &db.roads {
+            if index.kinds_of(road.road_name) & ROAD != 0 {
+                roads_by_area.push((area_of(road.sido, road.sigungu), road.road_name));
+            }
+        }
+        roads_by_area.sort_unstable();
+        roads_by_area.dedup();
+        roads_by_area.shrink_to_fit();
+
+        let mut places_by_area = Vec::with_capacity(db.jibun_places.len() * 2);
+        for jp in &db.jibun_places {
+            let area = area_of(jp.sido, jp.sigungu);
+            let name = jp.name();
+            if index.kinds_of(name) & PLACE != 0 {
+                places_by_area.push((area, name));
+            }
+            if jp.legal_emd != EMPTY
+                && jp.legal_emd != name
+                && index.kinds_of(jp.legal_emd) & PLACE != 0
+            {
+                places_by_area.push((area, jp.legal_emd));
+            }
+        }
+        for sym in 0..crate::db::to_u32(db.names.len()) {
+            if index.kinds_of(sym) & ADMIN == 0 {
+                continue;
+            }
+            let r = range(&index.admin_start, sym);
+            let mut prev_area = NONE;
+            for &(_, addr_i) in &index.by_admin[r] {
+                let road_i = index.road_of[addr_i as usize];
+                if road_i == NONE {
+                    continue;
+                }
+                let road = &db.roads[road_i as usize];
+                let area = area_of(road.sido, road.sigungu);
+                if area != prev_area {
+                    places_by_area.push((area, sym));
+                    prev_area = area;
+                }
+            }
+        }
+        places_by_area.sort_unstable();
+        places_by_area.dedup();
+        places_by_area.shrink_to_fit();
+
+        TypoIndex {
+            by_key,
+            by_deleted,
+            roads_by_area,
+            places_by_area,
+            sidos,
+        }
     }
 
     /// `name`과 한글 음절 하나를 빼고 같은 이름의 번호. 해시만 같은 이름이 섞일 수 있다.
@@ -116,6 +183,40 @@ impl TypoIndex {
     pub fn one_syllable_longer(&self, name: &str) -> impl Iterator<Item = Sym> + '_ {
         lookup_hash(&self.by_deleted, fnv_chars(name.chars()))
     }
+
+    /// 지정한 지역(시군구 또는 단층제 시도)에 속한 활성 도로명 번호 목록.
+    pub fn roads_in_area(&self, area: Sym) -> impl Iterator<Item = Sym> + '_ {
+        lookup_pair(&self.roads_by_area, area)
+    }
+
+    /// 지정한 지역(시군구 또는 단층제 시도)에 속한 법정동·법정리·행정동 번호 목록.
+    pub fn places_in_area(&self, area: Sym) -> impl Iterator<Item = Sym> + '_ {
+        lookup_pair(&self.places_by_area, area)
+    }
+
+    /// 지정한 동·리 이름이 속한 지역 번호 목록.
+    pub fn areas_of_place(&self, place: Sym) -> Vec<Sym> {
+        let mut out = Vec::new();
+        for &(area, p) in &self.places_by_area {
+            if p == place && out.last().copied() != Some(area) {
+                out.push(area);
+            }
+        }
+        out
+    }
+
+    /// 주소DB의 공식 시도명 번호 목록.
+    pub fn sidos(&self) -> &[Sym] {
+        &self.sidos
+    }
+}
+
+fn lookup_pair(table: &[(Sym, Sym)], key: Sym) -> impl Iterator<Item = Sym> + '_ {
+    let start = table.partition_point(|&(k, _)| k < key);
+    table[start..]
+        .iter()
+        .take_while(move |&&(k, _)| k == key)
+        .map(|&(_, sym)| sym)
 }
 
 fn lookup_hash(table: &[(u32, Sym)], key: u32) -> impl Iterator<Item = Sym> + '_ {

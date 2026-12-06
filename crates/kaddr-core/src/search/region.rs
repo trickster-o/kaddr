@@ -262,7 +262,7 @@ impl AddressDb {
 
     /// 두 토큰이 함께 가리키는, 일반구가 있는 시의 시군구명 (`수원`과 `팔달구` → `수원시 팔달구`).
     /// `제주 제주시`처럼 공백 없는 시군구명은 두 토큰을 따로 읽는다.
-    fn sigungus_of_pair(&self, first: &str, second: &str) -> Vec<&str> {
+    pub(super) fn sigungus_of_pair(&self, first: &str, second: &str) -> Vec<&str> {
         let index = self.index();
         let second = index.sigungus_named(second);
         if second.is_empty() {

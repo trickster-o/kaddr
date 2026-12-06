@@ -304,117 +304,292 @@ impl AddressDb {
             alias_or_admin: admin_ri,
             ..SearchSignals::default()
         };
+        let (res, key) = self.search_tokens(&tokens, &references, &explanation, base_signals);
+        if matches!(
+            res.code,
+            Code::UnknownRoad | Code::MissingRegion | Code::MultipleRegions
+        ) {
+            let fixes = self.fix_region_tokens(&tokens);
+            if !fixes.is_empty() {
+                let mut fixed_tokens = tokens.clone();
+                let mut fixed_exp = explanation.clone();
+                for (at, fixed) in fixes {
+                    fixed_exp.push(format!(
+                        "지역 오타로 보고 고쳐 읽음: {} → {fixed}",
+                        tokens[at]
+                    ));
+                    fixed_tokens[at] = fixed;
+                }
+                let mut retry_signals = base_signals;
+                if retry_signals.correction == Correction::None {
+                    retry_signals.correction = Correction::OneJamo;
+                }
+                let (retry_res, retry_key) =
+                    self.search_tokens(&fixed_tokens, &references, &fixed_exp, retry_signals);
+                let improved = match (res.status, retry_res.status) {
+                    (Status::NotFound, Status::Confirmed | Status::Ambiguous) => true,
+                    (Status::Ambiguous, Status::Confirmed) => true,
+                    (Status::Ambiguous, Status::Ambiguous) => retry_res.total < res.total,
+                    _ => false,
+                };
+                if improved {
+                    return (retry_res, retry_key);
+                }
+            }
+        }
+        (res, key)
+    }
+
+    fn search_tokens<'a, 't>(
+        &'a self,
+        tokens: &[&'t str],
+        references: &[&str],
+        base_explanation: &[String],
+        base_signals: SearchSignals,
+    ) -> (MatchResult<'a>, Option<ConfidenceKey>)
+    where
+        'a: 't,
+    {
+        let mut explanation = base_explanation.to_vec();
         let base_len = explanation.len();
-        if let Some(road) = self.find_road_part(&tokens) {
-            let mut draft = self.search_by_road(&road, &tokens, &references, explanation, base_len);
+        if let Some(road) = self.find_road_part(tokens) {
+            let mut draft = self.search_by_road(&road, tokens, references, explanation, base_len);
             if draft.status() == Status::NotFound {
                 if let Some(branch) = self.search_omitted_branch_road(
                     &road,
-                    &tokens,
-                    &references,
+                    tokens,
+                    references,
                     &draft.explanation[..base_len],
                 ) {
                     draft = branch;
                 }
             }
-            draft.signals.split_or_joined |= split_or_joined;
-            draft.signals.alias_or_admin |= admin_ri;
+            draft.signals.split_or_joined |= base_signals.split_or_joined;
+            draft.signals.alias_or_admin |= base_signals.alias_or_admin;
+            if draft.signals.correction == Correction::None {
+                draft.signals.correction = base_signals.correction;
+            }
             return draft.finish_with_key();
         }
         // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
-        if let Some(mut by_jibun) = self.search_jibun(&tokens, &references, &mut explanation) {
-            by_jibun.signals.split_or_joined |= split_or_joined;
-            by_jibun.signals.alias_or_admin |= admin_ri;
+        if let Some(mut by_jibun) = self.search_jibun(tokens, references, &mut explanation) {
+            by_jibun.signals.split_or_joined |= base_signals.split_or_joined;
+            by_jibun.signals.alias_or_admin |= base_signals.alias_or_admin;
+            if by_jibun.signals.correction == Correction::None {
+                by_jibun.signals.correction = base_signals.correction;
+            }
             return by_jibun.finish_with_key();
         }
         explanation.truncate(base_len);
-        if let Some(by_name) = self.search_name(&tokens, &explanation, base_signals) {
+        if let Some(by_name) = self.search_name(tokens, &explanation, base_signals) {
             return by_name;
         }
-        let (code, reason) = self.why_unread(&tokens);
-        // 번호 앞의 이름을 모르면 도로명 오타인지 본다. 붙여 쓴 토큰(`세종대러209`)은
-        // 고칠 도로명이 나올 때만 나눠서 쓴다.
-        let mut glued_typo = false;
+        let (code, reason) = self.why_unread(tokens);
+        // 번호 앞의 이름을 모르면 도로명 오타인지 본다. 붙여 쓴 토큰(`세종대러209`)과
+        // 띄어 쓴 도로명 오타(`세종대러 23길 5`)는 고칠 도로명이 나올 때만 변형해서 쓴다.
+        let mut working = tokens.to_vec();
+        let mut extra_split_or_joined = false;
+        let mut written_label: Option<String> = None;
         let typo = if code == Code::UnknownRoad {
-            match self.typo_roads(&tokens, &references) {
-                Some(typo) => Some(typo),
-                None => {
-                    let found = self.glued_typo_roads(&mut tokens, &references, &mut explanation);
-                    glued_typo = found.is_some();
-                    found
-                }
+            if let Some(typo) = self.typo_roads(&working, references) {
+                Some(typo)
+            } else if let Some(typo) =
+                self.glued_typo_roads(&mut working, references, &mut explanation)
+            {
+                extra_split_or_joined = true;
+                Some(typo)
+            } else if let Some((written, typo)) = self.spaced_typo_roads(&mut working, references) {
+                extra_split_or_joined = true;
+                written_label = Some(written);
+                Some(typo)
+            } else {
+                None
             }
         } else {
             None
         };
-        let Some(typo) = typo else {
-            return (not_found(explanation, code, reason), None);
-        };
-        let written = tokens[typo.at];
-        if let [(road, kind)] = typo.roads[..] {
-            let note = kind.note();
-            explanation.push(format!(
-                "도로명 오타로 보고 고쳐 읽음: {written} → {road}{note}"
-            ));
-            tokens[typo.at] = road;
-            if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
-                let mut draft =
-                    self.search_by_road(&road, &tokens, &references, explanation, base_len);
-                if draft.matched == Code::Road {
-                    draft.matched = Code::CorrectedRoad;
+        if let Some(typo) = typo {
+            let written = written_label.unwrap_or_else(|| working[typo.at].to_owned());
+            if let [(road, kind)] = typo.roads[..] {
+                let note = kind.note();
+                explanation.push(format!(
+                    "도로명 오타로 보고 고쳐 읽음: {written} → {road}{note}"
+                ));
+                working[typo.at] = road;
+                if let Some(road) = self.road_part_at(&working, typo.at, road) {
+                    let mut draft =
+                        self.search_by_road(&road, &working, references, explanation, base_len);
+                    if draft.matched == Code::Road {
+                        draft.matched = Code::CorrectedRoad;
+                    }
+                    draft.signals.correction = Correction::from_typo(kind);
+                    draft.signals.split_or_joined |=
+                        base_signals.split_or_joined || extra_split_or_joined;
+                    draft.signals.alias_or_admin |= base_signals.alias_or_admin;
+                    return draft.finish_with_key();
                 }
-                draft.signals.correction = Correction::from_typo(kind);
-                draft.signals.split_or_joined |= split_or_joined || glued_typo;
-                draft.signals.alias_or_admin |= admin_ri;
-                return draft.finish_with_key();
+                return (not_found(explanation, code, reason), None);
             }
-            return (not_found(explanation, code, reason), None);
+            // 고쳐 읽을 수 있는 도로명이 여럿이면 모두 후보로 둔다.
+            let names: Vec<&str> = typo.roads.iter().map(|&(r, _)| r).collect();
+            let correction = typo
+                .roads
+                .first()
+                .map_or(Correction::None, |&(_, kind)| Correction::from_typo(kind));
+            explanation.push(format!(
+                "도로명 오타로 볼 수 있는 도로명이 여럿: {written} → {}",
+                names.join(", ")
+            ));
+            let mut found = Vec::new();
+            let mut next = typo.at + 1;
+            let region_depth = self
+                .read_region(
+                    &working[..typo.at],
+                    |t| self.has_name(t, EUP_MYEON),
+                    |t| self.has_name(t, PLACE | ADMIN),
+                )
+                .depth();
+            for (road, _) in typo.roads {
+                if let Some(road) = self.road_part_at(&working, typo.at, road) {
+                    next = road.next;
+                    found.extend(
+                        self.search_road(&road, &working, references, Vec::new())
+                            .found,
+                    );
+                }
+            }
+            found.sort_by(region_order);
+            let mut draft = Draft::new(
+                found,
+                explanation,
+                &working[next..],
+                Code::CorrectedRoad,
+                || (code, reason),
+                |n| format!("오타로 볼 수 있는 도로명이 여럿이라 후보가 {n}곳입니다"),
+            );
+            draft.signals = SearchSignals {
+                region_depth,
+                correction,
+                split_or_joined: base_signals.split_or_joined || extra_split_or_joined,
+                alias_or_admin: base_signals.alias_or_admin,
+                ..SearchSignals::default()
+            };
+            return draft.finish_with_key();
         }
-        // 고쳐 읽을 수 있는 도로명이 여럿이면 모두 후보로 둔다.
-        let names: Vec<&str> = typo.roads.iter().map(|&(r, _)| r).collect();
-        let correction = typo
-            .roads
-            .first()
-            .map_or(Correction::None, |&(_, kind)| Correction::from_typo(kind));
-        explanation.push(format!(
-            "도로명 오타로 볼 수 있는 도로명이 여럿: {written} → {}",
-            names.join(", ")
-        ));
-        let mut found = Vec::new();
-        let mut next = typo.at + 1;
-        let region_depth = self
-            .read_region(
-                &tokens[..typo.at],
-                |t| self.has_name(t, EUP_MYEON),
-                |t| self.has_name(t, PLACE | ADMIN),
-            )
-            .depth();
-        for (road, _) in typo.roads {
-            if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
-                next = road.next;
-                found.extend(
-                    self.search_road(&road, &tokens, &references, Vec::new())
-                        .found,
-                );
+        // 도로명 오타로 찾지 못했고 시군구 이상 지역이 있으면 지번 동·리 이름 오타인지 본다.
+        if matches!(code, Code::UnknownRoad | Code::RegionOnly) {
+            if let Some(tp) = self.typo_jibun_places(tokens, references) {
+                let written = tokens[tp.at];
+                let mut jibun_tokens = tokens.to_vec();
+                if let [place] = tp.places[..] {
+                    explanation.push(format!("동·리 오타로 보고 고쳐 읽음: {written} → {place}"));
+                    jibun_tokens[tp.at] = place;
+                    if let Some(mut draft) =
+                        self.search_jibun(&jibun_tokens, references, &mut explanation)
+                    {
+                        draft.signals.correction = Correction::OneJamo;
+                        draft.signals.split_or_joined |= base_signals.split_or_joined;
+                        draft.signals.alias_or_admin |= base_signals.alias_or_admin;
+                        return draft.finish_with_key();
+                    }
+                } else {
+                    explanation.push(format!(
+                        "동·리 오타로 볼 수 있는 이름이 여럿: {written} → {}",
+                        tp.places.join(", ")
+                    ));
+                    let mut found = Vec::new();
+                    let mut rest_len = 0usize;
+                    let mut region_depth = confidence::RegionDepth::None;
+                    for place in tp.places {
+                        jibun_tokens[tp.at] = place;
+                        if let Some(d) =
+                            self.search_jibun(&jibun_tokens, references, &mut Vec::new())
+                        {
+                            region_depth = d.signals.region_depth;
+                            rest_len = d.rest.len();
+                            for entry in d.found {
+                                if !found
+                                    .iter()
+                                    .any(|e: &AddressEntry<'_>| e.cmp_mgmt_no(&entry).is_eq())
+                                {
+                                    found.push(entry);
+                                }
+                            }
+                        }
+                    }
+                    found.sort_by(region_order);
+                    let rest = &tokens[tokens.len().saturating_sub(rest_len)..];
+                    let mut draft = Draft::new(
+                        found,
+                        explanation,
+                        rest,
+                        Code::Jibun,
+                        || (code, reason),
+                        |n| format!("오타로 볼 수 있는 동·리가 여럿이라 후보가 {n}곳입니다"),
+                    );
+                    draft.signals = SearchSignals {
+                        region_depth,
+                        correction: Correction::OneJamo,
+                        split_or_joined: base_signals.split_or_joined,
+                        alias_or_admin: base_signals.alias_or_admin,
+                        ..SearchSignals::default()
+                    };
+                    return draft.finish_with_key();
+                }
             }
         }
-        found.sort_by(region_order);
-        let mut draft = Draft::new(
-            found,
-            explanation,
-            &tokens[next..],
-            Code::CorrectedRoad,
-            || (code, reason),
-            |n| format!("오타로 볼 수 있는 도로명이 여럿이라 후보가 {n}곳입니다"),
-        );
-        draft.signals = SearchSignals {
-            region_depth,
-            correction,
-            split_or_joined: split_or_joined || glued_typo,
-            alias_or_admin: admin_ri,
-            ..SearchSignals::default()
-        };
-        draft.finish_with_key()
+        (not_found(explanation, code, reason), None)
+    }
+
+    /// 띄어 쓴 도로명에 오타나 `번길`·`길` 혼동이 있는 경우(`세종대러 23길 5`, `사직로 8번길 5`,
+    /// `중부대러 223번길54-13`) 이어 붙여 도로명 오타 후보를 찾는다.
+    fn spaced_typo_roads<'a, 't>(
+        &'a self,
+        tokens: &mut Vec<&'t str>,
+        references: &[&str],
+    ) -> Option<(String, typo::TypoRoads<'a>)>
+    where
+        'a: 't,
+    {
+        for at in 0..tokens.len() {
+            // 1) 이미 띄어 쓴 도로명 모양(`세종대러 23길`, `중성로 32 번길`)
+            if let Some(len) = spaced_road_len(&tokens[at..]) {
+                let joined = tokens[at..at + len].concat();
+                let mut merged = Vec::with_capacity(tokens.len() - len + 1);
+                merged.extend_from_slice(&tokens[..at]);
+                merged.push(joined.as_str());
+                merged.extend_from_slice(&tokens[at + len..]);
+                if let Some(typo) = self.typo_roads_at(&merged, at, references) {
+                    let written = tokens[at..at + len].join(" ");
+                    let first_road = typo.roads[0].0;
+                    tokens.splice(at..at + len, std::iter::once(first_road));
+                    return Some((written, typo));
+                }
+            }
+            // 2) 뒤 토큰에 건물번호까지 붙여 쓴 경우(`중부대러 223번길54-13`)
+            if at + 1 < tokens.len() {
+                if let Some(parts) = glued_typo_parts(tokens[at + 1]) {
+                    if spaced_road_len(&[tokens[at], parts[0]]) == Some(2) {
+                        let joined = format!("{}{}", tokens[at], parts[0]);
+                        let mut merged = Vec::with_capacity(tokens.len() + parts.len() - 2);
+                        merged.extend_from_slice(&tokens[..at]);
+                        merged.push(joined.as_str());
+                        merged.extend_from_slice(&parts[1..]);
+                        merged.extend_from_slice(&tokens[at + 2..]);
+                        if let Some(typo) = self.typo_roads_at(&merged, at, references) {
+                            let written = format!("{} {}", tokens[at], parts[0]);
+                            let first_road = typo.roads[0].0;
+                            let mut replacement = Vec::with_capacity(parts.len());
+                            replacement.push(first_road);
+                            replacement.extend_from_slice(&parts[1..]);
+                            tokens.splice(at..at + 2, replacement);
+                            return Some((written, typo));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// 붙여 쓴 토큰(`세종대러209`, `별빛러8길5`, `마바사갈지하7`, `서울특별시종로구세종대러209`)을 나눠
