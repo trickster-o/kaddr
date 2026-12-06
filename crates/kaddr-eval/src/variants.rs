@@ -56,6 +56,8 @@ pub enum Kind {
     DetailBasement,
     /// 도로명의 한 글자에서 모음 하나가 틀림
     Typo,
+    /// 도로명의 한 글자에서 모음 하나가 틀리고 건물번호와 붙여 씀 (세종대러209)
+    TypoGlued,
     /// 대표지번 주소로 입력
     Jibun,
     /// 대표지번의 법정동 자리에 행정동을 씀 (역삼1동 …-…). 행정동과 법정동이 다르고 법정리가 없는 지번만
@@ -84,7 +86,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 34] = [
+    pub const ALL: [Kind; 35] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -107,6 +109,7 @@ impl Kind {
         Kind::DetailDash,
         Kind::DetailBasement,
         Kind::Typo,
+        Kind::TypoGlued,
         Kind::Jibun,
         Kind::AdminJibun,
         Kind::NoSigunguName,
@@ -146,6 +149,7 @@ impl Kind {
             Kind::DetailDash => "detail_dash",
             Kind::DetailBasement => "detail_basement",
             Kind::Typo => "typo",
+            Kind::TypoGlued => "typo_glued",
             Kind::Jibun => "jibun",
             Kind::AdminJibun => "admin_jibun",
             Kind::NoSigunguName => "no_sigungu_name",
@@ -190,6 +194,7 @@ impl Kind {
             Kind::DetailDash => "상세주소 (공식 줄임: 동-호)",
             Kind::DetailBasement => "상세주소 (지하층)",
             Kind::Typo => "도로명 오타 1자",
+            Kind::TypoGlued => "도로명 오타 + 번호 붙여 쓰기",
             Kind::Jibun => "지번주소 입력",
             Kind::AdminJibun => "행정동 + 지번",
             Kind::NoSigunguName => "시군구 생략 + 건물명",
@@ -230,6 +235,7 @@ impl Kind {
             Kind::DetailDash => "… 올림픽로 99, 101-1203 (잠실동, 잠실엘스)",
             Kind::DetailBasement => "서울특별시 종로구 세종대로 209 지하 1층",
             Kind::Typo => "서울특별시 종로구 세종대러 209",
+            Kind::TypoGlued => "서울특별시 종로구 세종대러209",
             Kind::Jibun => "서울특별시 종로구 세종로 77-6",
             Kind::AdminJibun => "서울특별시 강남구 역삼1동 …-… (법정동 자리에 행정동)",
             Kind::NoSigunguName => "서울특별시 세종대로 209 정부서울청사",
@@ -654,8 +660,9 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
             Some(format!("지하{n}층")),
         )),
     }
-    if let Some(wrong) = typo(p.road_name, rng) {
-        out.push((Kind::Typo, p.body(Some(p.sido), Some(&wrong), false), None));
+    let wrong = typo(p.road_name, rng);
+    if let Some(wrong) = &wrong {
+        out.push((Kind::Typo, p.body(Some(p.sido), Some(wrong), false), None));
     }
     if let Some(jibun) = e.jibun_address() {
         out.push((Kind::Jibun, jibun, None));
@@ -693,6 +700,11 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
     if let Some(spaced) = spaced_road(p.road_name, e.main_no()) {
         let input = p.body(Some(p.sido), Some(&spaced), false);
         out.push((Kind::SpacedRoad, input, None));
+    }
+    // 붙여 쓴 도로명 오타도 난수를 더 쓰지 않고 맨 뒤에 둔다.
+    if let Some(wrong) = wrong {
+        let input = p.body(Some(p.sido), Some(&wrong), true);
+        out.push((Kind::TypoGlued, input, None));
     }
     out
 }
@@ -857,6 +869,32 @@ mod tests {
         // 한 글자가 남는 이름과 시군구가 없는 주소는 만들지 않는다.
         assert_eq!(sigungu_short("중구"), None);
         assert_eq!(sigungu_short(""), None);
+    }
+
+    #[test]
+    fn typo_glued_glues_road_level_and_number() {
+        let ground = Parts {
+            sido: "서울특별시",
+            sigungu: "종로구",
+            region: vec!["종로구"],
+            road_name: "세종대로",
+            level: "",
+            number: "209".into(),
+            reference: None,
+        };
+        assert_eq!(
+            ground.body(Some(ground.sido), Some("세종대러"), true),
+            "서울특별시 종로구 세종대러209"
+        );
+        let under = Parts {
+            level: "지하",
+            number: "7".into(),
+            ..ground
+        };
+        assert_eq!(
+            under.body(Some(under.sido), Some("세종대러"), true),
+            "서울특별시 종로구 세종대러지하7"
+        );
     }
 
     #[test]

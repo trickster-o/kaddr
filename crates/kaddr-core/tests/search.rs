@@ -2117,6 +2117,105 @@ fn typo_is_not_guessed_when_unsure() {
     assert_eq!(db.search("가름로 9").code, Code::NoSuchNumber);
 }
 
+#[test]
+fn glued_road_typo_is_corrected() {
+    let db = typo_roads();
+    let result = db.search("누리시 새터면 들판러7");
+    assert_eq!(result.code, Code::CorrectedRoad, "{result:?}");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "4599031021000300000000011"
+    );
+    assert!(
+        has_line(&result, "붙여 쓴 부분 나눔: 들판러7 → 들판러 7"),
+        "{:?}",
+        result.explanation
+    );
+    assert!(
+        has_line(&result, "도로명 오타로 보고 고쳐 읽음: 들판러 → 들판로"),
+        "{:?}",
+        result.explanation
+    );
+    assert_eq!(
+        db.search("누리시 새터면 들판러7, 2층")
+            .normalized()
+            .as_deref(),
+        Some("가상도 누리시 새터면 들판로 7, 2층")
+    );
+
+    // 가지 도로명(`별빛로8길`)과 숫자 뒤 `번길`·`길`의 붙여 쓴 오타도 고쳐 읽는다.
+    for (input, split, fixed) in [
+        (
+            "별빛러8길5",
+            "붙여 쓴 부분 나눔: 별빛러8길5 → 별빛러8길 5",
+            "도로명 오타로 보고 고쳐 읽음: 별빛러8길 → 별빛로8길",
+        ),
+        (
+            "별빛로8번길5",
+            "붙여 쓴 부분 나눔: 별빛로8번길5 → 별빛로8번길 5",
+            "도로명 오타로 보고 고쳐 읽음: 별빛로8번길 → 별빛로8길",
+        ),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(
+            result.best().unwrap().mgmt_no(),
+            "4599010100000100000000011",
+            "{input}"
+        );
+        assert!(
+            has_line(&result, split),
+            "{input}: {:?}",
+            result.explanation
+        );
+        assert!(
+            has_line(&result, fixed),
+            "{input}: {:?}",
+            result.explanation
+        );
+    }
+
+    // 지하를 붙여 쓴 오타(`마바사갈지하7`)도 나눈 뒤 고쳐 읽는다.
+    let sample_db = sample();
+    let result = sample_db.search("서울특별시 가상구 마바사갈지하7");
+    assert_eq!(result.code, Code::CorrectedRoad, "{result:?}");
+    assert!(has_line(
+        &result,
+        "붙여 쓴 부분 나눔: 마바사갈지하7 → 마바사갈 지하 7"
+    ));
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 마바사갈 → 마바사길"
+    ));
+
+    // 후보가 둘이면 확정하지 않는다.
+    let result = db.search("가럼로5");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 2);
+
+    // 들판리 12가 실존하므로 지번 오타일 수 있어 고치지 않고 나누지도 않는다.
+    let result = db.search("새터면 들판러12");
+    assert_eq!(result.code, Code::UnknownRoad, "{result:?}");
+    assert!(
+        !result
+            .explanation
+            .iter()
+            .any(|line| line.starts_with("붙여 쓴 부분 나눔:"))
+    );
+
+    // 두 자모 이상 틀린 붙여 쓴 입력은 원래 이유 그대로 못 찾는다.
+    let result = sample_db.search("가너도로12");
+    assert_eq!(result.code, Code::UnknownRoad, "{result:?}");
+    assert_eq!(result.reason.as_deref(), Some("도로명을 찾지 못했습니다"));
+    assert!(
+        !result
+            .explanation
+            .iter()
+            .any(|line| line.starts_with("붙여 쓴 부분 나눔:"))
+    );
+}
+
 /// 띄어 쓴 도로명 시험용 데이터. 가상도 누리시 새터동의 별빛로, 별빛로8길, 별빛로12번길.
 fn branch_roads() -> AddressDb {
     let mut db = AddressDb::new();

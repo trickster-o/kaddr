@@ -5,7 +5,7 @@
 //!
 //! 주요 처리 범위:
 //! - 공백·쉼표 구분 및 괄호 참고항목 무시
-//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7` 등, DB에 있는 도로명일 때만 분리)
+//! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7`, 한 자모 오타 `세종대러209`·`마바사갈지하7` 포함)
 //! - 시도·시군구·읍면동까지 붙여 쓴 입력 분리(`서울특별시종로구세종대로209`)
 //! - 시도 약칭 및 행정구역 개편 옛 명칭 매핑(`alias` 모듈)
 //! - 시군구 약칭과 일반구가 있는 시의 시·구 이름(`종로`, `수원 팔달구`, `분당구`)
@@ -19,7 +19,7 @@
 //! - 띄어 쓴 도로명(`세종대로 23길`, `중성로32 번길`, `중성로 32 번길`). 이어 붙인 이름이 DB에 있을 때만 잇는다
 //! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`(`typo` 모듈)
 //!
-//! 아직 처리하지 않는 입력: 자모 둘 이상이 틀리거나 글자가 빠진 오타, 건물번호와 붙여 쓴 도로명의 오타.
+//! 아직 처리하지 않는 입력: 자모 둘 이상이 틀리거나 글자가 빠진 오타, 시도부터 모두 붙여 쓴 도로명 오타.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 mod building;
@@ -42,8 +42,8 @@ pub(crate) use tokenize::strip_parentheses;
 use road::RoadPart;
 
 use tokenize::{
-    glued_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list, spaced_road_len,
-    split_jibun_tail, strip_beonji, tokenize,
+    glued_parts, glued_typo_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list,
+    spaced_road_len, split_jibun_tail, strip_beonji, tokenize,
 };
 
 /// 결과에 담는 후보의 최대 수. 전체 후보 수는 [`MatchResult::total`]에 있다.
@@ -293,10 +293,16 @@ impl AddressDb {
             return by_name;
         }
         let (code, reason) = self.why_unread(&tokens);
-        // 번호 앞의 이름을 모르면 도로명 오타인지 본다.
-        let typo = (code == Code::UnknownRoad)
-            .then(|| self.typo_roads(&tokens, &references))
-            .flatten();
+        // 번호 앞의 이름을 모르면 도로명 오타인지 본다. 붙여 쓴 토큰(`세종대러209`)은
+        // 고칠 도로명이 나올 때만 나눠서 쓴다.
+        let typo = if code == Code::UnknownRoad {
+            match self.typo_roads(&tokens, &references) {
+                Some(typo) => Some(typo),
+                None => self.glued_typo_roads(&mut tokens, &references, &mut explanation),
+            }
+        } else {
+            None
+        };
         let Some(typo) = typo else {
             return not_found(explanation, code, reason);
         };
@@ -340,6 +346,35 @@ impl AddressDb {
             |n| format!("오타로 볼 수 있는 도로명이 여럿이라 후보가 {n}곳입니다"),
         )
         .finish()
+    }
+
+    /// 붙여 쓴 토큰(`세종대러209`, `별빛러8길5`, `마바사갈지하7`)을 나눠 도로명 오타 후보를 찾는다.
+    /// 고칠 도로명이 나올 때만 `tokens`와 `explanation`을 갱신한다.
+    fn glued_typo_roads<'a>(
+        &'a self,
+        tokens: &mut Vec<&str>,
+        references: &[&str],
+        explanation: &mut Vec<String>,
+    ) -> Option<typo::TypoRoads<'a>> {
+        for at in 0..tokens.len() {
+            let token = tokens[at];
+            if self.names.lookup(token).is_some() {
+                continue;
+            }
+            let Some(parts) = glued_typo_parts(token) else {
+                continue;
+            };
+            let mut expanded = Vec::with_capacity(tokens.len() + parts.len() - 1);
+            expanded.extend_from_slice(&tokens[..at]);
+            expanded.extend_from_slice(&parts);
+            expanded.extend_from_slice(&tokens[at + 1..]);
+            if let Some(typo) = self.typo_roads_at(&expanded, at, references) {
+                explanation.push(format!("붙여 쓴 부분 나눔: {token} → {}", parts.join(" ")));
+                *tokens = expanded;
+                return Some(typo);
+            }
+        }
+        None
     }
 
     /// 도로명·건물번호로 찾는다. 같은 입력을 지번으로도 읽을 수 있으면 지번으로도 찾아 맞춰 본다.

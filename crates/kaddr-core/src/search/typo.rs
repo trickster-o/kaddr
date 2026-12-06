@@ -35,40 +35,48 @@ impl AddressDb {
     /// 도로명만 둔다. 앞에서부터 처음으로 그런 도로명이 있는 자리를 돌려준다.
     pub(super) fn typo_roads<'a>(
         &'a self,
-        tokens: &[&'a str],
+        tokens: &[&str],
         references: &[&str],
     ) -> Option<TypoRoads<'a>> {
-        (0..tokens.len()).find_map(|at| {
-            let written = tokens[at];
-            // 띄어 쓴 도로명의 뒷부분 토큰(`번길`, `23길`)은 도로명 전체가 아니다.
-            if is_road_piece(written)
-                || numbered_after(tokens, at).is_none()
-                || self.names.lookup(written).is_some()
-            {
-                return None;
-            }
-            let similar = self.similar_names(written);
-            let jibun_reading = similar.places.iter().any(|&place| {
-                let mut read = tokens.to_vec();
-                read[at] = place;
-                self.search_jibun(&read, references, &mut Vec::new())
-                    .is_some_and(|draft| !draft.found.is_empty())
-            });
-            if jibun_reading {
-                return None;
-            }
-            let roads: Vec<&str> = similar
-                .roads
-                .into_iter()
-                .filter(|road| {
-                    self.road_part_at(tokens, at, road).is_some_and(|part| {
-                        let draft = self.search_road(&part, tokens, references, Vec::new());
-                        !draft.found.is_empty()
-                    })
+        (0..tokens.len()).find_map(|at| self.typo_roads_at(tokens, at, references))
+    }
+
+    /// `at` 자리의 주소DB에 없는 이름을 고쳐 읽을 수 있는 도로명.
+    pub(super) fn typo_roads_at<'a>(
+        &'a self,
+        tokens: &[&str],
+        at: usize,
+        references: &[&str],
+    ) -> Option<TypoRoads<'a>> {
+        let written = *tokens.get(at)?;
+        // 띄어 쓴 도로명의 뒷부분 토큰(`번길`, `23길`)은 도로명 전체가 아니다.
+        if is_road_piece(written)
+            || numbered_after(tokens, at).is_none()
+            || self.names.lookup(written).is_some()
+        {
+            return None;
+        }
+        let similar = self.similar_names(written);
+        let jibun_reading = similar.places.iter().any(|&place| {
+            let mut read = tokens.to_vec();
+            read[at] = place;
+            self.search_jibun(&read, references, &mut Vec::new())
+                .is_some_and(|draft| !draft.found.is_empty())
+        });
+        if jibun_reading {
+            return None;
+        }
+        let roads: Vec<&str> = similar
+            .roads
+            .into_iter()
+            .filter(|road| {
+                self.road_part_at(tokens, at, road).is_some_and(|part| {
+                    let draft = self.search_road(&part, tokens, references, Vec::new());
+                    !draft.found.is_empty()
                 })
-                .collect();
-            (!roads.is_empty()).then_some(TypoRoads { at, roads })
-        })
+            })
+            .collect();
+        (!roads.is_empty()).then_some(TypoRoads { at, roads })
     }
 
     /// 한 자모만 다른 도로명·동·리 이름과 `번길`·`길`만 다른 도로명.

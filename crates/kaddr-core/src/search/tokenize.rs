@@ -298,6 +298,34 @@ pub(super) fn glued_parts(token: &str, is_road: impl Fn(&str) -> bool) -> Option
     None
 }
 
+/// 오타일 수 있는 붙여 쓴 토큰을 `[앞부분] [지하|공중|수상] 건물번호`로 나눈다.
+///
+/// 앞부분에 한글이 들어 있고 뒤가 건물번호(`번지` 포함)일 때만 나눈다.
+/// `별빛러8길5`처럼 도로명 안에 숫자가 있으면 번호로 읽히지 않는 앞 숫자는 건너뛰고 `5`에서 나눈다.
+pub(super) fn glued_typo_parts(token: &str) -> Option<Vec<&str>> {
+    let bytes = token.as_bytes();
+    let starts =
+        (1..bytes.len()).filter(|&i| bytes[i].is_ascii_digit() && !bytes[i - 1].is_ascii_digit());
+    for i in starts {
+        let (prefix, number) = token.split_at(i);
+        if parse_building_number(strip_beonji(number).0).is_none() {
+            continue;
+        }
+        for label in LEVEL_LABELS {
+            if let Some(road) = prefix.strip_suffix(label) {
+                if !road.is_empty() && road.chars().any(is_hangul) {
+                    let level = &prefix[road.len()..];
+                    return Some(vec![road, level, number]);
+                }
+            }
+        }
+        if prefix.chars().any(is_hangul) {
+            return Some(vec![prefix, number]);
+        }
+    }
+    None
+}
+
 impl AddressDb {
     /// 시도·시군구·읍면동 이름을 붙여 쓴 토큰을 나눈다 (`서울특별시종로구세종대로209`).
     ///
@@ -466,6 +494,41 @@ mod tests {
             "세종대로209번",
         ] {
             assert_eq!(split(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn splits_glued_typo_candidates() {
+        assert_eq!(
+            glued_typo_parts("세종대러209"),
+            Some(vec!["세종대러", "209"])
+        );
+        assert_eq!(
+            glued_typo_parts("세종대러209-1"),
+            Some(vec!["세종대러", "209-1"])
+        );
+        assert_eq!(glued_typo_parts("별빛러8길5"), Some(vec!["별빛러8길", "5"]));
+        assert_eq!(
+            glued_typo_parts("별빛로8번길5"),
+            Some(vec!["별빛로8번길", "5"])
+        );
+        assert_eq!(
+            glued_typo_parts("마바사갈지하7"),
+            Some(vec!["마바사갈", "지하", "7"])
+        );
+        assert_eq!(
+            glued_typo_parts("들판러7번지"),
+            Some(vec!["들판러", "7번지"])
+        );
+        for token in [
+            "세종대러",
+            "209",
+            "A209",
+            "세종대러0",
+            "세종대러209번",
+            "지하1층",
+        ] {
+            assert_eq!(glued_typo_parts(token), None, "{token}");
         }
     }
 
