@@ -6,12 +6,14 @@
 //! 주요 처리 범위:
 //! - 공백·쉼표 구분 및 괄호 참고항목 무시
 //! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7` 등, DB에 있는 도로명일 때만 분리)
+//! - 시도·시군구·읍면동까지 붙여 쓴 입력 분리(`서울특별시종로구세종대로209`)
 //! - 시도 약칭 및 행정구역 개편 옛 명칭 매핑(`alias` 모듈)
+//! - 시군구 약칭과 일반구가 있는 시의 시·구 이름(`종로`, `수원 팔달구`, `분당구`)
 //! - 도로명 앞의 동 이름(법정동·법정리·행정동)으로 후보 필터링
 //! - 도로명 미매칭 시 지번주소 조회(대표·관련지번, 산 지번, 법정동·행정동 이중 조회)
 //! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
 //!
-//! 아직 처리하지 않는 입력: 시도·시군구까지 모두 붙여 쓴 문자열, 오타, `번지` 표기.
+//! 아직 처리하지 않는 입력: 오타, `번지` 표기.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 use std::cmp::Ordering;
@@ -190,13 +192,20 @@ struct Region<'t> {
     areas: Option<Vec<Area<'t>>>,
     /// 별칭으로 지역을 해석했을 때 입력에 적힌 원래 토큰
     area_alias: Option<&'t str>,
+    /// 시군구 자리에 적힌 입력 (`종로구`, `수원 팔달구`, `강남`)
     sigungu: Option<String>,
+    /// 그 입력이 가리키는 시군구명 (`수원` → `수원시 장안구` 등)
+    sigungus: Vec<&'t str>,
     /// 옛 시군구명일 때 구역을 승계한 현재 시군구
     sigungu_also: &'static [Area<'static>],
     /// 도로명 경로에서는 읍면, 지번 경로에서는 법정읍면동
     emd: Option<&'t str>,
     /// 도로명 경로에서 읍면이 아닌 법정동·법정리·행정동 이름(후보 필터링 전용)
     dong: Option<&'t str>,
+    /// `emd`, `dong`이 시군구 약칭이기도 할 때 그 시군구명 (`하동` → `하동군`).
+    /// 장소 이름과 시군구 중 어느 쪽으로 읽어도 맞는 후보를 남긴다.
+    emd_sigungus: Vec<&'t str>,
+    dong_sigungus: Vec<&'t str>,
     unknown: Vec<&'t str>,
 }
 
@@ -220,7 +229,24 @@ impl<'t> Region<'t> {
         self.area_alias = Some(token);
     }
 
-    fn explain(&self, emd_label: &str, explanation: &mut Vec<String>) {
+    fn set_sigungu(
+        &mut self,
+        written: String,
+        names: Vec<&'t str>,
+        also: &'static [Area<'static>],
+    ) {
+        self.sigungu = Some(written);
+        self.sigungus = names;
+        self.sigungu_also = also;
+    }
+
+    /// 읽은 지역을 설명에 남긴다. `has_candidate`는 그 시군구에 후보가 있는지 알려 준다.
+    fn explain(
+        &self,
+        emd_label: &str,
+        has_candidate: impl Fn(&str) -> bool,
+        explanation: &mut Vec<String>,
+    ) {
         if let Some(areas) = &self.areas {
             let whole_sido = match areas.as_slice() {
                 [a] if a.sigungus.is_empty() => Some(a.sido),
@@ -238,10 +264,40 @@ impl<'t> Region<'t> {
             });
         }
         if let Some(s) = &self.sigungu {
-            explanation.push(format!("시군구: {s}"));
+            // 여러 시군구를 가리키는 이름이면 후보가 있는 시군구만 적는다 (`남구` → 대구 남구, 포항시 남구).
+            // 후보가 없으면 적힌 이름과 같은 시군구명만 적는다.
+            let narrowed: Vec<&str>;
+            let shown: &[&str] = if self.sigungus.len() <= 1 {
+                &self.sigungus
+            } else if self.sigungus.iter().any(|&name| has_candidate(name)) {
+                narrowed = self
+                    .sigungus
+                    .iter()
+                    .copied()
+                    .filter(|&name| has_candidate(name))
+                    .collect();
+                &narrowed
+            } else if self.sigungus.contains(&s.as_str()) {
+                narrowed = vec![s.as_str()];
+                &narrowed
+            } else {
+                &self.sigungus
+            };
+            explanation.push(match shown {
+                [] => format!("시군구: {s}"),
+                [name] if name == s => format!("시군구: {s}"),
+                names => format!("시군구: {} (입력: {s})", names.join(", ")),
+            });
         }
         if let Some(s) = self.emd {
-            explanation.push(format!("{emd_label}: {s}"));
+            explanation.push(if self.emd_sigungus.is_empty() {
+                format!("{emd_label}: {s}")
+            } else {
+                format!(
+                    "{emd_label}: {s} (시군구 약칭으로 읽으면 {})",
+                    self.emd_sigungus.join(", ")
+                )
+            });
         }
         if !self.unknown.is_empty() {
             explanation.push(format!("모르는 부분 무시: {}", self.unknown.join(" ")));
@@ -252,9 +308,15 @@ impl<'t> Region<'t> {
         self.areas
             .as_ref()
             .is_none_or(|areas| areas.iter().any(|a| a.contains(sido, sigungu)))
-            && self.sigungu.as_deref().is_none_or(|s| {
-                sigungu == s || self.sigungu_also.iter().any(|a| a.contains(sido, sigungu))
-            })
+            && (self.sigungu.is_none()
+                || self.sigungus.contains(&sigungu)
+                || self.sigungu_also.iter().any(|a| a.contains(sido, sigungu)))
+    }
+
+    /// 읍면동 조건. 그 이름을 시군구 약칭으로도 읽으면 그 시군구의 후보도 맞는다.
+    fn emd_matches(&self, emd: &str, sigungu: &str) -> bool {
+        self.emd
+            .is_none_or(|s| emd == s || self.emd_sigungus.contains(&sigungu))
     }
 
     /// 옛 시군구명으로 찾은 후보가 있으면 설명에 남긴다. `found`는 후보의 (시도, 시군구).
@@ -303,11 +365,27 @@ impl AddressDb {
         for reference in references.iter().filter(|r| !r.is_empty()) {
             explanation.push(format!("괄호 안 무시: ({reference})"));
         }
+        let is_road = |road: &str| self.has_name(road, ROAD);
         let mut tokens = Vec::new();
+        // 지역 이름을 붙여 쓴 토큰은 도로명이 나오기 전까지만 나눈다. 상세주소는 건드리지 않는다.
+        let mut before_road = true;
         for token in tokenize(&text) {
-            match glued_parts(token, |road| self.has_name(road, ROAD)) {
+            let kinds = self.name_kinds(token);
+            if kinds != 0 {
+                // 주소DB에 있는 이름은 나누지 않는다.
+                tokens.push(token);
+                before_road &= kinds & ROAD == 0;
+                continue;
+            }
+            let parts = glued_parts(token, is_road).or_else(|| {
+                before_road
+                    .then(|| self.split_glued_region(token))
+                    .flatten()
+            });
+            match parts {
                 Some(parts) => {
                     explanation.push(format!("붙여 쓴 부분 나눔: {token} → {}", parts.join(" ")));
+                    before_road &= !parts.iter().any(|t| is_road(t));
                     tokens.extend(parts);
                 }
                 None => tokens.push(token),
@@ -347,8 +425,6 @@ impl AddressDb {
             |t| self.has_name(t, EUP_MYEON),
             |t| self.has_name(t, PLACE | ADMIN),
         );
-        region.explain("읍면", &mut explanation);
-
         let mut found: Vec<AddressEntry<'_>> = self
             .on_road(road.road)
             .filter(|e| {
@@ -356,11 +432,16 @@ impl AddressDb {
                     && e.sub_no() == road.sub_no
                     && e.level() == road.level
                     && region.matches(e.sido(), e.sigungu())
-                    && region.emd.is_none_or(|s| e.emd_name() == s)
+                    && region.emd_matches(e.emd_name(), e.sigungu())
             })
             .collect();
+        region.explain(
+            "읍면",
+            |name| found.iter().any(|e| e.sigungu() == name),
+            &mut explanation,
+        );
         if let Some(dong) = region.dong {
-            narrow_by_dong(&mut found, dong, &mut explanation);
+            narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
         }
         found.sort_by(region_order);
         region.explain_old_sigungu(
@@ -392,7 +473,6 @@ impl AddressDb {
             jibun.place
         ));
         let region = self.read_region(&tokens[..jibun.at], |t| self.has_name(t, PLACE), |_| false);
-        region.explain("법정읍면동", &mut explanation);
 
         let index = self.index();
         let key = (jibun.mountain, jibun.main_no, jibun.sub_no);
@@ -407,6 +487,11 @@ impl AddressDb {
         // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
         admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
         let both = !legal.is_empty() && !admin.is_empty();
+        region.explain(
+            "법정읍면동",
+            |name| legal.iter().chain(&admin).any(|(e, _)| e.sigungu() == name),
+            &mut explanation,
+        );
         if !admin.is_empty() {
             let mut legal_names: Vec<&str> = Vec::new();
             for (_, j) in &admin {
@@ -474,7 +559,7 @@ impl AddressDb {
                         && j.main_no == jibun.main_no
                         && j.sub_no == jibun.sub_no
                         && region.matches(j.sido, j.sigungu)
-                        && region.emd.is_none_or(|s| j.legal_emd == s)
+                        && region.emd_matches(j.legal_emd, j.sigungu)
                 })?;
                 Some((e, matched))
             })
@@ -540,8 +625,11 @@ impl AddressDb {
 
     /// 앞부분 토큰에서 시도·시군구·읍면동을 해석한다. `is_emd`에 맞는 토큰은 `emd`(지역 조건),
     /// `is_dong`에 맞는 토큰은 `dong`(후보 필터링 전용)에 넣는다.
+    ///
+    /// 시군구명이 아니어도 시군구를 가리키는 이름(`수원시`, `팔달구`, `강남`)은 시군구로 읽는다. 다만 장소
+    /// 이름이기도 하면(`하동`: 하동군이자 수원 하동) 장소 자리에 두고 시군구로도 읽는다.
     fn read_region<'t>(
-        &self,
+        &'t self,
         before: &[&'t str],
         is_emd: impl Fn(&str) -> bool,
         is_dong: impl Fn(&str) -> bool,
@@ -549,15 +637,15 @@ impl AddressDb {
         let mut region = Region::default();
         let mut i = 0;
         while i < before.len() {
-            let pair = before
-                .get(i + 1)
-                .map(|next| format!("{} {}", before[i], next));
-            if let Some(pair) = pair.filter(|p| self.has_name(p, SIGUNGU)) {
-                // `화성시 만세구`처럼 시군구명에 공백이 들어간 경우
-                region.sigungu = Some(pair);
-                region.sigungu_also = &[];
-                i += 2;
-                continue;
+            if let Some(&next) = before.get(i + 1) {
+                // `화성시 만세구`, `수원 팔달구`: 두 토큰이 함께 가리키는 시군구.
+                // 뒤 토큰이 장소 이름이면 (`고양 일산동`) 장소로 읽는다.
+                let both = self.sigungus_of_pair(before[i], next);
+                if !both.is_empty() && !is_emd(next) && !is_dong(next) {
+                    region.set_sigungu(format!("{} {next}", before[i]), both, &[]);
+                    i += 2;
+                    continue;
+                }
             }
             let token = before[i];
             let sigungu_also = sigungu_alias_areas(token);
@@ -565,20 +653,119 @@ impl AddressDb {
                 region.areas = Some(vec![Area::whole(token)]);
                 region.area_alias = None;
             } else if self.has_name(token, SIGUNGU) || !sigungu_also.is_empty() {
-                region.sigungu = Some(token.to_owned());
-                region.sigungu_also = sigungu_also;
+                region.set_sigungu(token.to_owned(), self.sigungus_named(token), sigungu_also);
             } else if is_emd(token) {
                 region.emd = Some(token);
+                region.emd_sigungus = self.sigungus_named(token);
             } else if is_dong(token) {
                 region.dong = Some(token);
+                region.dong_sigungus = self.sigungus_named(token);
             } else if let Some(reading) = self.alias_reading(token) {
                 region.set_alias(reading, token);
             } else {
-                region.unknown.push(token);
+                match self.sigungus_named(token) {
+                    named if named.is_empty() => region.unknown.push(token),
+                    named => region.set_sigungu(token.to_owned(), named, &[]),
+                }
             }
             i += 1;
         }
         region
+    }
+
+    /// `name`이 가리키는 시군구명 (이름순). 시군구를 가리키는 이름이 아니면 비어 있다.
+    fn sigungus_named(&self, name: &str) -> Vec<&str> {
+        let syms = self.index().sigungus_named(name);
+        syms.iter().map(|&sym| self.names.get(sym)).collect()
+    }
+
+    /// 두 토큰이 함께 가리키는, 일반구가 있는 시의 시군구명 (`수원`과 `팔달구` → `수원시 팔달구`).
+    /// `제주 제주시`처럼 공백 없는 시군구명은 두 토큰을 따로 읽는다.
+    fn sigungus_of_pair(&self, first: &str, second: &str) -> Vec<&str> {
+        let index = self.index();
+        let second = index.sigungus_named(second);
+        if second.is_empty() {
+            return Vec::new();
+        }
+        let first = index.sigungus_named(first);
+        first
+            .iter()
+            .filter(|sym| second.contains(sym))
+            .map(|&sym| self.names.get(sym))
+            .filter(|name| name.contains(' '))
+            .collect()
+    }
+
+    /// 시도·시군구·읍면동 이름을 붙여 쓴 토큰을 나눈다 (`서울특별시종로구세종대로209`).
+    ///
+    /// 앞에서부터 지역 이름을 하나 이상 떼어 내고, 남은 부분이 비었거나 도로명(뒤에 건물번호가 붙어도 된다)
+    /// 또는 (산) 번호일 때만 나눈다. 지역 이름은 긴 것부터 맞춰 본다. 나누지 않으면 `None`.
+    /// 주소DB에 있는 이름 그대로인 토큰은 넘기지 않는다.
+    fn split_glued_region<'t>(&self, token: &'t str) -> Option<Vec<&'t str>> {
+        let mut parts = Vec::new();
+        let mut failed = vec![false; token.len() + 1];
+        // 지역 이름 하나뿐이면 (`서울`, `강원도`) 나눌 것이 없다.
+        (self.cover_glued(token, 0, &mut parts, &mut failed) && parts.len() > 1).then_some(parts)
+    }
+
+    /// `token[from..]`을 지역 이름과 꼬리로 나눠 `parts`에 넣는다. 나눌 수 없던 시작 위치는
+    /// `failed`에 적어 다시 보지 않는다.
+    fn cover_glued<'t>(
+        &self,
+        token: &'t str,
+        from: usize,
+        parts: &mut Vec<&'t str>,
+        failed: &mut [bool],
+    ) -> bool {
+        if failed[from] {
+            return false;
+        }
+        let rest = &token[from..];
+        if !parts.is_empty() {
+            if let Some(tail) = self.glued_tail(rest) {
+                parts.extend(tail);
+                return true;
+            }
+        }
+        let ends: Vec<usize> = rest
+            .char_indices()
+            .skip(1)
+            .map(|(i, c)| from + i + c.len_utf8())
+            .collect();
+        for &end in ends.iter().rev() {
+            let piece = &token[from..end];
+            if !self.is_region_name(piece) {
+                continue;
+            }
+            parts.push(piece);
+            if self.cover_glued(token, end, parts, failed) {
+                return true;
+            }
+            parts.pop();
+        }
+        failed[from] = true;
+        false
+    }
+
+    /// 붙여 쓴 지역 이름 뒤에 올 수 있는 부분: 빈 문자열, 도로명, 건물번호를 붙인 도로명, (산) 번호.
+    fn glued_tail<'t>(&self, rest: &'t str) -> Option<Vec<&'t str>> {
+        let is_road = |road: &str| self.has_name(road, ROAD);
+        if rest.is_empty() {
+            return Some(Vec::new());
+        }
+        let number = rest.strip_prefix('산').unwrap_or(rest);
+        if is_road(rest) || parse_building_number(number).is_some() {
+            return Some(vec![rest]);
+        }
+        glued_parts(rest, is_road)
+    }
+
+    /// 붙여 쓴 토큰에서 떼어 낼 수 있는 지역 이름인지.
+    fn is_region_name(&self, piece: &str) -> bool {
+        self.has_name(piece, SIDO | SIGUNGU | EUP_MYEON | PLACE | ADMIN)
+            || self.alias_reading(piece).is_some()
+            || !sigungu_alias_areas(piece).is_empty()
+            || !self.index().sigungus_named(piece).is_empty()
     }
 
     /// 시도 별칭 해석 목록 중 적재된 주소DB에 시도가 모두 존재하는 첫 항목을 반환한다.
@@ -598,32 +785,47 @@ impl AddressDb {
 }
 
 /// 도로명 앞에 적힌 동 이름으로 후보를 필터링한다. 맞는 후보가 없으면 무시한다.
-fn narrow_by_dong(found: &mut Vec<AddressEntry<'_>>, dong: &str, explanation: &mut Vec<String>) {
+/// `sigungus`는 그 이름을 시군구 약칭으로 읽었을 때의 시군구명이다.
+fn narrow_by_dong(
+    found: &mut Vec<AddressEntry<'_>>,
+    dong: &str,
+    sigungus: &[&str],
+    explanation: &mut Vec<String>,
+) {
     if found.is_empty() {
         return;
     }
     let kept: Vec<(AddressEntry<'_>, &str)> = found
         .iter()
-        .filter_map(|e| Some((*e, dong_kind(e, dong)?)))
+        .filter_map(|e| {
+            let kind = dong_kind(e, dong)
+                .or_else(|| sigungus.contains(&e.sigungu()).then_some("시군구"))?;
+            Some((*e, kind))
+        })
         .collect();
     if kept.is_empty() {
         explanation.push(format!("후보와 맞지 않아 무시한 동 이름: {dong}"));
         return;
     }
     let mut kinds: Vec<&str> = Vec::new();
-    let mut legal_names: Vec<&str> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
     for &(e, kind) in &kept {
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
-        if kind == "행정동" && !legal_names.contains(&e.emd_name()) {
-            legal_names.push(e.emd_name());
+        let name = match kind {
+            "행정동" => e.emd_name(),
+            "시군구" => e.sigungu(),
+            _ => continue,
+        };
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
-    explanation.push(if kinds == ["행정동"] {
-        format!("행정동: {dong} → 법정동 {}", legal_names.join(", "))
-    } else {
-        format!("{}: {dong}", kinds.join("·"))
+    explanation.push(match kinds.as_slice() {
+        ["행정동"] => format!("행정동: {dong} → 법정동 {}", names.join(", ")),
+        ["시군구"] => format!("시군구: {} (입력: {dong})", names.join(", ")),
+        _ => format!("{}: {dong}", kinds.join("·")),
     });
     *found = kept.into_iter().map(|(e, _)| e).collect();
 }

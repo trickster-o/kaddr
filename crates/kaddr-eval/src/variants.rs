@@ -32,10 +32,16 @@ pub enum Kind {
     OldSigungu,
     /// 옛 시군구명 + 도로명 + 건물번호, 시도 없이 (중구 신포로 27)
     OldSigunguNoSido,
+    /// 시도 약칭 + 시군구 약칭 (서울 종로 세종대로 209, 수원 팔달구 …)
+    SigunguShort,
+    /// 시군구 약칭, 시도 없이 (종로 세종대로 209)
+    SigunguShortNoSido,
     /// 행정동 + 도로명 + 건물번호, 시군구 없이 (서울특별시 역삼1동 테헤란로 …). 동 지역만
     AdminNoSigungu,
     /// 도로명과 건물번호를 붙여 씀 (세종대로209)
     NoSpace,
+    /// 시도부터 건물번호까지 모두 붙여 씀 (서울특별시종로구세종대로209)
+    GluedAll,
     /// 건물번호 뒤에 상세주소를 공백으로 이어 씀
     Detail,
     /// 공식 상세주소 표기: 건물번호 뒤에 쉼표, 참고항목은 맨 뒤
@@ -55,7 +61,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 20] = [
+    pub const ALL: [Kind; 23] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -66,8 +72,11 @@ impl Kind {
         Kind::OldNoSigungu,
         Kind::OldSigungu,
         Kind::OldSigunguNoSido,
+        Kind::SigunguShort,
+        Kind::SigunguShortNoSido,
         Kind::AdminNoSigungu,
         Kind::NoSpace,
+        Kind::GluedAll,
         Kind::Detail,
         Kind::DetailOfficial,
         Kind::DetailGlued,
@@ -91,8 +100,11 @@ impl Kind {
             Kind::OldNoSigungu => "old_no_sigungu",
             Kind::OldSigungu => "old_sigungu",
             Kind::OldSigunguNoSido => "old_sigungu_no_sido",
+            Kind::SigunguShort => "sigungu_short",
+            Kind::SigunguShortNoSido => "sigungu_short_no_sido",
             Kind::AdminNoSigungu => "admin_no_sigungu",
             Kind::NoSpace => "no_space",
+            Kind::GluedAll => "glued_all",
             Kind::Detail => "detail",
             Kind::DetailOfficial => "detail_official",
             Kind::DetailGlued => "detail_glued",
@@ -121,8 +133,11 @@ impl Kind {
             Kind::OldNoSigungu => "옛 시도명·시군구 생략",
             Kind::OldSigungu => "옛 시군구명",
             Kind::OldSigunguNoSido => "옛 시군구명·시도 생략",
+            Kind::SigunguShort => "시도·시군구 약칭",
+            Kind::SigunguShortNoSido => "시군구 약칭·시도 생략",
             Kind::AdminNoSigungu => "행정동·시군구 생략",
             Kind::NoSpace => "도로명·번호 붙여 쓰기",
+            Kind::GluedAll => "시도부터 모두 붙여 쓰기",
             Kind::Detail => "상세주소 (공백)",
             Kind::DetailOfficial => "상세주소 (공식: 쉼표)",
             Kind::DetailGlued => "상세주소 (붙여 씀)",
@@ -147,8 +162,11 @@ impl Kind {
             Kind::OldNoSigungu => "강원도 … (시군구 없이)",
             Kind::OldSigungu => "인천광역시 중구 … (지금은 제물포구)",
             Kind::OldSigunguNoSido => "중구 … (시도 없이)",
+            Kind::SigunguShort => "서울 종로 세종대로 209",
+            Kind::SigunguShortNoSido => "종로 세종대로 209",
             Kind::AdminNoSigungu => "서울특별시 역삼1동 테헤란로 …",
             Kind::NoSpace => "서울특별시 종로구 세종대로209",
+            Kind::GluedAll => "서울특별시종로구세종대로209",
             Kind::Detail => "서울특별시 종로구 세종대로 209 3층",
             Kind::DetailOfficial => "서울특별시 종로구 세종대로 209, 3층 (세종로)",
             Kind::DetailGlued => "… 세종대로 209 3층301호, … 101동1203호",
@@ -232,6 +250,19 @@ fn old_sigungu(sido: &str, sigungu: &str, mgmt_no: &str) -> Option<&'static str>
         .iter()
         .find(|(old_code, _, successors)| *old_code == code && successors.contains(&sigungu))
         .map(|(_, old_name, _)| *old_name)
+}
+
+/// 시군구 약칭: 끝의 `시`·`군`·`구`를 뗀다. 일반구가 있는 시는 시 이름만 줄인다
+/// (`수원시 팔달구` → `수원 팔달구`). 줄인 이름이 한 글자이면 (`중구` → `중`) 만들지 않는다.
+fn sigungu_short(sigungu: &str) -> Option<String> {
+    fn stem(word: &str) -> Option<&str> {
+        word.strip_suffix(['시', '군', '구'])
+            .filter(|s| s.chars().count() >= 2)
+    }
+    match sigungu.split_once(' ') {
+        Some((city, gu)) => Some(format!("{} {gu}", stem(city)?)),
+        None => stem(sigungu).map(str::to_owned),
+    }
 }
 
 /// 공식 표기 본문의 구성 요소. `sido`를 바꾸거나 빼서 변형을 만든다.
@@ -430,7 +461,7 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
     if let Some(old) = old {
         out.push((Kind::OldSido, p.body(Some(old), None, false), None));
     }
-    // 아래 두 변형은 난수를 쓰지 않는다. 그래서 더해도 다른 변형의 입력이 바뀌지 않는다.
+    // 상세주소 앞까지의 변형은 난수를 쓰지 않는다. 그래서 더해도 다른 변형의 입력이 바뀌지 않는다.
     out.push((Kind::NoSigungu, p.without_region(p.sido), None));
     if let Some(short) = short {
         out.push((Kind::ShortNoSigungu, p.without_region(short), None));
@@ -442,11 +473,26 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
         out.push((Kind::OldSigungu, p.with_sigungu(Some(p.sido), old), None));
         out.push((Kind::OldSigunguNoSido, p.with_sigungu(None, old), None));
     }
+    if let Some(sigungu) = sigungu_short(p.sigungu) {
+        let sido = short.unwrap_or(p.sido);
+        out.push((
+            Kind::SigunguShort,
+            p.with_sigungu(Some(sido), &sigungu),
+            None,
+        ));
+        out.push((
+            Kind::SigunguShortNoSido,
+            p.with_sigungu(None, &sigungu),
+            None,
+        ));
+    }
     let admin = e.admin_dong_name();
     if e.emd_kind() == EmdKind::Dong && !admin.is_empty() {
         out.push((Kind::AdminNoSigungu, p.with_dong(admin), None));
     }
-    out.push((Kind::NoSpace, p.body(Some(p.sido), None, true), None));
+    let glued = p.body(Some(p.sido), None, true);
+    out.push((Kind::GluedAll, glued.replace(' ', ""), None));
+    out.push((Kind::NoSpace, glued, None));
     let d = DetailDraw::draw(e, rng);
     let text = d.text();
     out.push((Kind::Detail, format!("{body} {text}"), Some(text.clone())));
@@ -591,6 +637,20 @@ mod tests {
             floor.glued(),
             ("3층301호".to_owned(), "3층 301호".to_owned())
         );
+    }
+
+    #[test]
+    fn sigungu_short_drops_the_last_syllable() {
+        assert_eq!(sigungu_short("종로구").as_deref(), Some("종로"));
+        assert_eq!(sigungu_short("양평군").as_deref(), Some("양평"));
+        assert_eq!(
+            sigungu_short("수원시 팔달구").as_deref(),
+            Some("수원 팔달구")
+        );
+        assert_eq!(sigungu_short("포항시 남구").as_deref(), Some("포항 남구"));
+        // 한 글자가 남는 이름과 시군구가 없는 주소는 만들지 않는다.
+        assert_eq!(sigungu_short("중구"), None);
+        assert_eq!(sigungu_short(""), None);
     }
 
     #[test]

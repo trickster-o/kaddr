@@ -607,9 +607,14 @@ impl AddressDb {
 
     /// `name`이 주소DB에 `kind` 종류(`index::SIDO` 등)의 이름으로 있는지.
     pub(crate) fn has_name(&self, name: &str, kind: u8) -> bool {
+        self.name_kinds(name) & kind != 0
+    }
+
+    /// 이름의 종류 비트 (`index`의 `SIDO` 등). 검색에 쓰는 이름이 아니면 0.
+    pub(crate) fn name_kinds(&self, name: &str) -> u8 {
         self.names
             .lookup(name)
-            .is_some_and(|sym| self.index().has_kind(sym, kind))
+            .map_or(0, |sym| self.index().kinds_of(sym))
     }
 
     /// 테이블 연결과 검색 색인을 미리 만든다. 부르지 않으면 처음 찾을 때 만든다.

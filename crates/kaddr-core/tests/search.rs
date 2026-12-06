@@ -231,6 +231,48 @@ fn glued_road_and_number() {
     );
 }
 
+/// 시도·시군구·읍면동까지 붙여 쓴 입력을 나눈다.
+#[test]
+fn glued_region_names() {
+    let db = sample();
+    for (input, mgmt_no) in [
+        ("서울특별시가상구가나다로12", "1199010100100010000000001"),
+        ("서울가상구가나다로15-3", "1199010100100020000000001"),
+        ("서울특별시가상구 가나다로 12", "1199010100100010000000001"),
+        ("서울특별시가상구마바사길지하7", "1199010100100030000000001"),
+        (
+            "경기도가상군가상읍아자차로103-2",
+            "4199025000100020000000001",
+        ),
+        // 지번주소
+        ("서울특별시가상구가상동123-4", "1199010100100010000000001"),
+        ("서울특별시가상구가상동산7", "1199010100100030000000001"),
+        ("경기도가상군가상읍가상리456", "4199025000100010000000001"),
+    ] {
+        assert_eq!(confirmed_mgmt_no(&db, input), mgmt_no, "{input}");
+    }
+    let result = db.search("서울특별시가상구가나다로12");
+    assert_eq!(
+        result.explanation[0],
+        "붙여 쓴 부분 나눔: 서울특별시가상구가나다로12 → 서울특별시 가상구 가나다로 12"
+    );
+
+    // 도로명 뒤에 붙여 쓴 지역 이름은 상세주소 자리라서 나누지 않는다.
+    let result = db.search("가나다로 12 가상구가상동");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.rest, "가상구가상동");
+    // 모르는 글자가 섞이면 나누지 않는다.
+    let result = db.search("서울특별시어딘가가나다로12");
+    assert_eq!(result.status, Status::NotFound);
+    // 별칭 하나는 나눌 것이 없다.
+    let result = db.search("서울 가나다로 12");
+    assert!(
+        !result.explanation.iter().any(|e| e.starts_with("붙여 쓴")),
+        "{:?}",
+        result.explanation
+    );
+}
+
 #[test]
 fn detail_parts_are_not_split() {
     let db = sample();
@@ -317,9 +359,8 @@ fn road_address_comes_first() {
 fn not_handled_yet() {
     let db = sample();
     for input in [
-        "서울특별시가상구가나다로12", // 전부 붙여 쓰기
-        "가나도로 12",                // 오타
-        "가상동 123-4번지",           // 번지
+        "가나도로 12",      // 오타
+        "가상동 123-4번지", // 번지
     ] {
         let result = db.search(input);
         assert_eq!(result.status, Status::NotFound, "{input}");
@@ -647,6 +688,15 @@ fn gwangju_alone_may_be_either_gwangju() {
         GWANGJU_DONGGU
     );
     assert_eq!(confirmed_mgmt_no(&db, "광주시 중앙로 10"), GYEONGGI_GWANGJU);
+    // `광주`는 광주시의 약칭이기도 하지만, 뒤에 시군구명이 오면 시도 자리의 별칭으로 읽는다.
+    let result = db.search("광주 광주시 중앙로 10");
+    assert_eq!(result.best().unwrap().mgmt_no(), GYEONGGI_GWANGJU);
+    assert!(
+        has_line(&result, "시군구: 광주시")
+            && result.explanation.iter().any(|e| e.starts_with("지역:")),
+        "{:?}",
+        result.explanation
+    );
 }
 
 /// 개편 전 주소DB에서는 옛 시도명이 그대로 시도명으로 동작한다.
@@ -829,4 +879,176 @@ fn dong_name_narrows_a_road_address() {
     assert_eq!(result.status, Status::Ambiguous);
     assert_eq!(result.total, 2);
     assert!(has_line(&result, "후보와 맞지 않아 무시한 동 이름: 가람동"));
+}
+
+/// 시군구 약칭과 일반구가 있는 시를 확인하는 가상 DB. `한빛로 10`이 시군구 네 곳에 있다.
+///
+/// - 다솜시는 일반구(이음구·새말구)가 있는 시다. 가상특별시에도 새말구가 있다 (`누리로 1`만 있다).
+/// - 새동군의 약칭 `새동`은 나래구의 법정동 이름이기도 하다. `한빛로 20`이 두 곳에 하나씩 있다.
+fn short_sigungus() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119905000001|한빛로|A|01|가상특별시|A|가람구|A|가람동|A|1|101|0||||
+119915000002|한빛로|A|01|가상특별시|A|나래구|A|나래동|A|1|101|0||||
+119915000002|한빛로|A|02|가상특별시|A|나래구|A|새동|A|1|102|0||||
+419905000003|한빛로|A|01|나상도|A|다솜시 이음구|A|이음동|A|1|101|0||||
+419915000004|한빛로|A|01|나상도|A|다솜시 새말구|A|새말동|A|1|101|0||||
+439905000005|한빛로|A|01|나상도|A|새동군|A|새동읍|A|0|250|0||||
+119925000006|누리로|A|01|가상특별시|A|새말구|A|누리동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199050100100100000000001|119905000001|01|0|10|0|09951||||0
+1199150100100100000000001|119915000002|01|0|10|0|09952||||0
+1199150200100200000000001|119915000002|02|0|20|0|09953||||0
+4199050100100100000000001|419905000003|01|0|10|0|19951||||0
+4199150100100100000000001|419915000004|01|0|10|0|19952||||0
+4399025000100200000000001|439905000005|01|0|20|0|19953||||0
+1199250100100010000000001|119925000006|01|0|1|0|09954||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199150200100200000000001|1|1199150200|가상특별시|나래구|새동||0|20|0|1
+4399025000100200000000001|1|4399025021|나상도|새동군|새동읍|새동리|0|20|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db
+}
+
+const GARAM_GU_10: &str = "1199050100100100000000001";
+const NARAE_GU_10: &str = "1199150100100100000000001";
+const SAEDONG_20: &str = "1199150200100200000000001";
+const IEUM_GU_10: &str = "4199050100100100000000001";
+const SAEMAL_GU_10: &str = "4199150100100100000000001";
+const SAEDONG_GUN_20: &str = "4399025000100200000000001";
+
+fn sorted_candidates(db: &AddressDb, input: &str) -> Vec<String> {
+    let mut found = candidates(db, input);
+    found.sort();
+    found
+}
+
+/// 시군구 약칭(끝의 시·군·구를 뗀 이름)과 일반구가 있는 시의 시·구 이름을 시군구로 읽는다.
+#[test]
+fn short_sigungu_names() {
+    let db = short_sigungus();
+    assert_eq!(db.search("한빛로 10").total, 4);
+    for (input, mgmt_no) in [
+        ("가람 한빛로 10", GARAM_GU_10),
+        ("가상특별시 나래 한빛로 10", NARAE_GU_10),
+        // 일반구가 있는 시는 시 이름을 줄이거나, 구 이름만 적어도 된다.
+        ("다솜 이음구 한빛로 10", IEUM_GU_10),
+        ("다솜시 이음구 한빛로 10", IEUM_GU_10),
+        ("다솜시 이음 한빛로 10", IEUM_GU_10),
+        ("이음구 한빛로 10", IEUM_GU_10),
+        ("새말 한빛로 10", SAEMAL_GU_10),
+    ] {
+        assert_eq!(confirmed_mgmt_no(&db, input), mgmt_no, "{input}");
+    }
+    // 시 이름만 적으면 그 시의 구가 모두 후보다.
+    for input in ["다솜 한빛로 10", "다솜시 한빛로 10"] {
+        assert_eq!(
+            sorted_candidates(&db, input),
+            [IEUM_GU_10, SAEMAL_GU_10],
+            "{input}"
+        );
+    }
+    // 설명에는 후보가 있는 시군구만 적는다.
+    let result = db.search("가상특별시 다솜 한빛로 10");
+    assert_eq!(result.status, Status::NotFound);
+    assert!(
+        has_line(&result, "시군구: 다솜시 새말구, 다솜시 이음구 (입력: 다솜)"),
+        "{:?}",
+        result.explanation
+    );
+    let result = db.search("이음 한빛로 10");
+    assert!(
+        has_line(&result, "시군구: 다솜시 이음구 (입력: 이음)"),
+        "{:?}",
+        result.explanation
+    );
+    let result = db.search("가람 한빛로 10");
+    assert!(
+        has_line(&result, "시군구: 가람구 (입력: 가람)"),
+        "{:?}",
+        result.explanation
+    );
+    let result = db.search("다솜 이음구 한빛로 10");
+    assert!(
+        has_line(&result, "시군구: 다솜시 이음구 (입력: 다솜 이음구)"),
+        "{:?}",
+        result.explanation
+    );
+    // 시군구명이 그대로 다른 시의 구 이름이기도 하면, 후보가 있는 쪽을 적는다.
+    let result = db.search("새말구 한빛로 10");
+    assert_eq!(result.best().unwrap().mgmt_no(), SAEMAL_GU_10);
+    assert!(
+        has_line(&result, "시군구: 다솜시 새말구 (입력: 새말구)"),
+        "{:?}",
+        result.explanation
+    );
+    let result = db.search("가상특별시 새말구 한빛로 10");
+    assert_eq!(result.status, Status::NotFound);
+    assert!(
+        has_line(&result, "시군구: 새말구"),
+        "{:?}",
+        result.explanation
+    );
+    // 약칭도 시군구명처럼 지역 조건이다.
+    assert_eq!(db.search("가람 한빛로 20").status, Status::NotFound);
+    // 붙여 쓴 입력에서도 읽는다.
+    assert_eq!(
+        confirmed_mgmt_no(&db, "나상도다솜시이음구한빛로10"),
+        IEUM_GU_10
+    );
+    assert_eq!(confirmed_mgmt_no(&db, "다솜이음구한빛로10"), IEUM_GU_10);
+}
+
+/// 동 이름이기도 한 시군구 약칭은 두 가지로 읽고, 둘 다 맞으면 모호로 돌려준다.
+#[test]
+fn short_sigungu_that_is_also_a_dong() {
+    let db = short_sigungus();
+    let result = db.search("새동 한빛로 20");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert_eq!(
+        sorted_candidates(&db, "새동 한빛로 20"),
+        [SAEDONG_20, SAEDONG_GUN_20]
+    );
+    assert!(
+        has_line(&result, "법정동·시군구: 새동"),
+        "{:?}",
+        result.explanation
+    );
+
+    let result = db.search("나상도 새동 한빛로 20");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), SAEDONG_GUN_20);
+    assert!(
+        has_line(&result, "시군구: 새동군 (입력: 새동)"),
+        "{:?}",
+        result.explanation
+    );
+    let result = db.search("가상특별시 새동 한빛로 20");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), SAEDONG_20);
+    assert!(has_line(&result, "법정동: 새동"));
+
+    // 지번주소 앞에서도 시군구로 읽을 수 있다.
+    let result = db.search("새동 새동리 20");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), SAEDONG_GUN_20);
+    assert!(
+        has_line(&result, "법정읍면동: 새동 (시군구 약칭으로 읽으면 새동군)"),
+        "{:?}",
+        result.explanation
+    );
 }

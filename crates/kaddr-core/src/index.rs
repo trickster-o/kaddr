@@ -6,12 +6,14 @@
 //! - 연결: 관리번호 순으로 정렬한 도로명주소·지번·부가정보를 나란히 훑어 짝을 찾는다.
 //! - 이름별 목록(도로명 → 주소, 장소 → 지번, 행정동 → 지번): 문자열 풀 번호가 촘촘한 정수라서
 //!   계수 정렬로 나누고, 번호마다 시작 위치를 둔다.
+//! - 시군구를 가리키는 이름(`수원시`, `팔달구`, `종로` 등) → 시군구명: 시군구명에서 만든다. 약칭은 주소DB
+//!   문자열 풀에 없는 문자열이라 작은 풀을 따로 둔다.
 
 use std::ops::Range;
 
 use crate::db::AddressDb;
 use crate::model::EmdKind;
-use crate::pool::{EMPTY, Sym};
+use crate::pool::{EMPTY, StrPool, Sym};
 
 /// 짝이 없음.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -55,6 +57,10 @@ pub(crate) struct Index {
     admin_start: Vec<u32>,
     /// 이름 번호마다 종류 비트 ([`SIDO`] 등)
     kinds: Vec<u8>,
+    /// 시군구를 가리키는 이름. [`sigungu_keys`] 참고
+    sigungu_keys: StrPool,
+    /// `sigungu_keys`의 이름 번호마다 그 이름이 가리키는 시군구명 번호 (시군구명 순)
+    sigungu_targets: Vec<Box<[Sym]>>,
 }
 
 impl Index {
@@ -160,6 +166,7 @@ impl Index {
         });
         let (mut by_admin, admin_start) = bucket(names, pairs);
         sort_by_number(db, &mut by_admin, &admin_start);
+        let (sigungu_keys, sigungu_targets) = sigungu_keys(db, &kinds);
 
         Index {
             road_of,
@@ -173,12 +180,22 @@ impl Index {
             by_admin,
             admin_start,
             kinds,
+            sigungu_keys,
+            sigungu_targets,
         }
     }
 
-    /// 이름 번호가 `kind` 종류인지.
-    pub fn has_kind(&self, sym: Sym, kind: u8) -> bool {
-        self.kinds.get(sym as usize).is_some_and(|k| k & kind != 0)
+    /// `name`이 가리키는 시군구명 번호 (시군구명 순). 시군구를 가리키는 이름이 아니면 비어 있다.
+    pub fn sigungus_named(&self, name: &str) -> &[Sym] {
+        self.sigungu_keys
+            .lookup(name)
+            .and_then(|key| self.sigungu_targets.get(key as usize))
+            .map_or(&[], |syms| syms)
+    }
+
+    /// 이름 번호의 종류 비트. 검색에 쓰는 이름이 아니면 0.
+    pub fn kinds_of(&self, sym: Sym) -> u8 {
+        self.kinds.get(sym as usize).copied().unwrap_or(0)
     }
 
     /// 도로명주소 `i`의 지번 행 번호.
@@ -212,6 +229,46 @@ impl Index {
     ) -> &[(u32, u32)] {
         same_number(db, &self.by_admin[range(&self.admin_start, admin)], number)
     }
+}
+
+/// 시군구를 가리키는 이름 → 시군구명 번호 목록을 만든다. 시군구명마다 아래 이름을 둔다.
+///
+/// - 시군구명 그대로 (`종로구`, `수원시 팔달구`)
+/// - 일반구가 있는 시는 시 이름과 구 이름 각각 (`수원시`, `팔달구`)
+/// - 위 이름에서 끝의 `시`·`군`·`구`를 뗀 약칭 (`종로`, `수원`, `팔달`). 한 글자만 남으면 (`중구`) 두지 않는다.
+fn sigungu_keys(db: &AddressDb, kinds: &[u8]) -> (StrPool, Vec<Box<[Sym]>>) {
+    fn short(word: &str) -> Option<&str> {
+        word.strip_suffix(['시', '군', '구'])
+            .filter(|s| s.chars().count() >= 2)
+    }
+    let mut keys = StrPool::default();
+    let mut targets: Vec<Vec<Sym>> = Vec::new();
+    for (sym, _) in kinds.iter().enumerate().filter(|(_, k)| *k & SIGUNGU != 0) {
+        let sym = crate::db::to_u32(sym);
+        let name = db.names.get(sym);
+        let words: Vec<&str> = name.split(' ').collect();
+        let mut add = |key: &str| {
+            let key = keys.intern(key) as usize;
+            if targets.len() <= key {
+                targets.resize_with(key + 1, Vec::new);
+            }
+            targets[key].push(sym);
+        };
+        add(name);
+        if words.len() > 1 {
+            words.iter().for_each(|w| add(w));
+        }
+        words.iter().filter_map(|w| short(w)).for_each(&mut add);
+    }
+    let targets = targets
+        .into_iter()
+        .map(|mut syms| {
+            syms.sort_unstable_by_key(|&sym| db.names.get(sym));
+            syms.dedup();
+            syms.into_boxed_slice()
+        })
+        .collect();
+    (keys, targets)
 }
 
 fn jibun_number(db: &AddressDb, j: u32) -> (bool, u32, u32) {
