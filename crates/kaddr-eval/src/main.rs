@@ -1,16 +1,16 @@
 //! `kaddr-eval` 명령줄 도구.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use kaddr_core::AddressDb;
-use kaddr_eval::report::{read_cases, write_cases};
+use kaddr_eval::report::{read_cases_with_lines, write_cases};
 use kaddr_eval::variants::Kind;
-use kaddr_eval::{evaluate, generate};
+use kaddr_eval::{evaluate, evaluate_rows, generate};
 
 #[derive(Parser)]
 #[command(name = "kaddr-eval", version, about = "kaddr 정확도 측정 도구")]
@@ -44,6 +44,9 @@ enum Command {
         /// 변형마다 보여 줄 실패 예의 수
         #[arg(long, default_value_t = 0)]
         examples: usize,
+        /// 테스트 한 건마다 결과를 TSV로 기록할 파일 (입력 문자열은 기록하지 않음)
+        #[arg(long)]
+        rows: Option<PathBuf>,
     },
 }
 
@@ -55,7 +58,12 @@ fn main() -> Result<()> {
             seed,
             out,
         } => gen_cmd(db, count, seed, out),
-        Command::Run { db, set, examples } => run_cmd(db, set, examples),
+        Command::Run {
+            db,
+            set,
+            examples,
+            rows,
+        } => run_cmd(db, set, examples, rows),
     }
 }
 
@@ -93,10 +101,10 @@ fn gen_cmd(dir: PathBuf, count: usize, seed: u64, out: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize) -> Result<()> {
+fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize, rows: Option<PathBuf>) -> Result<()> {
     let file = File::open(&set)
         .with_context(|| format!("테스트셋을 열지 못했습니다: {}", set.display()))?;
-    let cases = read_cases(BufReader::new(file))?;
+    let numbered = read_cases_with_lines(BufReader::new(file))?;
     let (db, load_secs) = load(&dir)?;
     let stats = db.stats();
 
@@ -105,7 +113,24 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize) -> Result<()> {
     let index_secs = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
-    let report = evaluate(&db, &cases, examples);
+    let report = match rows {
+        Some(path) => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+            }
+            let file = File::create(&path)
+                .with_context(|| format!("결과 파일을 만들지 못했습니다: {}", path.display()))?;
+            let mut writer = BufWriter::new(file);
+            let report = evaluate_rows(&db, &numbered, examples, &mut writer)?;
+            writer.flush()?;
+            report
+        }
+        None => {
+            let cases: Vec<_> = numbered.iter().map(|(_, c)| c.clone()).collect();
+            evaluate(&db, &cases, examples)
+        }
+    };
     let search_secs = started.elapsed().as_secs_f64();
 
     println!(
@@ -114,8 +139,8 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize) -> Result<()> {
     );
     println!(
         "검색: {}건, {search_secs:.2}초 ({:.0}건/초)",
-        cases.len(),
-        cases.len() as f64 / search_secs.max(1e-9)
+        numbered.len(),
+        numbered.len() as f64 / search_secs.max(1e-9)
     );
     println!();
     print!("{}", report.table());

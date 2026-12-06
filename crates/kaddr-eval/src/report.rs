@@ -14,6 +14,8 @@ use kaddr_core::{Code, MatchResult, Status};
 use crate::variants::Kind;
 
 const HEADER: &str = "kind\texpected\tinput\tdetail";
+/// 행 단위 결과 TSV 머리줄. 입력 문자열은 기록하지 않는다.
+pub const ROWS_HEADER: &str = "line\tkind\texpected\tstatus\tcode\tbest\ttotal";
 /// 정답 관리번호 자리에 적는, 결과가 없어야 한다는 표시.
 pub const NO_ANSWER: &str = "-";
 /// v4까지의 머리줄
@@ -51,6 +53,14 @@ pub fn write_cases(out: &mut impl Write, cases: &[Case]) -> Result<()> {
 }
 
 pub fn read_cases(input: impl BufRead) -> Result<Vec<Case>> {
+    Ok(read_cases_with_lines(input)?
+        .into_iter()
+        .map(|(_, case)| case)
+        .collect())
+}
+
+/// 테스트셋을 1부터 시작하는 파일 행 번호와 함께 읽는다.
+pub fn read_cases_with_lines(input: impl BufRead) -> Result<Vec<(usize, Case)>> {
     let mut cases = Vec::new();
     for (i, line) in input.lines().enumerate() {
         let line = line.context("테스트셋을 읽지 못했습니다")?;
@@ -60,12 +70,15 @@ pub fn read_cases(input: impl BufRead) -> Result<Vec<Case>> {
         }
         let mut fields = line.splitn(4, '\t');
         match (fields.next(), fields.next(), fields.next(), fields.next()) {
-            (Some(kind), Some(expected), Some(input), detail) => cases.push(Case {
-                kind: kind.to_owned(),
-                expected: expected.to_owned(),
-                input: input.to_owned(),
-                detail: detail.map(str::to_owned),
-            }),
+            (Some(kind), Some(expected), Some(input), detail) => cases.push((
+                i + 1,
+                Case {
+                    kind: kind.to_owned(),
+                    expected: expected.to_owned(),
+                    input: input.to_owned(),
+                    detail: detail.map(str::to_owned),
+                },
+            )),
             _ => bail!(
                 "{}번째 줄: 탭으로 구분된 세 칸이나 네 칸이어야 합니다",
                 i + 1
@@ -73,6 +86,30 @@ pub fn read_cases(input: impl BufRead) -> Result<Vec<Case>> {
         }
     }
     Ok(cases)
+}
+
+/// 행 단위 결과 TSV의 머리줄을 쓴다.
+pub fn write_rows_header(out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(out, "{ROWS_HEADER}")
+}
+
+/// 테스트 한 건의 행 단위 결과를 TSV 한 줄로 쓴다. 입력 문자열은 기록하지 않는다.
+pub fn write_row(
+    out: &mut impl Write,
+    line: usize,
+    case: &Case,
+    result: &MatchResult<'_>,
+) -> std::io::Result<()> {
+    let best = result.best().map(|e| e.mgmt_no()).unwrap_or_default();
+    writeln!(
+        out,
+        "{line}\t{}\t{}\t{}\t{}\t{best}\t{}",
+        case.kind,
+        case.expected,
+        result.status.label(),
+        result.code.code(),
+        result.total
+    )
 }
 
 /// 변형 하나의 집계.

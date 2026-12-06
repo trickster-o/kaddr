@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use kaddr_core::AddressDb;
-use kaddr_eval::report::{read_cases, write_cases};
-use kaddr_eval::{evaluate, generate};
+use kaddr_eval::report::{ROWS_HEADER, read_cases, read_cases_with_lines, write_cases};
+use kaddr_eval::{evaluate, evaluate_rows, generate};
 
 fn sample() -> AddressDb {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
@@ -159,4 +159,47 @@ fn baseline_scores() {
     // 샘플 데이터의 변형은 모두 1순위로 찾는다. 실패 예 형식은 `report` 단위 테스트에서 본다.
     let misses = report.misses();
     assert!(misses.is_empty(), "{misses}");
+}
+
+#[test]
+fn rows_dump_has_expected_columns_and_omits_input() {
+    let db = sample();
+    let cases = generate(&db, 100, 1);
+
+    let mut tsv = Vec::new();
+    write_cases(&mut tsv, &cases).unwrap();
+    let numbered = read_cases_with_lines(tsv.as_slice()).unwrap();
+    assert_eq!(numbered.len(), cases.len());
+    // 주석 줄과 머리줄 다음이므로 첫 테스트는 3번째 줄이다.
+    assert_eq!(numbered[0].0, 3);
+
+    let mut rows_buf = Vec::new();
+    let report = evaluate_rows(&db, &numbered, 0, &mut rows_buf).unwrap();
+    assert_eq!(report.total().confirmed, report.total().confirmed_correct);
+
+    let text = String::from_utf8(rows_buf).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some(ROWS_HEADER));
+    let data_lines: Vec<&str> = lines.collect();
+    assert_eq!(data_lines.len(), cases.len());
+
+    // 입력 문자열은 어떤 행에도 기록되지 않는다.
+    for forbidden in ["가나다로", "가상빌딩", "마바사길"] {
+        assert!(!text.contains(forbidden), "{forbidden} leaked into rows");
+    }
+
+    for (line, (expected_line, case)) in data_lines.iter().zip(&numbered) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 7, "{line}");
+        assert_eq!(cols[0], expected_line.to_string());
+        assert_eq!(cols[1], case.kind);
+        assert_eq!(cols[2], case.expected);
+        assert!(matches!(cols[3], "확정" | "모호" | "없음"), "{line}");
+        if cols[3] == "없음" {
+            assert_eq!(cols[5], "", "{line}");
+            assert_eq!(cols[6], "0", "{line}");
+        } else {
+            assert_eq!(cols[5].len(), 25, "{line}");
+        }
+    }
 }

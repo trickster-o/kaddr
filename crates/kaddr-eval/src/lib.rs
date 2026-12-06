@@ -9,9 +9,12 @@ pub mod report;
 pub mod rng;
 pub mod variants;
 
+use std::io::Write;
+
+use anyhow::Result;
 use kaddr_core::{AddressDb, AddressEntry};
 
-use crate::report::{Case, NO_ANSWER, Report};
+use crate::report::{Case, NO_ANSWER, Report, write_row, write_rows_header};
 use crate::rng::Rng;
 
 /// 주소 `count`개를 뽑아 변형마다 테스트 한 건씩 만든다. 같은 DB와 시드면 결과가 같다.
@@ -60,4 +63,21 @@ pub fn evaluate(db: &AddressDb, cases: &[Case], keep_misses: usize) -> Report {
         report.add(case, &result);
     }
     report
+}
+
+/// 테스트셋을 검색해서 집계하면서 한 건마다 결과를 TSV로 기록한다.
+pub fn evaluate_rows(
+    db: &AddressDb,
+    cases: &[(usize, Case)],
+    keep_misses: usize,
+    out: &mut impl Write,
+) -> Result<Report> {
+    write_rows_header(out)?;
+    let mut report = Report::new(keep_misses);
+    for (line, case) in cases {
+        let result = db.search(&case.input);
+        report.add(case, &result);
+        write_row(out, *line, case, &result)?;
+    }
+    Ok(report)
 }
