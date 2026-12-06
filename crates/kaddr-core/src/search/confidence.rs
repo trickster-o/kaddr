@@ -316,6 +316,10 @@ pub struct TableEntry {
     pub p: f64,
 }
 
+/// 모호(`MultipleRegions`·`MultipleBuildings`) 결과의 신뢰도 상한.
+/// 후보가 여럿인 결과가 자동 승인 임계값(0.90~0.99) 구간으로 넘어가지 않도록 제한한다.
+pub const AMBIGUOUS_CAP: f64 = 0.85;
+
 /// 정적 보정 표에서 `key`의 신뢰도 점수를 찾는다.
 ///
 /// 가장 구체적인 버킷(`Full`)부터 상위 버킷(`Detail` → `Core` → `Code`) 순으로 내려가며
@@ -333,9 +337,19 @@ pub fn lookup_in(entries: &[TableEntry], key: ConfidenceKey) -> f64 {
             break;
         }
     }
-    // 지역·지번 오타 교정처럼 보정 표에 별도 버킷이 없는 교정 확정 결과는 보수적으로 상한 0.99를 적용한다.
+    if matches!(
+        key.code,
+        OutcomeCode::MultipleRegions | OutcomeCode::MultipleBuildings
+    ) {
+        p = p.min(AMBIGUOUS_CAP);
+    }
+    // 지역·지번 오타 교정처럼 보정 표에 별도 버킷이 없는 교정 결과는 오타 거리에 따라 상한을 둔다.
     if key.correction != Correction::None && key.code != OutcomeCode::CorrectedRoad {
-        p = p.min(0.99);
+        let cap = match key.correction {
+            Correction::OneJamo | Correction::GilVariant => 0.99,
+            _ => 0.985,
+        };
+        p = p.min(cap);
     }
     p
 }
@@ -357,6 +371,21 @@ mod tests {
                 "유효한 확률 범위: {e:?}"
             );
             assert!(e.k <= e.n, "정답 수는 건수를 넘을 수 없다: {e:?}");
+            let root = match e.key {
+                BucketKey::Code(c)
+                | BucketKey::Core { code: c, .. }
+                | BucketKey::Detail { code: c, .. } => c,
+                BucketKey::Full(f) => f.code,
+            };
+            if matches!(
+                root,
+                OutcomeCode::MultipleRegions | OutcomeCode::MultipleBuildings
+            ) {
+                assert!(
+                    e.p <= AMBIGUOUS_CAP + 1e-9,
+                    "모호 버킷은 상한({AMBIGUOUS_CAP}) 이하여야 한다: {e:?}"
+                );
+            }
         }
         for code in [
             OutcomeCode::Road,

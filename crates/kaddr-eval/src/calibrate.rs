@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 
 use kaddr_core::AddressDb;
 use kaddr_core::search::confidence::{
-    BucketKey, ConfidenceKey, OutcomeCode, TableEntry, lookup_in,
+    AMBIGUOUS_CAP, BucketKey, ConfidenceKey, OutcomeCode, TableEntry, lookup_in,
 };
 
 use crate::report::{CalibrationStats, Case, NO_ANSWER};
@@ -34,10 +34,29 @@ pub const SYNTHETIC_CAP: f64 = 0.99;
 const PROB_MIN: f64 = 0.0001;
 const PROB_MAX: f64 = 0.9999;
 
-/// 처리 코드 최상위 버킷을 주 데이터만으로 보정하기 위한 최소 표본 수.
-/// 이보다 적고 보조 데이터(합성)가 있으면 보조 데이터로 채우고 상한을 둔다.
-/// (하위 오타 유형 등이 충분히 모이지 않은 10여 건 표본으로 보조 사다리를 덮어쓰지 않도록 15건으로 둔다.)
-const MIN_PRIMARY_ROOT: u32 = 15;
+/// 모호 계열은 `AMBIGUOUS_CAP` 이하로 제한한다.
+fn outcome_cap(code: OutcomeCode, base_cap: f64) -> f64 {
+    if matches!(
+        code,
+        OutcomeCode::MultipleRegions | OutcomeCode::MultipleBuildings
+    ) {
+        base_cap.min(AMBIGUOUS_CAP)
+    } else {
+        base_cap
+    }
+}
+
+/// 주 표본 비율에 따라 `SYNTHETIC_CAP`에서 `PROB_MAX`로 연속적으로 열리는 상한.
+/// 계단식 절벽 없이 주 표본이 쌓일수록 상한이 부드럽게 높아진다.
+fn smooth_cap(code: OutcomeCode, pri_n: u32, has_fallback: bool) -> f64 {
+    let base = if !has_fallback {
+        PROB_MAX
+    } else {
+        let w = (pri_n as f64) / (pri_n as f64 + PRIOR_STRENGTH);
+        SYNTHETIC_CAP + w * (PROB_MAX - SYNTHETIC_CAP)
+    };
+    outcome_cap(code, base)
+}
 
 const ALL_OUTCOMES: [OutcomeCode; 6] = [
     OutcomeCode::Road,
@@ -136,40 +155,91 @@ fn default_root_prob(code: OutcomeCode) -> f64 {
     }
 }
 
+/// 단일 표본 집합에서 계층적 사후 평균 확률 맵을 계산한다 (보조 사전 계산용).
+fn fit_prior_map(counts_map: &BTreeMap<BucketKey, Counts>) -> BTreeMap<BucketKey, f64> {
+    let mut probs: BTreeMap<BucketKey, f64> = BTreeMap::new();
+    let mut parent_n: BTreeMap<BucketKey, u32> = BTreeMap::new();
+    for code in ALL_OUTCOMES {
+        let key = BucketKey::Code(code);
+        let c = counts_map.get(&key).copied().unwrap_or_default();
+        let cap = outcome_cap(code, SYNTHETIC_CAP);
+        let p = if c.n == 0 {
+            default_root_prob(code).min(cap)
+        } else {
+            ((c.k as f64 + 1.0) / (c.n as f64 + 2.0)).clamp(PROB_MIN, cap)
+        };
+        probs.insert(key, p);
+        parent_n.insert(key, c.n);
+    }
+    for level in 1..=3 {
+        for (&key, &c) in counts_map {
+            let k_level = match key {
+                BucketKey::Code(_) => 0,
+                BucketKey::Core { .. } => 1,
+                BucketKey::Detail { .. } => 2,
+                BucketKey::Full(_) => 3,
+            };
+            if k_level != level {
+                continue;
+            }
+            let parent = parent_of(key);
+            let p_parent = probs[&parent];
+            if c.n == parent_n[&parent] {
+                probs.insert(key, p_parent);
+                parent_n.insert(key, c.n);
+                continue;
+            }
+            let cap = outcome_cap(root_code(key), SYNTHETIC_CAP);
+            let p = ((c.k as f64 + PRIOR_STRENGTH * p_parent) / (c.n as f64 + PRIOR_STRENGTH))
+                .clamp(PROB_MIN, cap);
+            probs.insert(key, p);
+            parent_n.insert(key, c.n);
+        }
+    }
+    probs
+}
+
 /// 주 표본과 선택적 보조(합성) 표본으로 정렬된 보정 표를 만든다.
+///
+/// 보조 표본이 있는 버킷은 계단식 전환 대신 보조 확률을 사전(`PRIOR_STRENGTH`)으로 삼아
+/// 주 표본과 연속적으로 결합하고, 주 표본이 전혀 없는 하위 버킷은 보조 확률(상한 `SYNTHETIC_CAP`)로 채운다.
+/// 모호 계열(`MultipleRegions`·`MultipleBuildings`)은 모든 버킷에 `AMBIGUOUS_CAP` 상한을 적용한다.
 pub fn fit_table(primary: &[Sample], fallback: &[Sample]) -> Vec<TableEntry> {
     let pri = aggregate(primary);
     let fb = aggregate(fallback);
+    let fb_probs = if fallback.is_empty() {
+        BTreeMap::new()
+    } else {
+        fit_prior_map(&fb)
+    };
     let mut probs: BTreeMap<BucketKey, f64> = BTreeMap::new();
     let mut parent_n: BTreeMap<BucketKey, u32> = BTreeMap::new();
     let mut entries: Vec<TableEntry> = Vec::new();
-    let mut root_uses_fallback: BTreeMap<OutcomeCode, bool> = BTreeMap::new();
 
     // 0단계(최상위): 처리 코드별 전체 비율.
     for code in ALL_OUTCOMES {
         let key = BucketKey::Code(code);
         let pc = pri.get(&key).copied().unwrap_or_default();
         let fc = fb.get(&key).copied().unwrap_or_default();
-        let use_fb = pc.n < MIN_PRIMARY_ROOT && fc.n > 0;
-        root_uses_fallback.insert(code, use_fb);
-        let (counts, cap) = if use_fb {
-            (fc, SYNTHETIC_CAP)
-        } else {
-            (pc, PROB_MAX)
-        };
-        let p = if counts.n == 0 {
-            default_root_prob(code)
-        } else {
-            ((counts.k as f64 + 1.0) / (counts.n as f64 + 2.0)).clamp(PROB_MIN, cap)
+        let cap = smooth_cap(code, pc.n, fc.n > 0);
+        let (n, k, p) = match (pc.n, fc.n) {
+            (0, 0) => (0, 0, default_root_prob(code).min(cap)),
+            (0, _) => (fc.n, fc.k, fb_probs[&key].clamp(PROB_MIN, cap)),
+            (_, 0) => (
+                pc.n,
+                pc.k,
+                ((pc.k as f64 + 1.0) / (pc.n as f64 + 2.0)).clamp(PROB_MIN, cap),
+            ),
+            (_, _) => {
+                let p_fb = fb_probs[&key];
+                let p = ((pc.k as f64 + PRIOR_STRENGTH * p_fb) / (pc.n as f64 + PRIOR_STRENGTH))
+                    .clamp(PROB_MIN, cap);
+                (pc.n, pc.k, p)
+            }
         };
         probs.insert(key, p);
-        parent_n.insert(key, counts.n);
-        entries.push(TableEntry {
-            key,
-            n: counts.n,
-            k: counts.k,
-            p,
-        });
+        parent_n.insert(key, n);
+        entries.push(TableEntry { key, n, k, p });
     }
 
     // 1단계(Core) → 2단계(Detail) → 3단계(Full) 순으로 상위 확률 쪽으로 축소한다.
@@ -182,43 +252,50 @@ pub fn fit_table(primary: &[Sample], fallback: &[Sample]) -> Vec<TableEntry> {
                 BucketKey::Detail { .. } => 2,
                 BucketKey::Full(_) => 3,
             };
-            if k_level != level {
-                continue;
-            }
-            let use_fb = root_uses_fallback[&root_code(key)];
-            let source = if use_fb { &fb } else { &pri };
-            if source.contains_key(&key) {
+            if k_level == level {
                 keys.push(key);
             }
         }
         keys.sort_unstable();
         keys.dedup();
         for key in keys {
-            let use_fb = root_uses_fallback[&root_code(key)];
-            let (counts, cap) = if use_fb {
-                (fb[&key], SYNTHETIC_CAP)
-            } else {
-                (pri[&key], PROB_MAX)
-            };
+            let code = root_code(key);
+            let pc = pri.get(&key).copied().unwrap_or_default();
+            let fc = fb.get(&key).copied().unwrap_or_default();
             let parent = parent_of(key);
             let p_parent = probs[&parent];
-            // 상위 버킷과 표본 수가 같으면(단일 분할) 같은 데이터를 중복 반영하지 않고 상위 확률을 물려받는다.
-            if counts.n == parent_n[&parent] {
-                probs.insert(key, p_parent);
-                parent_n.insert(key, counts.n);
-                continue;
+
+            if pc.n > 0 {
+                // 상위 버킷과 주 표본 수가 같으면(단일 분할) 중복 반영하지 않고 상위 확률을 물려받는다.
+                if pc.n == parent_n[&parent] {
+                    probs.insert(key, p_parent);
+                    parent_n.insert(key, pc.n);
+                    continue;
+                }
+                let cap = smooth_cap(code, pc.n, fc.n > 0);
+                let p = ((pc.k as f64 + PRIOR_STRENGTH * p_parent)
+                    / (pc.n as f64 + PRIOR_STRENGTH))
+                    .clamp(PROB_MIN, cap);
+                probs.insert(key, p);
+                parent_n.insert(key, pc.n);
+                entries.push(TableEntry {
+                    key,
+                    n: pc.n,
+                    k: pc.k,
+                    p,
+                });
+            } else if fc.n > 0 {
+                let cap = outcome_cap(code, SYNTHETIC_CAP);
+                let p = fb_probs[&key].clamp(PROB_MIN, cap);
+                probs.insert(key, p);
+                parent_n.insert(key, fc.n);
+                entries.push(TableEntry {
+                    key,
+                    n: fc.n,
+                    k: fc.k,
+                    p,
+                });
             }
-            let p = ((counts.k as f64 + PRIOR_STRENGTH * p_parent)
-                / (counts.n as f64 + PRIOR_STRENGTH))
-                .clamp(PROB_MIN, cap);
-            probs.insert(key, p);
-            parent_n.insert(key, counts.n);
-            entries.push(TableEntry {
-                key,
-                n: counts.n,
-                k: counts.k,
-                p,
-            });
         }
     };
 

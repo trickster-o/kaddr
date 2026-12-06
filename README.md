@@ -88,7 +88,7 @@ $ kaddr search data/kaddr.idx --input 주소목록.txt --output 결과.tsv --for
 $ kaddr ui data/kaddr.idx
 ```
 
-`kaddr ui`는 로컬 브라우저에서 단건 조회·CSV/TSV 일괄 정제(UTF-8/CP949 자동 판별)·`모호` 후보 수동 확정·TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/batch`)를 외부 네트워크 연결 없이 띄웁니다.
+`kaddr ui`는 로컬 브라우저에서 단건 조회·2층 유연 추천·CSV/TSV 일괄 정제(UTF-8/CP949 자동 판별)·`모호` 후보 수동 확정 및 미매칭 추천 채택·TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/suggest`, `/api/decode`, `/api/batch`)를 외부 네트워크 연결 없이 띄웁니다.
 
 `--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`kaddr search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
 

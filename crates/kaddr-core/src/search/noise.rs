@@ -16,17 +16,23 @@ pub(super) fn clean_input(input: &str, explanation: &mut Vec<String>) -> Option<
     let mut changed = false;
     let mut work = input.to_owned();
 
-    // 1. 균형 잡힌 대괄호 `[...]` 제거 (`[03171]서울...`, `[배송지] ...`, `[부산어묵] ...`)
+    // 1. 균형 잡힌 대괄호 `[...]` 제거 (`[03171]서울...`, `[배송지] ...`, `[가상상점] ...`).
+    // 다만 입력 전체가 대괄호로 감싸여 있으면(`[서울특별시 종로구 세종대로 209]`) 지우지 않고 괄호만 푼다.
     if work.contains('[') && work.contains(']') {
         let (stripped, removed) = strip_square_brackets(&work);
         if !removed.is_empty() {
-            for item in removed {
-                if !item.is_empty() {
-                    explanation.push(format!("대괄호 안 무시: [{item}]"));
+            if stripped.trim().is_empty() {
+                work = removed.join(" ");
+                changed = true;
+            } else {
+                for item in removed {
+                    if !item.is_empty() {
+                        explanation.push(format!("대괄호 안 무시: [{item}]"));
+                    }
                 }
+                work = stripped;
+                changed = true;
             }
-            work = stripped;
-            changed = true;
         }
     }
 
@@ -459,10 +465,29 @@ fn match_memo_phrase(tokens: &[&str], in_paren: &[bool], drop: &[bool]) -> Optio
             !in_paren[k] && !drop[k] && tokens[k].trim_end_matches([',', '.', '!']) == phrase[k]
         });
         if ok {
+            // `현관 비밀번호 #1234*` / `공동현관 비밀번호 1234`처럼 바로 뒤에 붙은 비밀번호 토큰도 함께 제거한다.
+            if phrase.last() == Some(&"비밀번호")
+                && tokens.len() > len
+                && !in_paren[len]
+                && !drop[len]
+                && is_door_code_token(tokens[len])
+            {
+                return Some(len + 1);
+            }
             return Some(len);
         }
     }
     None
+}
+
+/// 현관 비밀번호 뒤에 따라오는 코드 토큰인지 (`1234`, `#1234*`, `1234#`).
+fn is_door_code_token(tok: &str) -> bool {
+    let t = tok.trim_matches([',', '.', '!', '(', ')']);
+    !t.is_empty()
+        && t.len() <= 20
+        && t.bytes().any(|b| b.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '*' | '-'))
 }
 
 #[cfg(test)]
@@ -483,12 +508,34 @@ mod tests {
     fn strips_brackets_labels_postal_phones_and_memos() {
         let mut exp = Vec::new();
         let cleaned = clean_input(
-            "[부산어묵] 우)03171 서울특별시 종로구 세종대로 209 3층 / TEL 02-1234-5678 / 부재시 경비실",
+            "[가상상점] 우)03171 서울특별시 종로구 세종대로 209 3층 / TEL 02-1234-5678 / 부재시 경비실",
             &mut exp,
         )
         .unwrap();
         assert_eq!(cleaned, "서울특별시 종로구 세종대로 209 3층");
         assert!(exp.len() >= 4, "{exp:?}");
+    }
+
+    #[test]
+    fn unwraps_whole_bracketed_address_and_strips_door_password_code() {
+        let mut exp = Vec::new();
+        let unwrapped = clean_input("[서울특별시 종로구 세종대로 209]", &mut exp).unwrap();
+        assert_eq!(unwrapped, "서울특별시 종로구 세종대로 209");
+
+        let mut exp2 = Vec::new();
+        let pw = clean_input(
+            "서울특별시 종로구 세종대로 209 3층 공동현관 비밀번호 #1234*",
+            &mut exp2,
+        )
+        .unwrap();
+        assert_eq!(pw, "서울특별시 종로구 세종대로 209 3층");
+        assert!(
+            exp2.iter().any(|l| l.contains("공동현관 비밀번호 #1234*")),
+            "{exp2:?}"
+        );
+
+        let mut exp3 = Vec::new();
+        assert_eq!(clean_input("[가상구 별빛로 10", &mut exp3), None);
     }
 
     #[test]

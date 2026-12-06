@@ -64,6 +64,34 @@ impl<'t> Region<'t> {
         self.sigungu_also = also;
     }
 
+    /// 이미 읽은 시도·시군구가 관용 지명 별칭 구역(`alias_areas`)과 전혀 겹치지 않는지.
+    /// 예: `울산광역시 동구 일산 ...`에서 `일산`은 경기도 고양시 별칭과 충돌하므로 무시한다.
+    pub fn conflicts_with_alias(&self, alias_areas: &[Area<'_>]) -> bool {
+        if let Some(areas) = &self.areas {
+            let overlaps = alias_areas.iter().any(|a| {
+                areas.iter().any(|r| {
+                    r.sido == a.sido
+                        && (r.sigungus.is_empty()
+                            || a.sigungus.is_empty()
+                            || a.sigungus.iter().any(|sg| r.sigungus.contains(sg)))
+                })
+            });
+            if !overlaps {
+                return true;
+            }
+        }
+        if self.sigungu.is_some() {
+            let sg_overlaps = self
+                .sigungus
+                .iter()
+                .any(|sg| alias_areas.iter().any(|a| a.sigungus.contains(sg)));
+            if !sg_overlaps {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 읽은 지역을 설명에 남긴다. `has_candidate`는 그 시군구에 후보가 있는지 알려 준다.
     pub fn explain(
         &self,
@@ -244,7 +272,13 @@ impl AddressDb {
                 }
             }
             let token = before[i];
-            let sigungu_also = sigungu_alias_areas(token);
+            let mut sigungu_also = sigungu_alias_areas(token);
+            if !sigungu_also.is_empty()
+                && is_common_place_alias(token)
+                && region.conflicts_with_alias(sigungu_also)
+            {
+                sigungu_also = &[];
+            }
             if self.has_name(token, SIDO) {
                 region.areas = Some(vec![Area::whole(token)]);
                 region.area_alias = None;

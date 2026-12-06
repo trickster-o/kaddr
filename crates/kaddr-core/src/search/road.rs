@@ -242,7 +242,9 @@ impl AddressDb {
                     && (has_sigungu || e.sigungu().is_empty())
             })
             .collect();
-        if found.is_empty() {
+        // 부번이 너무 많은 본번(큰 도로의 철거·없는 본번 등)은 검토 잡음이 크므로 5곳 이하일 때만 제시한다.
+        const MAX_SUB_NUMBER_CANDIDATES: usize = 5;
+        if found.is_empty() || found.len() > MAX_SUB_NUMBER_CANDIDATES {
             return None;
         }
         let mut explanation = base_explanation.to_vec();

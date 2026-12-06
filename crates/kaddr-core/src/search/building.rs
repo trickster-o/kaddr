@@ -45,7 +45,7 @@ impl AddressDb {
         base_explanation: &[String],
         base_signals: SearchSignals,
     ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
-        // `*`로 마스킹된 주소(`창경궁로 ***`, `본리로 ***, ***동`)는 건물명만으로 추정하지 않는다.
+        // `*`로 마스킹된 주소(`별빛로 ***`, `가상로 ***, ***동`)는 건물명만으로 추정하지 않는다.
         if tokens.iter().any(|t| is_masked_token(t)) {
             return None;
         }
@@ -178,7 +178,9 @@ impl AddressDb {
 
     /// 정확한 건물명으로 찾지 못했을 때, 시군구(또는 단층제 시도·특정 동) 안에서
     /// 건물명 1자모 오타(4글자 이상) 또는 부분·축약 일치(`정부청사` → `정부서울청사`,
-    /// `역삼동 강남파이낸스` → `강남파이낸스센터`)로 후보를 찾는다.
+    /// `새빛동 새빛파이낸스` → `새빛파이낸스센터`)로 후보를 찾는다.
+    ///
+    /// 정확 일치가 아니므로 후보가 1곳이어도 자동 확정하지 않고 `모호`(`force_ambiguous`)로 돌려준다.
     pub(super) fn search_name_fuzzy<'a>(
         &'a self,
         tokens: &[&str],
@@ -225,6 +227,17 @@ impl AddressDb {
             .map(|t| name_key(t))
             .filter(|k| !k.is_empty())
             .collect();
+        let abbr_affix: Option<(String, String)> = {
+            let chars: Vec<char> = query_key.chars().collect();
+            if chars.len() >= 4 && chars.iter().all(|c| ('가'..='힣').contains(c)) {
+                let prefix: String = chars[..2].iter().collect();
+                let suffix: String = chars[chars.len() - 2..].iter().collect();
+                Some((prefix, suffix))
+            } else {
+                None
+            }
+        };
+        let abbr_ref = abbr_affix.as_ref().map(|(p, s)| (p.as_str(), s.as_str()));
         let allow_typo = q_chars >= 4;
         let qj = allow_typo.then(|| to_jamo(&query_key));
 
@@ -251,7 +264,7 @@ impl AddressDb {
                     }
                 }
                 if cand_key.len() > query_key.len()
-                    && building_partial_match(&query_key, &token_keys, cand_key)
+                    && building_partial_match(&query_key, &token_keys, abbr_ref, cand_key)
                     && !partial_keys.contains(&cand_key)
                 {
                     partial_keys.push(cand_key);
@@ -325,11 +338,16 @@ impl AddressDb {
         region.explain_old_sigungu(&found, &mut explanation);
         let signals = SearchSignals {
             region_depth: region.depth(),
-            correction: Correction::OneJamo,
+            correction: if is_typo {
+                Correction::OneJamo
+            } else {
+                Correction::None
+            },
             alias_or_admin: base_signals.alias_or_admin || region.used_alias(&found) || used_admin,
             split_or_joined: base_signals.split_or_joined,
             ..SearchSignals::default()
         };
+        let n = found.len();
         let mut draft = Draft::new(
             found,
             explanation,
@@ -341,14 +359,23 @@ impl AddressDb {
                     "건물명은 있지만 적은 지역에 없습니다".to_owned(),
                 )
             },
-            |n| format!("비슷한 건물명이 {n}곳에 있습니다"),
+            |k| format!("비슷한 건물명이 {k}곳에 있습니다"),
         );
+        // 정확 건물명 일치가 아니므로 후보가 1곳이어도 임의로 확정하지 않고 모호로 보여 준다.
+        draft.force_ambiguous = true;
+        if n == 1 {
+            draft.ambiguous_reason = Some(if is_typo {
+                "건물명 오타로 추정되는 후보 1곳을 보여 줍니다".to_owned()
+            } else {
+                "건물명 부분 일치 후보 1곳을 보여 줍니다".to_owned()
+            });
+        }
         draft.signals = signals;
         Some(draft.finish_with_key())
     }
 }
 
-/// 개인정보 비식별 처리로 번호·이름이 `*`로 가려진 토큰인지 (`***`, `**-**`, `남부순환로***길`, `*층`).
+/// 개인정보 비식별 처리로 번호·이름이 `*`로 가려진 토큰인지 (`***`, `**-**`, `별빛로***길`, `*층`).
 fn is_masked_token(token: &str) -> bool {
     if !token.contains('*') {
         return false;
@@ -363,7 +390,12 @@ fn is_masked_token(token: &str) -> bool {
 /// - 직접 포함 (`주공` in `주공아파트`, `서울청사` in `정부서울청사`)
 /// - 여러 낱말 순서 포함 (`정부`, `청사` in `정부서울청사`)
 /// - 4글자 이상 앞 2글자 + 뒤 2글자 축약 (`정부청사` → `정부...청사`)
-fn building_partial_match(query_key: &str, token_keys: &[String], cand_key: &str) -> bool {
+fn building_partial_match(
+    query_key: &str,
+    token_keys: &[String],
+    abbr_affix: Option<(&str, &str)>,
+    cand_key: &str,
+) -> bool {
     if cand_key.contains(query_key) {
         return true;
     }
@@ -383,11 +415,8 @@ fn building_partial_match(query_key: &str, token_keys: &[String], cand_key: &str
             return true;
         }
     }
-    let chars: Vec<char> = query_key.chars().collect();
-    if chars.len() >= 4 && chars.iter().all(|c| ('가'..='힣').contains(c)) {
-        let prefix: String = chars[..2].iter().collect();
-        let suffix: String = chars[chars.len() - 2..].iter().collect();
-        if cand_key.starts_with(&prefix) && cand_key.ends_with(&suffix) {
+    if let Some((prefix, suffix)) = abbr_affix {
+        if cand_key.starts_with(prefix) && cand_key.ends_with(suffix) {
             return true;
         }
     }

@@ -2727,9 +2727,9 @@ fn number_before_a_road_suffix_is_not_a_building_number() {
 #[test]
 fn omitted_branch_suffix_is_corrected_with_guards() {
     let mut db = branch_roads();
-    // 별빛로12번길에 부번이 있는 건물(54-13) 추가.
+    // 별빛로12번길에 부번이 있는 건물(18-7) 추가.
     db.add_text(
-        "4599010100000340000000021|459903000023|01|0|54|13|09982||||0\n",
+        "4599010100000340000000021|459903000023|01|0|18|7|09982||||0\n",
         "address.txt",
     )
     .unwrap();
@@ -2739,13 +2739,13 @@ fn omitted_branch_suffix_is_corrected_with_guards() {
     )
     .unwrap();
 
-    // 별빛로 12는 없지만 별빛로12번길 3·54-13은 있으므로 `번길` 생략으로 고쳐 읽는다.
+    // 별빛로 12는 없지만 별빛로12번길 3·18-7은 있으므로 `번길` 생략으로 고쳐 읽는다.
     for (input, mgmt, detail) in [
         ("별빛로 12 3", "4599010100000330000000021", ""),
         ("별빛로12 3", "4599010100000330000000021", ""),
-        ("누리시 별빛로 12 54-13", "4599010100000340000000021", ""),
+        ("누리시 별빛로 12 18-7", "4599010100000340000000021", ""),
         (
-            "누리시 별빛로 12 54-13 3층",
+            "누리시 별빛로 12 18-7 3층",
             "4599010100000340000000021",
             "3층",
         ),
@@ -2824,7 +2824,7 @@ fn jamo_sequence_swap_and_omitted_suffix_typos_work_in_region() {
         "\
 119908000001|테헤란로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
 119908000002|세종대로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
-119908000003|중부대로223번길|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+119908000003|별빛대로12번길|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
 119908000004|화곡로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
 ",
         "road_code.txt",
@@ -2834,7 +2834,7 @@ fn jamo_sequence_swap_and_omitted_suffix_typos_work_in_region() {
         "\
 1199080100100010000000001|119908000001|01|0|152|0|09981||||0
 1199080100100020000000001|119908000002|01|0|209|0|09981||||0
-1199080100100030000000001|119908000003|01|0|54|13|09981||||0
+1199080100100030000000001|119908000003|01|0|18|7|09981||||0
 1199080100100040000000001|119908000004|01|0|10|0|09981||||0
 ",
         "address.txt",
@@ -2859,11 +2859,11 @@ fn jamo_sequence_swap_and_omitted_suffix_typos_work_in_region() {
         ("가상구 새종대러 209", "1199080100100020000000001"),
         // 인접 한글 음절 자리 바꿈 (`종세대로` → `세종대로`)
         ("가상구 종세대로 209", "1199080100100020000000001"),
-        // 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `중부대로223번` → `중부대로223번길`)
+        // 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `별빛대로12번` → `별빛대로12번길`)
         ("가상구 세종대 209", "1199080100100020000000001"),
-        ("가상구 중부대로223번 54-13", "1199080100100030000000001"),
-        // 미완성 자모 (`중부대ㄹ 223번길 54-13`)
-        ("가상구 중부대ㄹ 223번길 54-13", "1199080100100030000000001"),
+        ("가상구 별빛대로12번 18-7", "1199080100100030000000001"),
+        // 미완성 자모 (`별빛대ㄹ 12번길 18-7`)
+        ("가상구 별빛대ㄹ 12번길 18-7", "1199080100100030000000001"),
         // 겹모음 1타 누락 (`화곡로` → `호곡로`)
         ("가상구 호곡로 10", "1199080100100040000000001"),
     ] {
@@ -2935,6 +2935,32 @@ fn region_and_jibun_typos_are_corrected_with_guards() {
     let jib2 = db.search("성남시 분당구 푸르농 77-6");
     assert_eq!(jib2.code, Code::Jibun, "{jib2:?}");
     assert_eq!(jib2.best().unwrap().mgmt_no(), "4113510100100100000000001");
+    assert!(jib2.confidence.unwrap() <= 0.99);
+
+    // 2자모 거리·음절 자리 바꿈 지번 동 오타는 1자모 상한(0.99)보다 더 보수적인 상한(0.985)을 받는다.
+    let jib_two = db.search("수원시 팔달구 새빗둥 32");
+    assert_eq!(jib_two.code, Code::Jibun, "{jib_two:?}");
+    assert_eq!(
+        jib_two.best().unwrap().mgmt_no(),
+        "4111510100100100000000001"
+    );
+    assert!(
+        jib_two.confidence.unwrap() <= 0.985,
+        "2-jamo jibun typo confidence should be <= 0.985: {:?}",
+        jib_two.confidence
+    );
+
+    let jib_swap = db.search("수원시 팔달구 빛새동 32");
+    assert_eq!(jib_swap.code, Code::Jibun, "{jib_swap:?}");
+    assert_eq!(
+        jib_swap.best().unwrap().mgmt_no(),
+        "4111510100100100000000001"
+    );
+    assert!(
+        jib_swap.confidence.unwrap() <= 0.985,
+        "swapped jibun typo confidence should be <= 0.985: {:?}",
+        jib_swap.confidence
+    );
 
     // 시군구 오타 + 지번 동 이름 오타 동시 복원.
     let reg_jib = db.search("경기도 수원시 팔달규 새빛둥 32");
@@ -3061,6 +3087,78 @@ fn common_place_aliases_and_gunwi_transfer_work() {
 }
 
 #[test]
+fn common_place_alias_does_not_hijack_other_region_dong() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+412850000001|호수로|A|01|경기도|A|고양시 일산동구|A|장항동|A|1|101|0||||
+311700000001|바다로|A|01|울산광역시|A|동구|A|일산동|A|1|101|0||||
+447700000001|들판길|A|01|충청남도|A|서천군|A|판교면|A|0|101|0||||
+471110000001|해변로|A|01|경상북도|A|포항시 남구|A|송도동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4128510100100010000000001|412850000001|01|0|24|0|10403||||0
+3117010100100010000000001|311700000001|01|0|140|0|44001||||0
+4477031000100010000000001|447700000001|01|0|10|0|33601||||0
+4711110100100010000000001|471110000001|01|0|20|0|37701||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4128510100100010000000001|1|4128510100|경기도|고양시 일산동구|장항동||0|1|0|1
+3117010100100010000000001|1|3117010100|울산광역시|동구|일산동||0|1|0|1
+4477031000100010000000001|1|4477031021|충청남도|서천군|판교면|가상리|0|1|0|1
+4711110100100010000000001|1|4711110100|경상북도|포항시 남구|송도동||0|1|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    // 앞에 다른 시도·시군구가 적혀 있으면 관용 지명(`일산`·`판교`·`송도`)이
+    // 그 지역의 동·면 줄임 표기를 가로채지 않는다.
+    for (input, mgmt) in [
+        (
+            "울산광역시 동구 일산 바다로 140",
+            "3117010100100010000000001",
+        ),
+        ("울산 일산 바다로 140", "3117010100100010000000001"),
+        (
+            "충청남도 서천군 판교 들판길 10",
+            "4477031000100010000000001",
+        ),
+        (
+            "경상북도 포항시 남구 송도 해변로 20",
+            "4711110100100010000000001",
+        ),
+    ] {
+        let res = db.search(input);
+        assert_eq!(res.status, Status::Confirmed, "{input}: {res:?}");
+        assert_eq!(res.best().unwrap().mgmt_no(), mgmt, "{input}");
+    }
+
+    // 충돌하지 않는 시도·시군구와 함께 적거나 단독으로 적은 관용 지명은 그대로 동작한다.
+    for input in [
+        "일산 호수로 24",
+        "경기도 일산 호수로 24",
+        "고양시 일산 호수로 24",
+    ] {
+        let res = db.search(input);
+        assert_eq!(res.status, Status::Confirmed, "{input}: {res:?}");
+        assert_eq!(
+            res.best().unwrap().mgmt_no(),
+            "4128510100100010000000001",
+            "{input}"
+        );
+    }
+}
+
+#[test]
 fn hanja_same_name_ri_works_without_parentheses() {
     let mut db = AddressDb::new();
     db.add_text(
@@ -3122,7 +3220,10 @@ fn hanja_same_name_ri_works_without_parentheses() {
 fn omitted_road_sub_number_returns_ambiguous_candidates_only() {
     let mut db = AddressDb::new();
     db.add_text(
-        "119908000001|별빛로12번길|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||\n",
+        "\
+119908000001|별빛로12번길|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+119918000001|별빛로12번길|A|01|가상특별시|A|나상구|A|나상동|A|1|101|0||||
+",
         "road_code.txt",
     )
     .unwrap();
@@ -3131,6 +3232,13 @@ fn omitted_road_sub_number_returns_ambiguous_candidates_only() {
 1199080100100010000000001|119908000001|01|0|54|7|09981||||0
 1199080100100020000000001|119908000001|01|0|20|3|09981||||0
 1199080100100030000000001|119908000001|01|0|20|1|09981||||0
+1199080100100040000000001|119908000001|01|0|80|1|09981||||0
+1199080100100050000000001|119908000001|01|0|80|2|09981||||0
+1199080100100060000000001|119908000001|01|0|80|3|09981||||0
+1199080100100070000000001|119908000001|01|0|80|4|09981||||0
+1199080100100080000000001|119908000001|01|0|80|5|09981||||0
+1199080100100090000000001|119908000001|01|0|80|6|09981||||0
+1199180100100010000000001|119918000001|01|0|54|0|09982||||0
 ",
         "address.txt",
     )
@@ -3140,23 +3248,32 @@ fn omitted_road_sub_number_returns_ambiguous_candidates_only() {
 1199080100100010000000001|1|1199080100|가상특별시|가상구|새빛동||0|1|0|1
 1199080100100020000000001|1|1199080100|가상특별시|가상구|새빛동||0|2|0|1
 1199080100100030000000001|1|1199080100|가상특별시|가상구|새빛동||0|3|0|1
+1199080100100040000000001|1|1199080100|가상특별시|가상구|새빛동||0|4|0|1
+1199080100100050000000001|1|1199080100|가상특별시|가상구|새빛동||0|5|0|1
+1199080100100060000000001|1|1199080100|가상특별시|가상구|새빛동||0|6|0|1
+1199080100100070000000001|1|1199080100|가상특별시|가상구|새빛동||0|7|0|1
+1199080100100080000000001|1|1199080100|가상특별시|가상구|새빛동||0|8|0|1
+1199080100100090000000001|1|1199080100|가상특별시|가상구|새빛동||0|9|0|1
+1199180100100010000000001|1|1199180100|가상특별시|나상구|나상동||0|1|0|1
 ",
         "jibun.txt",
     )
     .unwrap();
 
-    // 부번이 붙은 후보가 1곳뿐이어도 확정하지 않고 모호로 보여 준다.
-    let single = db.search("가상구 별빛로12번길 54");
-    assert_eq!(single.status, Status::Ambiguous, "{single:?}");
-    assert_eq!(single.total, 1);
-    assert_eq!(single.candidates[0].mgmt_no(), "1199080100100010000000001");
+    // 다른 지역(`나상구`)에 `별빛로12번길 54` 본번 건물이 있으면 `NotInRegion`이므로
+    // 가상구의 부번 후보(`54-7`)로 임의로 넘어가지 않는다.
+    assert_eq!(db.search("가상구 별빛로12번길 54").code, Code::NotInRegion);
 
-    // 여럿이면 부번 오름차순으로 보여 준다.
+    // 다른 지역에도 본번(`20`)이 없을 때만 부번 오름차순으로 모호 후보를 보여 준다.
     let multi = db.search("가상구 별빛로12번길 20");
     assert_eq!(multi.status, Status::Ambiguous, "{multi:?}");
     assert_eq!(multi.total, 2);
     assert_eq!(multi.candidates[0].sub_no(), 1);
     assert_eq!(multi.candidates[1].sub_no(), 3);
+    assert!(multi.confidence.unwrap() <= 0.85);
+
+    // 부번 후보가 상한(5곳)을 넘으면 노이즈가 커지므로 돌려주지 않는다.
+    assert_eq!(db.search("가상구 별빛로12번길 80").code, Code::NoSuchNumber);
 
     // 부번을 정확히 적으면 확정한다.
     let exact = db.search("가상구 별빛로12번길 54-7");
@@ -3164,9 +3281,9 @@ fn omitted_road_sub_number_returns_ambiguous_candidates_only() {
     assert_eq!(exact.best().unwrap().mgmt_no(), "1199080100100010000000001");
 
     // 시군구 없이 또는 `번지` 표기에서는 부번 후보를 찾지 않는다.
-    assert_eq!(db.search("별빛로12번길 54").code, Code::NoSuchNumber);
+    assert_eq!(db.search("별빛로12번길 20").code, Code::NoSuchNumber);
     assert_eq!(
-        db.search("가상구 별빛로12번길 54번지").code,
+        db.search("가상구 별빛로12번길 20번지").code,
         Code::NoSuchNumber
     );
 }
@@ -3216,33 +3333,48 @@ fn region_scoped_building_typo_and_partial_match_work_with_guards() {
     )
     .unwrap();
 
-    // 4글자 이상 건물명 1자모 오타.
-    let typo = db.search("가상구 정부서율청사");
-    assert_eq!(typo.status, Status::Confirmed, "{typo:?}");
-    assert_eq!(typo.code, Code::BuildingName);
-    assert_eq!(typo.best().unwrap().mgmt_no(), "1199080100100010000000001");
-    assert!(typo.confidence.unwrap() <= 0.99);
+    // 정확한 건물명은 기존대로 확정한다.
+    let exact = db.search("가상구 정부서울청사");
+    assert_eq!(exact.status, Status::Confirmed, "{exact:?}");
+    assert_eq!(exact.code, Code::BuildingName);
+    assert_eq!(exact.best().unwrap().mgmt_no(), "1199080100100010000000001");
 
-    // 4글자 이상 앞·뒤 축약 일치 + 상세주소 유지.
+    // 4글자 이상 건물명 1자모 오타: 후보가 1곳이어도 확정하지 않고 모호(신뢰도 상한 ≤ 0.85)로 돌려준다.
+    let typo = db.search("가상구 정부서율청사");
+    assert_eq!(typo.status, Status::Ambiguous, "{typo:?}");
+    assert_eq!(typo.code, Code::MultipleBuildings);
+    assert_eq!(typo.total, 1);
+    assert_eq!(typo.candidates[0].mgmt_no(), "1199080100100010000000001");
+    assert!(typo.confidence.unwrap() <= 0.85);
+
+    // 4글자 이상 앞·뒤 축약 일치 + 상세주소 유지: 부분 일치도 확정하지 않고 모호로 돌려준다.
     let abbr = db.search("가상구 정부청사 3층");
-    assert_eq!(abbr.status, Status::Confirmed, "{abbr:?}");
-    assert_eq!(abbr.best().unwrap().mgmt_no(), "1199080100100010000000001");
+    assert_eq!(abbr.status, Status::Ambiguous, "{abbr:?}");
+    assert_eq!(abbr.code, Code::MultipleBuildings);
+    assert_eq!(abbr.total, 1);
+    assert_eq!(abbr.candidates[0].mgmt_no(), "1199080100100010000000001");
+    assert!(abbr.confidence.unwrap() <= 0.85);
     assert_eq!(abbr.detail.text(), "3층");
 
-    // 지역 오타 + 건물명 부분 일치 동시 복원.
+    // 지역 오타 + 건물명 부분 일치 동시 복원(모호 후보).
     let both = db.search("가상특별시 가상규 정부청사");
-    assert_eq!(both.status, Status::Confirmed, "{both:?}");
-    assert_eq!(both.best().unwrap().mgmt_no(), "1199080100100010000000001");
+    assert_eq!(both.status, Status::Ambiguous, "{both:?}");
+    assert_eq!(both.total, 1);
+    assert_eq!(both.candidates[0].mgmt_no(), "1199080100100010000000001");
+    assert!(both.confidence.unwrap() <= 0.85);
 
     // 동이 적혀 있으면 2글자 부분 일치도 허용하며, 여럿이면 모호로 돌려준다.
     let multi = db.search("가상구 새빛동 주공");
     assert_eq!(multi.status, Status::Ambiguous, "{multi:?}");
     assert_eq!(multi.total, 2);
+    assert!(multi.confidence.unwrap() <= 0.85);
 
-    // 다른 지역에 정확히 같은 이름(`별빛타워`)이 있어도 적은 지역의 부분 일치(`별빛타워본관`)를 찾는다.
+    // 다른 지역에 정확히 같은 이름(`별빛타워`)이 있어도 적은 지역의 부분 일치(`별빛타워본관`)를 모호 후보로 찾는다.
     let cross = db.search("가상구 별빛타워");
-    assert_eq!(cross.status, Status::Confirmed, "{cross:?}");
-    assert_eq!(cross.best().unwrap().mgmt_no(), "1199080100100040000000001");
+    assert_eq!(cross.status, Status::Ambiguous, "{cross:?}");
+    assert_eq!(cross.total, 1);
+    assert_eq!(cross.candidates[0].mgmt_no(), "1199080100100040000000001");
+    assert!(cross.confidence.unwrap() <= 0.85);
 
     // 지역이 없거나 동 없이 2글자뿐이면 찾지 않는다.
     assert_eq!(db.search("정부청사").status, Status::NotFound);
@@ -3283,12 +3415,15 @@ fn non_address_noise_and_masked_inputs_are_handled_safely() {
     )
     .unwrap();
 
-    // 대괄호 태그, 우편번호 접두, 라벨, 전화번호, 배송 메모를 정리하고 상세주소(`3층`)만 남긴다.
+    // 대괄호 태그, 전체 대괄호 감싸기, 우편번호 접두, 라벨, 전화번호, 배송 메모(현관 비밀번호 포함)를 정리하고
+    // 상세주소(`3층`)만 남긴다.
     for input in [
         "[09981]가상특별시 가상구 가상대로 209 3층",
+        "[가상특별시 가상구 가상대로 209 3층]",
         "[배송지] 우)09981 가상특별시 가상구 가상대로 209, 3층 / TEL 02-1234-5678 / 택배함 보관",
         "주소:가상특별시 가상구 가상대로 209 3층 010-1234-5678 문앞에 놔주세요",
         "09981 가상특별시 가상구 가상대로 209 3층 1588-0000 부재시 경비실",
+        "가상특별시 가상구 가상대로 209 3층 공동현관 비밀번호 #1234*",
     ] {
         let res = db.search(input);
         assert_eq!(res.status, Status::Confirmed, "{input}: {res:?}");

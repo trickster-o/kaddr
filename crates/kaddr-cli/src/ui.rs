@@ -41,12 +41,18 @@ struct AppState {
     from_cache: bool,
     load_ms: u64,
     is_sample: bool,
+    allowed_host: String,
 }
 
 /// 로컬 HTTP 서버를 띄우고 요청을 처리한다.
 pub fn serve(db: AddressDb, config: UiConfig) -> Result<()> {
     let stats = db.stats();
     let is_sample = stats.road_addresses <= 50;
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&bind_addr)
+        .with_context(|| format!("로컬 서버를 열지 못했습니다: {bind_addr}"))?;
+    let local_addr = listener.local_addr()?;
+    let url = display_url(local_addr);
     let state = Arc::new(AppState {
         db,
         stats,
@@ -54,13 +60,8 @@ pub fn serve(db: AddressDb, config: UiConfig) -> Result<()> {
         from_cache: config.from_cache,
         load_ms: config.load_ms,
         is_sample,
+        allowed_host: config.host,
     });
-
-    let bind_addr = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .with_context(|| format!("로컬 서버를 열지 못했습니다: {bind_addr}"))?;
-    let local_addr = listener.local_addr()?;
-    let url = display_url(local_addr);
 
     eprintln!("kaddr GUI 실행 중: {url}");
     eprintln!(
@@ -96,7 +97,9 @@ fn serve_listener(listener: TcpListener, state: Arc<AppState>) -> Result<()> {
                         Err(_) => break,
                     }
                 };
-                let _ = handle_connection(stream, &state);
+                run_guarded(|| {
+                    let _ = handle_connection(stream, &state);
+                });
             }
         });
     }
@@ -178,16 +181,22 @@ impl Response {
     }
 }
 
+/// 워커 스레드가 요청 처리 중 패닉으로 죽지 않도록 경계에서 막는다.
+fn run_guarded(f: impl FnOnce() + std::panic::UnwindSafe) -> bool {
+    std::panic::catch_unwind(f).is_ok()
+}
+
 fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    let response = match read_request(&mut stream) {
+    let response = match read_request(&mut stream, &state.allowed_host) {
         Ok(Some(req)) => dispatch(&req, state),
         Ok(None) => return Ok(()),
         Err(ReadError::TooLarge) => {
             Response::error(413, "Payload Too Large", "요청 크기가 16MB를 넘습니다")
         }
+        Err(ReadError::Forbidden(msg)) => Response::error(403, "Forbidden", msg),
         Err(ReadError::BadRequest(msg)) => Response::error(400, "Bad Request", msg),
         Err(ReadError::Io(err)) => return Err(err),
     };
@@ -197,6 +206,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
 
 enum ReadError {
     TooLarge,
+    Forbidden(&'static str),
     BadRequest(&'static str),
     Io(io::Error),
 }
@@ -207,15 +217,46 @@ impl From<io::Error> for ReadError {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> std::result::Result<Option<Request>, ReadError> {
+/// 줄바꿈 없이 무한 바이트를 보내는 요청으로 메모리가 커지지 않도록 `max_bytes` 안에서만 한 줄을 읽는다.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::result::Result<usize, ReadError> {
+    buf.clear();
+    let limit = (max_bytes + 1) as u64;
+    let n = reader.by_ref().take(limit).read_line(buf)?;
+    if n > max_bytes {
+        return Err(ReadError::BadRequest("HTTP 헤더가 너무 큽니다"));
+    }
+    Ok(n)
+}
+
+/// DNS 리바인딩 방지: 로컬 루프백(`localhost`, `127.0.0.1`, `[::1]`) 또는 바인딩된 호스트만 허용한다.
+fn is_allowed_host(host_header: &str, allowed_host: &str) -> bool {
+    if allowed_host == "0.0.0.0" || allowed_host == "::" {
+        return true;
+    }
+    let host_only = if let Some(rest) = host_header.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_header.split(':').next().unwrap_or("")
+    };
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "::1"
+        || host_only.eq_ignore_ascii_case(allowed_host)
+}
+
+fn read_request(
+    stream: &mut TcpStream,
+    allowed_host: &str,
+) -> std::result::Result<Option<Request>, ReadError> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
+    let n = read_bounded_line(&mut reader, &mut request_line, MAX_HEADER_BYTES)?;
     if n == 0 {
         return Ok(None);
-    }
-    if request_line.len() > MAX_HEADER_BYTES {
-        return Err(ReadError::BadRequest("요청 줄이 너무 깁니다"));
     }
 
     let mut parts = request_line.split_whitespace();
@@ -232,25 +273,29 @@ fn read_request(stream: &mut TcpStream) -> std::result::Result<Option<Request>, 
     };
 
     let mut content_length: usize = 0;
-    let mut total_header_bytes = request_line.len();
+    let mut total_header_bytes = n;
     let mut expect_continue = false;
+    let mut host_header: Option<String> = None;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            return Err(ReadError::BadRequest("HTTP 헤더가 너무 큽니다"));
+        }
+        let read = read_bounded_line(&mut reader, &mut line, remaining)?;
         if read == 0 {
             break;
         }
         total_header_bytes += read;
-        if total_header_bytes > MAX_HEADER_BYTES {
-            return Err(ReadError::BadRequest("HTTP 헤더가 너무 큽니다"));
-        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
             let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
+            if name.eq_ignore_ascii_case("host") {
+                host_header = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("content-length") {
                 content_length = value
                     .parse::<usize>()
                     .map_err(|_| ReadError::BadRequest("Content-Length 값이 잘못되었습니다"))?;
@@ -262,6 +307,12 @@ fn read_request(stream: &mut TcpStream) -> std::result::Result<Option<Request>, 
             {
                 expect_continue = true;
             }
+        }
+    }
+
+    if let Some(host) = host_header.as_deref() {
+        if !is_allowed_host(host, allowed_host) {
+            return Err(ReadError::Forbidden("허용되지 않은 Host 헤더입니다"));
         }
     }
 
@@ -428,18 +479,19 @@ fn api_decode(body: &[u8], query: &str) -> Response {
     let mut preview: Vec<Vec<String>> = Vec::new();
     let mut max_cols = 0usize;
 
-    for row_cells in parse_table_rows(&text, mode) {
+    visit_table_rows(&text, mode, |row_cells| {
         if row_cells.iter().all(|c| c.trim().is_empty()) {
-            continue;
+            return true;
         }
         total_rows += 1;
         if row_cells.len() > max_cols {
             max_cols = row_cells.len();
         }
         if preview.len() < 8 {
-            preview.push(row_cells);
+            preview.push(row_cells.iter().map(|s| (*s).to_owned()).collect());
         }
-    }
+        true
+    });
 
     let mut out = Vec::with_capacity(1024);
     let _ = out.write_all(b"{\"encoding\":");
@@ -494,24 +546,24 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut truncated = false;
     let mut skipped_header = false;
 
-    for cells in parse_table_rows(&text, mode) {
+    visit_table_rows(&text, mode, |cells| {
         if cells.iter().all(|c| c.trim().is_empty()) {
-            continue;
+            return true;
         }
         if has_header && !skipped_header {
             skipped_header = true;
-            continue;
+            return true;
         }
         if total >= MAX_BATCH_ROWS {
             truncated = true;
-            break;
+            return false;
         }
         let input = cells
             .get(col)
             .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
             .unwrap_or("");
         if input.is_empty() {
-            continue;
+            return true;
         }
 
         let result = state.db.search(input);
@@ -531,7 +583,8 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         }
         let _ = write_rich_result_json(&mut rows_json, input, &result, &[], None);
         total += 1;
-    }
+        true
+    });
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut out = Vec::with_capacity(rows_json.len() + 256);
@@ -720,79 +773,100 @@ fn guess_delim_mode(text: &str) -> DelimMode {
     DelimMode::Lines
 }
 
-fn parse_table_rows(text: &str, mode: DelimMode) -> Vec<Vec<String>> {
+/// 전체 행 벡터를 메모리에 복제하지 않고 행 단위로 스트리밍 방문한다.
+/// 콜백이 `false`를 돌려주면 즉시 순회를 멈춘다.
+fn visit_table_rows(text: &str, mode: DelimMode, mut on_row: impl FnMut(&[&str]) -> bool) {
     match mode {
-        DelimMode::Lines => text
-            .lines()
-            .map(|line| {
-                vec![
+        DelimMode::Lines => {
+            for line in text.lines() {
+                let cell = line.trim_end_matches('\r').trim_start_matches('\u{feff}');
+                if !on_row(&[cell]) {
+                    break;
+                }
+            }
+        }
+        DelimMode::Tsv => {
+            let mut cells: Vec<&str> = Vec::new();
+            for line in text.lines() {
+                cells.clear();
+                cells.extend(
                     line.trim_end_matches('\r')
                         .trim_start_matches('\u{feff}')
-                        .to_string(),
-                ]
-            })
-            .collect(),
-        DelimMode::Tsv => text
-            .lines()
-            .map(|line| {
-                line.trim_end_matches('\r')
-                    .trim_start_matches('\u{feff}')
-                    .split('\t')
-                    .map(str::to_string)
-                    .collect()
-            })
-            .collect(),
-        DelimMode::Csv => parse_csv_rows(text),
-    }
-}
-
-/// RFC 4180 스타일 CSV 파서. 따옴표 안의 쉼표(`"세종대로 209, 3층"`)와 줄바꿈을 보존한다.
-fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            match c {
-                '"' => {
-                    if chars.peek() == Some(&'"') {
-                        chars.next();
-                        field.push('"');
-                    } else {
-                        in_quotes = false;
-                    }
+                        .split('\t'),
+                );
+                if !on_row(&cells) {
+                    break;
                 }
-                _ => field.push(c),
             }
-        } else {
-            match c {
-                '"' if field.is_empty() => in_quotes = true,
-                ',' => {
-                    row.push(std::mem::take(&mut field));
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
+        }
+        DelimMode::Csv => {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            let mut row: Vec<String> = Vec::new();
+            let mut field = String::new();
+            let mut in_quotes = false;
+            let mut chars = text.chars().peekable();
+
+            let flush_row =
+                |row: &mut Vec<String>, on_row: &mut dyn FnMut(&[&str]) -> bool| -> bool {
+                    let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+                    let cont = on_row(&refs);
+                    row.clear();
+                    cont
+                };
+
+            while let Some(c) = chars.next() {
+                if in_quotes {
+                    match c {
+                        '"' => {
+                            if chars.peek() == Some(&'"') {
+                                chars.next();
+                                field.push('"');
+                            } else {
+                                in_quotes = false;
+                            }
+                        }
+                        _ => field.push(c),
                     }
-                    row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut row));
+                } else {
+                    match c {
+                        '"' if field.is_empty() => in_quotes = true,
+                        ',' => {
+                            row.push(std::mem::take(&mut field));
+                        }
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                            }
+                            row.push(std::mem::take(&mut field));
+                            if !flush_row(&mut row, &mut on_row) {
+                                return;
+                            }
+                        }
+                        '\n' => {
+                            row.push(std::mem::take(&mut field));
+                            if !flush_row(&mut row, &mut on_row) {
+                                return;
+                            }
+                        }
+                        _ => field.push(c),
+                    }
                 }
-                '\n' => {
-                    row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut row));
-                }
-                _ => field.push(c),
+            }
+            if !field.is_empty() || !row.is_empty() {
+                row.push(field);
+                let _ = flush_row(&mut row, &mut on_row);
             }
         }
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
-    }
+}
+
+/// RFC 4180 스타일 CSV 파서 (단일 줄 검사·테스트용).
+fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    visit_table_rows(text, DelimMode::Csv, |cells| {
+        rows.push(cells.iter().map(|s| (*s).to_owned()).collect());
+        true
+    });
     rows
 }
 
@@ -921,6 +995,7 @@ mod tests {
             from_cache: false,
             load_ms: 1,
             is_sample: true,
+            allowed_host: "127.0.0.1".to_string(),
         }
     }
 
@@ -1090,5 +1165,54 @@ mod tests {
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
         assert!(raw.contains("\"status_key\":\"confirmed\""), "{raw}");
         assert!(raw.contains("서울특별시 가상구 가나다로 12"), "{raw}");
+    }
+
+    #[test]
+    fn http_limits_host_validation_and_worker_panic_guard() {
+        let send_raw = |payload: &[u8]| -> String {
+            let state = Arc::new(sample_state());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_connection(stream, &state);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.write_all(payload);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            handle.join().unwrap();
+            resp
+        };
+
+        // 1. 줄바꿈 없이 32KB를 넘는 요청 줄 → 400 Bad Request
+        let giant = vec![b'A'; MAX_HEADER_BYTES + 1024];
+        let r_header = send_raw(&giant);
+        assert!(
+            r_header.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_header}"
+        );
+
+        // 2. Content-Length > 16MB → 413 Payload Too Large
+        let r_body = send_raw(
+            b"POST /api/batch HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nContent-Length: 99999999\r\n\r\n",
+        );
+        assert!(
+            r_body.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{r_body}"
+        );
+
+        // 3. 외부 도메인 Host 헤더 (DNS 리바인딩) → 403 Forbidden
+        let r_host = send_raw(b"GET /api/info HTTP/1.1\r\nHost: evil.example:7878\r\n\r\n");
+        assert!(r_host.starts_with("HTTP/1.1 403 Forbidden"), "{r_host}");
+
+        // 4. 허용된 로컬 Host 헤더 → 200 OK
+        let r_ok = send_raw(b"GET /api/info HTTP/1.1\r\nHost: [::1]:7878\r\n\r\n");
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "{r_ok}");
+
+        // 5. 워커 패닉 가드가 패닉을 흡수하고 스레드를 살린다.
+        assert!(!run_guarded(|| panic!("simulated worker panic")));
+        assert!(run_guarded(|| {}));
     }
 }

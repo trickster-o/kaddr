@@ -318,16 +318,21 @@ impl AddressDb {
             if !fixes.is_empty() {
                 let mut fixed_tokens = tokens.clone();
                 let mut fixed_exp = explanation.clone();
-                for (at, fixed) in fixes {
+                let mut worst_corr = Correction::None;
+                for (at, fixed, kind) in fixes {
                     fixed_exp.push(format!(
                         "지역 오타로 보고 고쳐 읽음: {} → {fixed}",
                         tokens[at]
                     ));
                     fixed_tokens[at] = fixed;
+                    let corr = Correction::from_typo(kind);
+                    if corr > worst_corr {
+                        worst_corr = corr;
+                    }
                 }
                 let mut retry_signals = base_signals;
                 if retry_signals.correction == Correction::None {
-                    retry_signals.correction = Correction::OneJamo;
+                    retry_signals.correction = worst_corr;
                 }
                 let (retry_res, retry_key) =
                     self.search_tokens(&fixed_tokens, &references, &fixed_exp, retry_signals);
@@ -360,6 +365,10 @@ impl AddressDb {
         if let Some(road) = self.find_road_part(tokens) {
             let mut draft = self.search_by_road(&road, tokens, references, explanation, base_len);
             if draft.status() == Status::NotFound {
+                let is_no_such_number = draft
+                    .not_found
+                    .as_ref()
+                    .is_some_and(|(c, _)| *c == Code::NoSuchNumber);
                 if let Some(branch) = self.search_omitted_branch_road(
                     &road,
                     tokens,
@@ -367,10 +376,12 @@ impl AddressDb {
                     &draft.explanation[..base_len],
                 ) {
                     draft = branch;
-                } else if let Some(sub_draft) =
-                    self.search_road_sub_numbers(&road, tokens, &draft.explanation[..base_len])
-                {
-                    draft = sub_draft;
+                } else if is_no_such_number {
+                    if let Some(sub_draft) =
+                        self.search_road_sub_numbers(&road, tokens, &draft.explanation[..base_len])
+                    {
+                        draft = sub_draft;
+                    }
                 }
             }
             draft.signals.split_or_joined |= base_signals.split_or_joined;
@@ -519,7 +530,7 @@ impl AddressDb {
                     if let Some(mut draft) =
                         self.search_jibun(&jibun_tokens, references, &mut explanation)
                     {
-                        draft.signals.correction = Correction::OneJamo;
+                        draft.signals.correction = Correction::from_typo(tp.kind);
                         draft.signals.split_or_joined |= base_signals.split_or_joined;
                         draft.signals.alias_or_admin |= base_signals.alias_or_admin;
                         return draft.finish_with_key();
@@ -561,7 +572,7 @@ impl AddressDb {
                     );
                     draft.signals = SearchSignals {
                         region_depth,
-                        correction: Correction::OneJamo,
+                        correction: Correction::from_typo(tp.kind),
                         split_or_joined: base_signals.split_or_joined,
                         alias_or_admin: base_signals.alias_or_admin,
                         ..SearchSignals::default()
@@ -664,7 +675,7 @@ impl AddressDb {
     }
 
     /// 띄어 쓴 도로명에 오타나 `번길`·`길` 혼동이 있는 경우(`세종대러 23길 5`, `사직로 8번길 5`,
-    /// `중부대러 223번길54-13`) 이어 붙여 도로명 오타 후보를 찾는다.
+    /// `별빛러 12번길18-7`) 이어 붙여 도로명 오타 후보를 찾는다.
     fn spaced_typo_roads<'a, 't>(
         &'a self,
         tokens: &mut Vec<&'t str>,
@@ -688,7 +699,7 @@ impl AddressDb {
                     return Some((written, typo));
                 }
             }
-            // 2) 뒤 토큰에 건물번호까지 붙여 쓴 경우(`중부대러 223번길54-13`)
+            // 2) 뒤 토큰에 건물번호까지 붙여 쓴 경우(`별빛러 12번길18-7`)
             if at + 1 < tokens.len() {
                 if let Some(parts) = glued_typo_parts(tokens[at + 1]) {
                     if spaced_road_len(&[tokens[at], parts[0]]) == Some(2) {

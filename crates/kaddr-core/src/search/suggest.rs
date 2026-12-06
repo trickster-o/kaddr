@@ -83,7 +83,7 @@ impl AddressDb {
                 tokens.push(tok);
                 continue;
             }
-            // 뒤에 번호가 또 오면(`후석로45 6` ← `후석로45번길 6`) 도로명+가지번호 어간을 쪼개지 않는다.
+            // 뒤에 번호가 또 오면(`별빛로45 6` ← `별빛로45번길 6`) 도로명+가지번호 어간을 쪼개지 않는다.
             let next_is_num = raw.get(idx).is_some_and(|n| {
                 let (raw_num, _) = strip_beonji(n.strip_prefix('산').unwrap_or(n));
                 parse_building_number(raw_num).is_some()
@@ -108,7 +108,7 @@ impl AddressDb {
         // 지역 토큰 오타(`종로규` → `종로구`)가 있으면 먼저 고쳐 둔다.
         let region_fixes = self.fix_region_tokens(&tokens);
         if !region_fixes.is_empty() {
-            for (at, fixed) in region_fixes {
+            for (at, fixed, _) in region_fixes {
                 tokens[at] = fixed;
             }
         }
@@ -176,7 +176,7 @@ impl AddressDb {
         };
 
         // 도로명·번호가 아닌 토큰을 모아 지역 단서를 순서와 무관하게 읽는다.
-        // 이미 시군구 토큰이 나왔는데 뒤에 `<토큰> <번호>` 모양(`원주시 일산 71-18`)이 오면
+        // 이미 시군구 토큰이 나왔는데 뒤에 `<토큰> <번호>` 모양(`누리시 별빛 10-2`)이 오면
         // 그 토큰은 지역 별칭이 아니라 도로명·동 이름 어간일 가능성이 높으므로 지역 해석에서 제외한다.
         let mut saw_official_sigungu = false;
         let mut region_candidates: Vec<&'t str> = Vec::with_capacity(tokens.len());
@@ -244,7 +244,7 @@ impl AddressDb {
                 continue;
             }
             // 따로 적은 번호가 없을 때만 붙여 쓴 `테헤란152`에서 어간과 번호를 분리한다.
-            // `봉양6 36-2`처럼 뒤에 번호가 따로 있으면 `봉양6`은 도로명 어간 그대로 둔다.
+            // `별빛6 36-2`처럼 뒤에 번호가 따로 있으면 `별빛6`은 도로명 어간 그대로 둔다.
             if !has_standalone_number {
                 if let Some((stem, num)) = split_stem_and_number(tok) {
                     if stem.chars().count() >= 2 && !text_tokens.contains(&stem) {
@@ -262,8 +262,8 @@ impl AddressDb {
             if self.has_name(tok, PLACE | ADMIN) && !exact_places.contains(&tok) {
                 exact_places.push(tok);
             }
-            // 시도·시군구 자체(`동해시`, `경기도`)는 제외하고, 그 외 비지역 토큰이나
-            // 번호 바로 앞 토큰(`원주시 일산 71-18`, `동해시 중앙 210-1`)을 텍스트 단서로 보관한다.
+            // 시도·시군구 자체(`누리시`, `가상도`)는 제외하고, 그 외 비지역 토큰이나
+            // 번호 바로 앞 토큰(`누리시 별빛 10-2`, `가상시 중앙 10-1`)을 텍스트 단서로 보관한다.
             let next_is_num = tokens.get(i + 1).is_some_and(|t| is_num_tok(t));
             let is_sido_or_sigungu = self.has_name(tok, crate::index::SIDO | crate::index::SIGUNGU);
             let is_pure_region = is_sido_or_sigungu
@@ -373,8 +373,9 @@ impl AddressDb {
                 .filter(|&t| t != road && t.chars().count() >= 2)
                 .collect();
             if !bldg_clues.is_empty() && !clues.has_masked {
-                let query_joined = name_key(&bldg_clues.concat());
-                if query_joined.chars().count() >= 2 {
+                let bq = BuildingQuery::new(&bldg_clues);
+                if bq.chars.len() >= 2 {
+                    let mut cand_chars = Vec::with_capacity(32);
                     let mut scored_on_road: Vec<(f64, AddressEntry<'a>, String)> = Vec::new();
                     for entry in self.on_road(road) {
                         if has_region
@@ -386,8 +387,7 @@ impl AddressDb {
                         let mut best_sim = 0.0f64;
                         let mut matched_name = "";
                         for bname in entry.building_names() {
-                            let sim =
-                                building_similarity(&query_joined, &bldg_clues, &name_key(bname));
+                            let sim = building_similarity(&bq, &name_key(bname), &mut cand_chars);
                             if sim > best_sim {
                                 best_sim = sim;
                                 matched_name = bname;
@@ -470,7 +470,7 @@ impl AddressDb {
     }
 
     /// 전략 3: 지역 한정 유연 도로명·동리 매칭 (접미사 생략 `테헤란` → `테헤란로`,
-    /// 심한 음절/자모 오타 `봉비뢔44번길` → `비봉래44번길`, 가지도로 어간 `중부 223`).
+    /// 심한 음절/자모 오타 `빛밸12번길` → `별빛12번길`, 가지도로 어간 `별빛 12`).
     fn suggest_by_fuzzy_road_and_place<'a>(
         &'a self,
         clues: &Clues<'_>,
@@ -482,6 +482,7 @@ impl AddressDb {
         let typo = self.typo_index();
         let index = self.index();
         let mut jamo_buf = Vec::with_capacity(48);
+        let mut cand_chars = Vec::with_capacity(24);
 
         for &q in &clues.text_tokens {
             if q.chars().count() < 2 {
@@ -507,6 +508,7 @@ impl AddressDb {
                         &clues.numbers,
                         cand,
                         &mut jamo_buf,
+                        &mut cand_chars,
                     );
                     if sim >= 0.58 {
                         if let Some(prev) = top_roads.iter_mut().find(|(_, s, _)| *s == rsym) {
@@ -594,7 +596,7 @@ impl AddressDb {
                 }
             }
 
-            // B. 지역 안 동·리 어간·유사 지번 (`동해시 중앙 210-1` → `중앙동 210-1` 등)
+            // B. 지역 안 동·리 어간·유사 지번 (`가상시 중앙 10-1` → `중앙동 10-1` 등)
             if !q_has_digits {
                 let mut top_places: Vec<(f64, Sym)> = Vec::new();
                 for &area in &clues.areas {
@@ -670,23 +672,24 @@ impl AddressDb {
         if bldg_tokens.is_empty() {
             return;
         }
-        let query_key = name_key(&bldg_tokens.concat());
+        let bq = BuildingQuery::new(&bldg_tokens);
         let min_chars = if clues.region.dong.is_some() || clues.region.emd.is_some() {
             2
         } else {
             3
         };
-        if query_key.chars().count() < min_chars {
+        if bq.chars.len() < min_chars {
             return;
         }
 
         let index = self.index();
         let typo = self.typo_index();
         let mut top_keys: Vec<(f64, &str)> = Vec::new();
+        let mut cand_chars = Vec::with_capacity(32);
         for &area in &clues.areas {
             for bsym in typo.buildings_in_area(self, area) {
                 let cand_key = index.building_keys.get(bsym);
-                let sim = building_similarity(&query_key, &bldg_tokens, cand_key);
+                let sim = building_similarity(&bq, cand_key, &mut cand_chars);
                 if sim >= 0.55 && !top_keys.iter().any(|(_, k)| *k == cand_key) {
                     top_keys.push((sim, cand_key));
                 }
@@ -824,6 +827,7 @@ fn strip_road_suffix(road: &str) -> Option<&str> {
 }
 
 /// 질의 토큰 `q`와 지역 내 후보 도로명 `cand`의 유사도 (0.0..=1.0)와 매칭 방식 설명.
+#[allow(clippy::too_many_arguments)]
 fn road_similarity(
     q: &str,
     q_chars: &[char],
@@ -832,16 +836,17 @@ fn road_similarity(
     numbers: &[(u32, u32)],
     cand: &str,
     jamo_buf: &mut Vec<u32>,
+    cand_chars: &mut Vec<char>,
 ) -> (f64, &'static str) {
     // 1. 도로명 접미사 생략 정확 일치 (`테헤란` → `테헤란로`, `중앙` → `중앙로`)
     if strip_road_suffix(cand) == Some(q) {
         return (0.96, "도로명 어간 일치");
     }
 
-    // 2. 앞부분 일치 (`중부` → `중부대로` / `중부대로223번길`)
+    // 2. 앞부분 일치 (`별빛` → `별빛대로` / `별빛대로12번길`)
     if !q_has_digits && cand.starts_with(q) {
         let ratio = (q.len() as f64) / (cand.len() as f64);
-        // 입력에 다른 숫자가 있고 후보 가지도로명에 그 숫자가 들어 있으면 강한 일치 (`중부 223 54-13`)
+        // 입력에 다른 숫자가 있고 후보 가지도로명에 그 숫자가 들어 있으면 강한 일치 (`별빛 12 18-7`)
         let branch_hit = numbers.len() >= 2
             && numbers
                 .iter()
@@ -852,7 +857,7 @@ fn road_similarity(
         return (0.72 + 0.20 * ratio, "도로명 앞부분 일치");
     }
 
-    // 숫자가 들어간 입력(`봉비뢔44번길`)은 숫자 열이 같아야 같은 가지도로로 본다.
+    // 숫자가 들어간 입력(`빛밸12번길`)은 숫자 열이 같아야 같은 가지도로로 본다.
     if q_has_digits && !digits_match(q, cand) {
         return (0.0, "");
     }
@@ -864,9 +869,10 @@ fn road_similarity(
     let jamo_sim = jamo_edit_distance_within(q_jamo, jamo_buf, jamo_limit)
         .map_or(0.0, |d| 1.0 - (d as f64) / (max_len as f64));
 
-    // 4. 한글 음절 단위 가중 OSA 거리 (인접 음절 자리 바꿈 + 모음 오타 결합 `봉비뢔44번길` → `비봉래44번길`)
-    let cand_chars: Vec<char> = cand.chars().collect();
-    let syl_sim = weighted_syllable_similarity(q_chars, &cand_chars);
+    // 4. 한글 음절 단위 가중 OSA 거리 (인접 음절 자리 바꿈 + 모음 오타 결합 `빛밸12번길` → `별빛12번길`)
+    cand_chars.clear();
+    cand_chars.extend(cand.chars());
+    let syl_sim = weighted_syllable_similarity(q_chars, cand_chars);
 
     let best = jamo_sim.max(syl_sim);
     if best > 0.0 {
@@ -949,49 +955,80 @@ fn place_similarity(q: &str, q_jamo: &[u32], cand: &str, jamo_buf: &mut Vec<u32>
         .map_or(0.0, |d| 1.0 - (d as f64) / (max_len as f64))
 }
 
-/// 건물명 유사도 (0.0..=1.0): 정확/포함/다중 토큰 순서 포함/공통 부분문자열/2-gram 겹침.
-fn building_similarity(query_key: &str, query_tokens: &[&str], cand_key: &str) -> f64 {
-    if query_key.is_empty() || cand_key.is_empty() {
+/// 반복 비교 전에 미리 정규화해 둔 건물명 질의 (내부 루프에서 힙 할당을 없앤다).
+struct BuildingQuery {
+    key: String,
+    token_keys: Vec<String>,
+    chars: Vec<char>,
+}
+
+impl BuildingQuery {
+    fn new(tokens: &[&str]) -> Self {
+        let key = name_key(&tokens.concat());
+        let token_keys = tokens
+            .iter()
+            .map(|t| name_key(t))
+            .filter(|k| k.chars().count() >= 2)
+            .collect();
+        let chars = key.chars().collect();
+        Self {
+            key,
+            token_keys,
+            chars,
+        }
+    }
+}
+
+/// 건물명 유사도 (0.0..=1.0): 정확/포함/다중 토큰 순서 포함/2-gram 겹침.
+fn building_similarity(q: &BuildingQuery, cand_key: &str, cand_chars: &mut Vec<char>) -> f64 {
+    if q.key.is_empty() || cand_key.is_empty() {
         return 0.0;
     }
-    if query_key == cand_key {
+    if q.key == cand_key {
         return 1.0;
     }
-    if cand_key.contains(query_key) {
-        let ratio = (query_key.len() as f64) / (cand_key.len() as f64);
+    if cand_key.contains(q.key.as_str()) {
+        let ratio = (q.key.len() as f64) / (cand_key.len() as f64);
         return 0.72 + 0.24 * ratio;
     }
-    if query_key.contains(cand_key) && cand_key.chars().count() >= 3 {
-        let ratio = (cand_key.len() as f64) / (query_key.len() as f64);
+    if q.key.contains(cand_key) && cand_key.chars().count() >= 3 {
+        let ratio = (cand_key.len() as f64) / (q.key.len() as f64);
         return 0.65 + 0.25 * ratio;
     }
-    // 여러 토큰 순서 포함
-    if query_tokens.len() >= 2 {
+    if q.token_keys.len() >= 2 {
         let mut matched = 0usize;
-        for &tok in query_tokens {
-            let tk = name_key(tok);
-            if tk.chars().count() >= 2 && cand_key.contains(&tk) {
+        for tk in &q.token_keys {
+            if cand_key.contains(tk.as_str()) {
                 matched += 1;
             }
         }
         if matched > 0 {
-            return 0.50 + 0.35 * (matched as f64 / query_tokens.len() as f64);
+            return 0.50 + 0.35 * (matched as f64 / q.token_keys.len() as f64);
         }
     }
-    // 한글 음절 2-gram Dice 유사도 (`오렌지존세차장옆오렌지` ↔ `오렌지존세차장` 등)
-    let qc: Vec<char> = query_key.chars().collect();
-    let cc: Vec<char> = cand_key.chars().collect();
-    if qc.len() >= 3 && cc.len() >= 3 {
-        let mut hits = 0usize;
-        for w in qc.windows(2) {
-            if cc.windows(2).any(|cw| cw == w) {
-                hits += 1;
+    // 한글 음절 2-gram Dice 유사도 (`새빛세차장옆새빛` ↔ `새빛세차장` 등)
+    if q.chars.len() >= 3 {
+        cand_chars.clear();
+        cand_chars.extend(cand_key.chars());
+        let cc = cand_chars.as_slice();
+        if cc.len() >= 3 {
+            // 길이 차이가 너무 크면 Dice ≥ 0.45가 불가능하므로 일찍 건너뛴다.
+            let max_overlap = (q.chars.len() - 1).min(cc.len() - 1);
+            let denom = q.chars.len() - 1 + cc.len() - 1;
+            if (2 * max_overlap) * 100 < denom * 45 {
+                return 0.0;
             }
-        }
-        if hits > 0 {
-            let dice = (2.0 * hits as f64) / ((qc.len() - 1 + cc.len() - 1) as f64);
-            if dice >= 0.45 {
-                return dice;
+            let mut hits = 0usize;
+            for w in q.chars.windows(2) {
+                if cc.windows(2).any(|cw| cw == w) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                let dice = (2.0 * hits as f64) / (denom as f64);
+                if dice >= 0.45 {
+                    return dice;
+                }
             }
         }
     }

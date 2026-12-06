@@ -183,7 +183,8 @@ pub fn sigungu_alias_areas(name: &str) -> &'static [Area<'static>] {
         "여주군" => const { &[Area::part(GYEONGGI, &["여주시"])] },
         "당진군" => const { &[Area::part(CHUNGNAM, &["당진시"])] },
 
-        // 널리 쓰는 구 접두 약칭·관용 지명 (법정동·시군구명과 겹치지 않는 이름만)
+        // 널리 쓰는 구 접두 약칭·관용 지명 (공식 시도·시군구·법정동명과 그대로 겹치지 않는 이름만.
+        // 이미 다른 시도·시군구가 적혀 있으면 동·면 줄임(`울산 동구 일산` 등)과 충돌하므로 무시한다.)
         "일산" => {
             const {
                 &[Area::part(

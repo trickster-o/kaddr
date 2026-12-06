@@ -9,8 +9,8 @@
 //! 3. 세 글자 이상 도로명의 한 글자에서 자모 둘이 다름 (`세전대로` → `세종대로`, 시군구 이상 지역 필요)
 //! 4. 시군구(또는 단층제 시도·동)가 적혀 있을 때 그 지역 도로명 안에서:
 //!    - 인접 음절 자리 바꿈 (`종세대로` → `세종대로`)
-//!    - 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `중부대로223번` → `중부대로223번길`)
-//!    - 자모 열 Damerau-Levenshtein 거리 1–2 (`테헤라노` → `테헤란로`, `중부대ㄹ` → `중부대로`, `세조애로` → `세종대로`)
+//!    - 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `별빛로12번` → `별빛로12번길`)
+//!    - 자모 열 Damerau-Levenshtein 거리 1–2 (`테헤라노` → `테헤란로`, `별빛ㄹ` → `별빛로`, `세조애로` → `세종대로`)
 //!
 //! 숫자·영문은 고치지 않는다(`1길`과 `11길`은 다른 도로다). 적은 지역에 그 건물번호가 있는 도로명만 후보로
 //! 남긴다. 법정동·법정리·행정동 이름과도 그만큼 가깝고 그 이름으로 읽은 지번이 적은 지역에 있으면
@@ -39,9 +39,9 @@ pub(super) enum TypoKind {
     TwoJamo,
     /// 인접한 두 한글 음절의 자리 바꿈 (`종세대로` → `세종대로`)
     SyllableSwap,
-    /// 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `중부대로223번` → `중부대로223번길`)
+    /// 끝 글자 `로`·`길` 생략 (`세종대` → `세종대로`, `별빛로12번` → `별빛로12번길`)
     SuffixOmitted,
-    /// 자모 열 편집 거리 1–2 (`테헤라노` → `테헤란로`, `중부대ㄹ` → `중부대로`)
+    /// 자모 열 편집 거리 1–2 (`테헤라노` → `테헤란로`, `별빛ㄹ` → `별빛로`)
     JamoSequence,
 }
 
@@ -78,6 +78,7 @@ pub(super) struct TypoRoads<'a> {
 pub(super) struct TypoPlaces<'a> {
     pub at: usize,
     pub places: Vec<&'a str>,
+    pub kind: TypoKind,
 }
 
 impl AddressDb {
@@ -224,7 +225,11 @@ impl AddressDb {
             let mut tier1 = self.similar_places_in_areas(written, &wj, &areas, 1, false);
             tier1.retain(|&place| self.matches_jibun(place, tokens, at, references));
             if !tier1.is_empty() {
-                return Some(TypoPlaces { at, places: tier1 });
+                return Some(TypoPlaces {
+                    at,
+                    places: tier1,
+                    kind: TypoKind::OneJamo,
+                });
             }
             // 2단계: 음절 자리 바꿈 또는 자모 열 거리 2 (자모 6개 이상).
             if wj.len() >= 6 {
@@ -234,15 +239,22 @@ impl AddressDb {
                 let mut tier2 = self.similar_places_in_areas(written, &wj, &areas, 2, true);
                 tier2.retain(|&place| self.matches_jibun(place, tokens, at, references));
                 if !tier2.is_empty() {
-                    return Some(TypoPlaces { at, places: tier2 });
+                    return Some(TypoPlaces {
+                        at,
+                        places: tier2,
+                        kind: TypoKind::TwoJamo,
+                    });
                 }
             }
         }
         None
     }
 
-    /// 숫자 토큰 앞의 모르는 지역 토큰(시도·시군구)을 고친다. 유일하게 맞는 이름만 바꾼다.
-    pub(super) fn fix_region_tokens<'a>(&'a self, tokens: &[&str]) -> Vec<(usize, &'a str)> {
+    /// 숫자 토큰 앞의 모르는 지역 토큰(시도·시군구)을 고친다. 유일하게 맞는 이름과 교정 방식을 돌려준다.
+    pub(super) fn fix_region_tokens<'a>(
+        &'a self,
+        tokens: &[&str],
+    ) -> Vec<(usize, &'a str, TypoKind)> {
         let stop = tokens
             .iter()
             .position(|t| is_number(t) || parse_jibun_list(t).is_some())
@@ -265,25 +277,25 @@ impl AddressDb {
             if token.chars().count() < 3 || wj.len() < 6 {
                 continue;
             }
-            if let Some(fixed) = self.match_sido_typo(token, &wj) {
-                fixes.push((at, fixed));
+            if let Some((fixed, kind)) = self.match_sido_typo(token, &wj) {
+                fixes.push((at, fixed, kind));
                 continue;
             }
             let prev = at.checked_sub(1).map(|p| {
                 fixes
                     .iter()
                     .rev()
-                    .find(|&&(i, _)| i == p)
-                    .map_or(tokens[p], |&(_, s)| s)
+                    .find(|&&(i, _, _)| i == p)
+                    .map_or(tokens[p], |&(_, s, _)| s)
             });
             if let Some(fixed) = self.match_sigungu_typo(token, &wj, prev) {
-                fixes.push((at, fixed));
+                fixes.push((at, fixed, TypoKind::OneJamo));
             }
         }
         fixes
     }
 
-    fn match_sido_typo<'a>(&'a self, token: &str, wj: &[u32]) -> Option<&'a str> {
+    fn match_sido_typo<'a>(&'a self, token: &str, wj: &[u32]) -> Option<(&'a str, TypoKind)> {
         let typo = self.typo_index();
         let mut exact1 = Vec::new();
         let mut near2 = Vec::new();
@@ -301,9 +313,9 @@ impl AddressDb {
             }
         }
         match exact1.as_slice() {
-            [only] => Some(only),
+            [only] => Some((only, TypoKind::OneJamo)),
             [] => match near2.as_slice() {
-                [only] => Some(only),
+                [only] => Some((only, TypoKind::TwoJamo)),
                 _ => None,
             },
             _ => None,
@@ -422,7 +434,7 @@ impl AddressDb {
                 }
             }
         }
-        // 끝 글자 `로`·`길` 생략 (`중부대로223번` → `중부대로223번길`, `세종대` → `세종대로`)
+        // 끝 글자 `로`·`길` 생략 (`별빛로12번` → `별빛로12번길`, `세종대` → `세종대로`)
         for suffix_cand in omitted_suffix_candidates(written) {
             if let Some(sym) = self.names.lookup(&suffix_cand) {
                 let kinds = self.index().kinds_of(sym);
@@ -760,7 +772,7 @@ fn adjacent_hangul_swaps(s: &str) -> Vec<String> {
     out
 }
 
-/// 끝 글자 `로`·`길`이 빠진 도로명 후보 (`중부대로223번` → `중부대로223번길`, `세종대` → `세종대로`).
+/// 끝 글자 `로`·`길`이 빠진 도로명 후보 (`별빛로12번` → `별빛로12번길`, `세종대` → `세종대로`).
 fn omitted_suffix_candidates(written: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(head) = written.strip_suffix('번') {
@@ -1097,7 +1109,7 @@ mod tests {
         assert_eq!(dist("테헤라노", "테헤란로"), Some(1));
         assert_eq!(dist("주앙로", "중앙로"), Some(1));
         assert_eq!(dist("세조애로", "세종대로"), Some(1));
-        assert_eq!(dist("중부대ㄹ", "중부대로"), Some(1));
+        assert_eq!(dist("별빛ㄹ", "별빛로"), Some(1));
         assert_eq!(dist("호곡로", "화곡로"), Some(1));
         assert_eq!(dist("세종대", "세종대로"), Some(2));
         assert_eq!(dist("팔달규", "팔달구"), Some(1));
