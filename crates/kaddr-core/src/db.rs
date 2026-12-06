@@ -140,6 +140,9 @@ pub struct AddressDb {
     pub(crate) jibuns: Vec<JibunRec>,
     pub(crate) jibun_places: Vec<JibunPlace>,
     pub(crate) jibun_place_ids: HashMap<JibunPlace, u32>,
+    /// 지번 장소별 법정동코드(10자리 숫자). `jibun_places`와 같은 순서다.
+    /// 0이면 알 수 없다(코드가 비었거나, 같은 장소에 서로 다른 코드가 들어왔거나, 코드가 없는 옛 캐시).
+    pub(crate) jibun_place_codes: Vec<u64>,
     pub(crate) extra_mgmt: Vec<u128>,
     pub(crate) extras: Vec<ExtraRec>,
     /// 건축물대장 건물명이 비어 있지 않고 시군구 건물명과 다른 부가정보의 (행 번호, 건축물대장 건물명).
@@ -271,16 +274,47 @@ impl<'a> AddressEntry<'a> {
         format!("{:02}", self.addr().road_key % 100)
     }
 
-    /// 10자리 법정동코드 (관리번호 앞 10자리). 형식이 짧으면 빈 문자열.
+    /// 10자리 법정동코드 (대표지번의 법정동코드). 알 수 없으면 빈 문자열.
+    ///
+    /// 관리번호 앞 10자리는 건물을 처음 등록할 때의 코드라서 행정구역 개편 뒤에는 현재 코드와 다를 수 있다.
     pub fn legal_dong_code(&self) -> String {
-        let mgmt = self.mgmt_no();
-        mgmt.get(..10).unwrap_or("").to_owned()
+        self.parcel()
+            .map(|(code, _)| format!("{code:010}"))
+            .unwrap_or_default()
     }
 
-    /// 19자리 필지 고유번호 PNU (관리번호 앞 19자리: 법정동코드 10 + 대지/산 1 + 본번 4 + 부번 4).
+    /// 19자리 필지고유번호 PNU: 대표지번의 법정동코드 10 + 필지구분 1(`1` 일반, `2` 산) + 본번 4 + 부번 4.
+    /// 법정동코드를 알 수 없거나 번지가 네 자리를 넘으면 빈 문자열.
+    ///
+    /// 관리번호 앞 19자리는 건물을 처음 등록할 때의 코드·지번이라서 분할·합병이나 행정구역 개편 뒤에는
+    /// 현재 대표지번과 다를 수 있다.
     pub fn pnu(&self) -> String {
-        let mgmt = self.mgmt_no();
-        mgmt.get(..19).unwrap_or("").to_owned()
+        let Some((code, rec)) = self.parcel() else {
+            return String::new();
+        };
+        if rec.main_no > 9999 || rec.sub_no > 9999 {
+            return String::new();
+        }
+        let kind = if rec.is_mountain { 2 } else { 1 };
+        format!("{code:010}{kind}{:04}{:04}", rec.main_no, rec.sub_no)
+    }
+
+    /// 대표지번(없으면 첫 번째 지번)과 그 법정동코드. 코드를 알 수 없으면 `None`.
+    fn parcel(&self) -> Option<(u64, &'a JibunRec)> {
+        let db = self.db;
+        let rows = db.index().jibuns_of(self.i);
+        let j = rows
+            .iter()
+            .copied()
+            .find(|&j| db.jibuns[j as usize].is_representative)
+            .or_else(|| rows.first().copied())?;
+        let rec = &db.jibuns[j as usize];
+        let code = db
+            .jibun_place_codes
+            .get(rec.place as usize)
+            .copied()
+            .filter(|&c| c != 0)?;
+        Some((code, rec))
     }
 
     /// 로마자 도로명. 비어 있으면 빈 문자열.
@@ -605,11 +639,24 @@ impl AddressDb {
                     legal_emd: self.names.intern(r.legal_emd),
                     legal_ri: self.names.intern(r.legal_ri),
                 };
-                let next = to_u32(self.jibun_places.len());
-                let place = *self.jibun_place_ids.entry(place).or_insert_with(|| {
-                    self.jibun_places.push(place);
-                    next
-                });
+                let code = legal_code_key(r.legal_dong_code);
+                let place = match self.jibun_place_ids.get(&place) {
+                    Some(&id) => {
+                        // 같은 장소에 다른 코드가 들어오면 어느 쪽도 고르지 않고 알 수 없음으로 둔다.
+                        let known = &mut self.jibun_place_codes[id as usize];
+                        if *known != code {
+                            *known = 0;
+                        }
+                        id
+                    }
+                    None => {
+                        let id = to_u32(self.jibun_places.len());
+                        self.jibun_places.push(place);
+                        self.jibun_place_codes.push(code);
+                        self.jibun_place_ids.insert(place, id);
+                        id
+                    }
+                };
                 self.jibun_mgmt.push(mgmt);
                 self.jibuns.push(JibunRec {
                     place,
@@ -651,6 +698,7 @@ impl AddressDb {
         self.jibun_mgmt.shrink_to_fit();
         self.jibuns.shrink_to_fit();
         self.jibun_places.shrink_to_fit();
+        self.jibun_place_codes.shrink_to_fit();
         self.extra_mgmt.shrink_to_fit();
         self.extras.shrink_to_fit();
         self.registry_names.shrink_to_fit();
@@ -796,6 +844,14 @@ pub(crate) fn mgmt_key(mgmt_no: &str) -> Option<u128> {
     }
     let value: u128 = mgmt_no.parse().ok()?;
     Some((value << 6) | mgmt_no.len() as u128)
+}
+
+/// 10자리 법정동코드를 숫자로 바꾼다. 형식이 맞지 않으면 0(알 수 없음).
+pub(crate) fn legal_code_key(code: &str) -> u64 {
+    if code.len() != 10 || !all_digits(code) {
+        return 0;
+    }
+    code.parse().unwrap_or(0)
 }
 
 /// [`mgmt_key`]의 반대.

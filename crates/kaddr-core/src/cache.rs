@@ -20,7 +20,7 @@ use crate::pool::{EMPTY, StrPool, Sym};
 
 const MAGIC: &[u8; 8] = b"KADDRIDX";
 const FOOTER: &[u8; 8] = b"KADDREND";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const BUF_CAP: usize = 4 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +59,7 @@ impl AddressDb {
             w.write_u128_slice(&self.jibun_mgmt)?;
             w.write_jibuns(&self.jibuns)?;
             w.write_jibun_places(&self.jibun_places)?;
+            w.write_u64_slice(&self.jibun_place_codes)?;
             w.write_u128_slice(&self.extra_mgmt)?;
             w.write_extras(&self.extras)?;
             w.write_u32_pair_slice(&self.registry_names)?;
@@ -123,7 +124,7 @@ impl AddressDb {
             return Err(r.corrupt("kaddr 캐시 파일 형식이 아닙니다"));
         }
         let version = r.read_u32()?;
-        if version != 1 && version != VERSION {
+        if !(1..=VERSION).contains(&version) {
             return Err(r.corrupt(format!(
                 "지원하지 않는 캐시 버전입니다 (파일: v{version}, 지원: v1~v{VERSION}). 캐시를 다시 생성해 주세요"
             )));
@@ -159,6 +160,19 @@ impl AddressDb {
         if jibuns.iter().any(|j| j.place as usize >= n_places) {
             return Err(r.corrupt("지번 장소 인덱스가 범위를 벗어났습니다"));
         }
+        // v1·v2 캐시에는 법정동코드가 없다. 알 수 없음(0)으로 두고 캐시를 다시 만들면 채워진다.
+        let jibun_place_codes = if version >= 3 {
+            let codes = r.read_u64_vec()?;
+            if codes.len() != n_places {
+                return Err(r.corrupt("지번 장소 법정동코드 수가 일치하지 않습니다"));
+            }
+            if codes.iter().any(|&c| c >= 10_000_000_000) {
+                return Err(r.corrupt("법정동코드가 10자리를 넘습니다"));
+            }
+            codes
+        } else {
+            vec![0; n_places]
+        };
         let mut jibun_place_ids = HashMap::with_capacity(n_places);
         for (idx, &place) in jibun_places.iter().enumerate() {
             jibun_place_ids.insert(place, idx as u32);
@@ -290,6 +304,7 @@ impl AddressDb {
             jibuns,
             jibun_places,
             jibun_place_ids,
+            jibun_place_codes,
             extra_mgmt,
             extras,
             registry_names,
@@ -441,6 +456,10 @@ impl<'p, W: Write> Writer<'p, W> {
 
     fn write_u32_slice(&mut self, items: &[u32]) -> Result<()> {
         self.write_chunked(items, 4, |&v, buf| buf.extend_from_slice(&v.to_le_bytes()))
+    }
+
+    fn write_u64_slice(&mut self, items: &[u64]) -> Result<()> {
+        self.write_chunked(items, 8, |&v, buf| buf.extend_from_slice(&v.to_le_bytes()))
     }
 
     fn write_u128_slice(&mut self, items: &[u128]) -> Result<()> {
@@ -630,6 +649,10 @@ impl<'p> Reader<'p> {
 
     fn read_u32_vec(&mut self) -> Result<Vec<u32>> {
         self.read_chunked(4, |b| Some(u32::from_le_bytes(b.try_into().ok()?)))
+    }
+
+    fn read_u64_vec(&mut self) -> Result<Vec<u64>> {
+        self.read_chunked(8, |b| Some(u64::from_le_bytes(b.try_into().ok()?)))
     }
 
     fn read_u128_vec(&mut self) -> Result<Vec<u128>> {
@@ -864,7 +887,16 @@ mod tests {
             assert_eq!(a.explanation, b.explanation, "{query}");
             assert_eq!(a.reason, b.reason, "{query}");
             assert_eq!(a.detail, b.detail, "{query}");
+            let codes = |r: &crate::MatchResult<'_>| {
+                r.best()
+                    .map(|e| (e.legal_dong_code(), e.pnu(), e.english_road_address()))
+            };
+            assert_eq!(codes(&a), codes(&b), "{query}");
         }
+        let res = loaded.search("서울특별시 가상구 가나다로 15-3");
+        let entry = res.best().unwrap();
+        assert_eq!(entry.legal_dong_code().len(), 10);
+        assert_eq!(entry.pnu().len(), 19);
     }
 
     #[test]

@@ -286,6 +286,35 @@ fn is_allowed_host(host_header: &str, allowed_host: &str) -> bool {
     ip.is_loopback() || is_unspecified_host(allowed_host)
 }
 
+/// 읽기 전용 메서드인지. 그 밖의 메서드는 같은 출처에서 보낸 요청만 받는다.
+fn is_safe_method(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+}
+
+/// CSRF 방지: 브라우저가 보낸 변경 요청은 이 서버가 내려준 페이지(같은 출처)에서 온 것만 허용한다.
+///
+/// 다른 웹사이트도 `text/plain` 본문의 POST는 사전 확인 없이 보낼 수 있으므로, 브라우저가 붙이는
+/// `Origin`이 요청의 `Host`와 같은 `http://` 출처인지, `Sec-Fetch-Site`가 다른 사이트를 가리키지 않는지
+/// 확인한다. 두 헤더가 모두 없는 요청(`curl` 같은 비브라우저 클라이언트)은 허용한다.
+fn is_same_origin_request(
+    host: Option<&str>,
+    origin: Option<&str>,
+    fetch_site: Option<&str>,
+) -> bool {
+    if let Some(site) = fetch_site {
+        if site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site") {
+            return false;
+        }
+    }
+    let Some(origin) = origin else {
+        return true;
+    };
+    let (Some(host), Some(authority)) = (host, origin.strip_prefix("http://")) else {
+        return false;
+    };
+    authority.eq_ignore_ascii_case(host)
+}
+
 /// 바인딩 주소가 모든 인터페이스(`0.0.0.0`, `::`, `[::]`)인지 확인한다.
 fn is_unspecified_host(host: &str) -> bool {
     host.trim_start_matches('[')
@@ -322,6 +351,8 @@ fn read_request(
     let mut total_header_bytes = n;
     let mut expect_continue = false;
     let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut fetch_site: Option<String> = None;
     let mut line = String::new();
     loop {
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
@@ -341,6 +372,10 @@ fn read_request(
             let value = value.trim();
             if name.eq_ignore_ascii_case("host") {
                 host_header = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin_header = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                fetch_site = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("content-length") {
                 content_length = value
                     .parse::<usize>()
@@ -360,6 +395,17 @@ fn read_request(
         if !is_allowed_host(host, allowed_host) {
             return Err(ReadError::Forbidden("허용되지 않은 Host 헤더입니다"));
         }
+    }
+    if !is_safe_method(&method)
+        && !is_same_origin_request(
+            host_header.as_deref(),
+            origin_header.as_deref(),
+            fetch_site.as_deref(),
+        )
+    {
+        return Err(ReadError::Forbidden(
+            "다른 사이트에서 보낸 변경 요청은 받지 않습니다",
+        ));
     }
 
     if expect_continue {
@@ -2078,6 +2124,127 @@ mod tests {
         // 5. 워커 패닉 가드가 패닉을 흡수하고 스레드를 살린다.
         assert!(!run_guarded(|| panic!("simulated worker panic")));
         assert!(run_guarded(|| {}));
+    }
+
+    #[test]
+    fn cross_site_write_requests_are_rejected() {
+        // 같은 출처 판단: Origin이 Host와 같은 http 출처여야 하고, 다른 사이트 표시가 없어야 한다.
+        let host = Some("127.0.0.1:7878");
+        assert!(is_same_origin_request(host, None, None));
+        assert!(is_same_origin_request(
+            host,
+            Some("http://127.0.0.1:7878"),
+            None
+        ));
+        assert!(is_same_origin_request(
+            Some("localhost:7878"),
+            Some("http://LOCALHOST:7878"),
+            Some("same-origin")
+        ));
+        assert!(!is_same_origin_request(
+            host,
+            Some("http://evil.example"),
+            None
+        ));
+        assert!(!is_same_origin_request(
+            host,
+            Some("http://127.0.0.1:3000"),
+            None
+        ));
+        assert!(!is_same_origin_request(
+            host,
+            Some("https://127.0.0.1:7878"),
+            None
+        ));
+        assert!(!is_same_origin_request(host, Some("null"), None));
+        assert!(!is_same_origin_request(
+            None,
+            Some("http://127.0.0.1:7878"),
+            None
+        ));
+        assert!(!is_same_origin_request(host, None, Some("cross-site")));
+        assert!(!is_same_origin_request(host, None, Some("same-site")));
+
+        // 실제 TCP 요청: 다른 사이트에서 보낸 사전 등록은 403이고 사전이 바뀌지 않는다.
+        let state = Arc::new(sample_state());
+        let send = |payload: String| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::clone(&state);
+            let handle = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_connection(stream, &state);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.write_all(payload.as_bytes());
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            handle.join().unwrap();
+            resp
+        };
+        let body = r#"{"pattern":"가상 거래처","road_address":"서울특별시 가상구 가나다로 15-3"}"#;
+        let post = |extra: &str| {
+            format!(
+                "POST /api/dict HTTP/1.1
+Host: 127.0.0.1:7878
+Content-Type: text/plain
+{extra}Content-Length: {}
+
+{body}",
+                body.len()
+            )
+        };
+
+        let cross = send(post(
+            "Origin: http://evil.example
+",
+        ));
+        assert!(cross.starts_with("HTTP/1.1 403 Forbidden"), "{cross}");
+        let fetch_meta = send(post(
+            "Sec-Fetch-Site: cross-site
+",
+        ));
+        assert!(
+            fetch_meta.starts_with("HTTP/1.1 403 Forbidden"),
+            "{fetch_meta}"
+        );
+        let cross_delete = send(
+            "POST /api/dict/delete HTTP/1.1
+Host: 127.0.0.1:7878
+Origin: http://evil.example
+Content-Length: 0
+
+"
+            .to_owned(),
+        );
+        assert!(
+            cross_delete.starts_with("HTTP/1.1 403 Forbidden"),
+            "{cross_delete}"
+        );
+        assert!(state.dict.read().unwrap().is_empty());
+
+        // 읽기 전용 요청은 Origin과 관계없이 처리한다(응답은 브라우저가 다른 사이트에 넘기지 않는다).
+        let read = send(
+            "GET /api/info HTTP/1.1
+Host: 127.0.0.1:7878
+Origin: http://evil.example
+
+"
+            .to_owned(),
+        );
+        assert!(read.starts_with("HTTP/1.1 200 OK"), "{read}");
+
+        // 화면(같은 출처)과 비브라우저 클라이언트의 등록은 그대로 된다.
+        let same = send(post(
+            "Origin: http://127.0.0.1:7878
+Sec-Fetch-Site: same-origin
+",
+        ));
+        assert!(same.starts_with("HTTP/1.1 200 OK"), "{same}");
+        let cli = send(post(""));
+        assert!(cli.starts_with("HTTP/1.1 200 OK"), "{cli}");
+        assert_eq!(state.dict.read().unwrap().entries().len(), 1);
     }
 
     #[test]

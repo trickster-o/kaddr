@@ -3539,9 +3539,10 @@ fn english_road_address_official_codes_and_autocomplete_work() {
     .unwrap();
     db.add_text(
         "\
-1199080100100770006000001|1|1199080100|가상특별시|가상구|새빛동||0|77|6|1
-1199080100100770007000001|1|1199080100|가상특별시|가상구|새빛동||0|77|7|1
-1199080100100770008000001|1|1199080100|가상특별시|가상구|새빛동||0|77|8|1
+1199080100100770006000001|1|1199580100|가상특별시|가상구|새빛동||0|81|2|1
+1199080100100770006000001|2|1199580100|가상특별시|가상구|새빛동||0|77|6|0
+1199080100100770007000001|1|1199580100|가상특별시|가상구|새빛동||1|15|0|1
+1199080100100770008000001|1|1199580100|가상특별시|가상구|새빛동||0|77|8|1
 ",
         "jibun.txt",
     )
@@ -3556,8 +3557,11 @@ fn english_road_address_official_codes_and_autocomplete_work() {
     let entry = res.best().unwrap();
     assert_eq!(entry.road_code(), "119908000001");
     assert_eq!(entry.emd_seq(), "01");
-    assert_eq!(entry.legal_dong_code(), "1199080100");
-    assert_eq!(entry.pnu(), "1199080100100770006");
+    // 관리번호 앞자리(옛 코드 `1199080100`, 옛 지번 77-6)가 아니라 현재 대표지번으로 만든다.
+    assert_eq!(entry.legal_dong_code(), "1199580100");
+    assert_eq!(entry.pnu(), "1199580100100810002");
+    let mountain = db.search("가상구 별빛대로 20");
+    assert_eq!(mountain.best().unwrap().pnu(), "1199580100200150000");
     assert_eq!(
         entry.english_road_address(),
         "209, Byeolbit-daero, Gasang-gu, Gasang"
@@ -3581,4 +3585,35 @@ fn english_road_address_official_codes_and_autocomplete_work() {
     assert!(!ac_overlap.is_empty(), "{ac_overlap:?}");
 
     assert!(db.autocomplete("가상구 별빛대로 ***", 5).is_empty());
+}
+
+#[test]
+fn legal_code_is_unknown_when_same_place_has_different_codes() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "119908000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "1199080100100770006000001|119908000001|01|0|209|0|09981||||0
+1199080100100770007000001|119908000001|01|0|20|0|09981||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    // 이름이 같은 장소에 서로 다른 법정동코드가 들어오면 어느 쪽도 고르지 않는다.
+    db.add_text(
+        "1199080100100770006000001|1|1199080100|가상특별시|가상구|새빛동||0|77|6|1
+1199080100100770007000001|1|1199580100|가상특별시|가상구|새빛동||0|77|7|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    let res = db.search("가상구 별빛대로 209");
+    let entry = res.best().unwrap();
+    assert_eq!(entry.legal_dong_code(), "");
+    assert_eq!(entry.pnu(), "");
 }
