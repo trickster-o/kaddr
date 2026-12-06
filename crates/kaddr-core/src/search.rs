@@ -15,8 +15,9 @@
 //! - 도로명·지번 없이 지역과 건물명만 적은 입력 조회(`서울특별시 종로구 정부서울청사`)
 //! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
 //! - 결과를 어떻게 얻었는지, 왜 하나로 정하지 못했는지를 나눈 처리 코드([`Code`])
+//! - `번지`를 붙인 지번(`77-6번지`, `77번지 6호`)과 도로명 건물번호 뒤에 잘못 붙인 `번지`
 //!
-//! 아직 처리하지 않는 입력: 오타, `번지` 표기.
+//! 아직 처리하지 않는 입력: 오타.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 use std::cmp::Ordering;
@@ -200,6 +201,29 @@ pub fn parse_building_number(text: &str) -> Option<(u32, u32)> {
     Some((main.parse().ok()?, sub.parse().ok()?))
 }
 
+/// `번지`를 붙인 번호(`77-6번지`)에서 번호 부분과, `번지`가 붙어 있었는지를 돌려준다.
+fn strip_beonji(token: &str) -> (&str, bool) {
+    match token.strip_suffix("번지") {
+        Some(number) => (number, true),
+        None => (token, false),
+    }
+}
+
+/// 건물번호·지번으로 읽을 수 있는 토큰인지: `209`, `15-3`, `산7`, `77-6번지`.
+fn is_number(token: &str) -> bool {
+    let token = token.strip_prefix('산').unwrap_or(token);
+    parse_building_number(strip_beonji(token).0).is_some()
+}
+
+/// `6호`의 6. 숫자만 있는 호일 때만 읽는다.
+fn ho_number(token: &str) -> Option<u32> {
+    let digits = token.strip_suffix('호')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&n| n > 0)
+}
+
 fn parse_level(token: &str) -> Option<BuildingLevel> {
     match token {
         "지하" => Some(BuildingLevel::Underground),
@@ -260,7 +284,7 @@ fn glued_parts(token: &str, is_road: impl Fn(&str) -> bool) -> Option<Vec<&str>>
         (1..bytes.len()).filter(|&i| bytes[i].is_ascii_digit() && !bytes[i - 1].is_ascii_digit());
     for i in starts {
         let (prefix, number) = token.split_at(i);
-        if parse_building_number(number).is_none() {
+        if parse_building_number(strip_beonji(number).0).is_none() {
             continue;
         }
         if is_road(prefix) {
@@ -290,6 +314,8 @@ struct RoadPart<'t> {
     level: BuildingLevel,
     main_no: u32,
     sub_no: u32,
+    /// 건물번호 뒤에 `번지`를 붙여 썼는지
+    beonji: bool,
     /// 건물번호 다음 토큰의 위치
     next: usize,
 }
@@ -457,6 +483,7 @@ impl<'t> Region<'t> {
 }
 
 /// 지번 장소와 번호의 위치.
+#[derive(Clone, Copy)]
 struct JibunPart<'t> {
     at: usize,
     place: &'t str,
@@ -464,6 +491,8 @@ struct JibunPart<'t> {
     main_no: u32,
     sub_no: u32,
     next: usize,
+    /// `77번지 6호`처럼 부번 없는 번지 바로 뒤에 숫자만 있는 호가 오면 그 수. 부번으로도 호수로도 읽을 수 있다.
+    ho: Option<u32>,
 }
 
 impl AddressDb {
@@ -540,6 +569,9 @@ impl AddressDb {
             "건물번호: {}",
             crate::format::building_number(road.main_no, road.sub_no)
         ));
+        if road.beonji {
+            explanation.push("건물번호 뒤 `번지` 무시 (도로명주소에는 쓰지 않음)".to_owned());
+        }
         let region = self.read_region(
             &tokens[..road.at],
             |t| self.has_name(t, EUP_MYEON),
@@ -598,31 +630,88 @@ impl AddressDb {
     }
 
     /// 지번주소로 찾는다. 지번으로 읽을 수 없는 입력이면 `None`.
+    ///
+    /// `77번지 6호`는 호를 부번으로 읽은 지번 77-6과, 77번지의 6호(호수) 중 후보가 있는 쪽을 쓴다.
+    /// 둘 다 있으면 두 읽기의 후보를 모두 돌려준다.
     fn search_jibun<'a>(
         &'a self,
         tokens: &[&str],
         references: &[&str],
         mut explanation: Vec<String>,
     ) -> Option<MatchResult<'a>> {
-        let jibun = self.find_jibun_part(tokens)?;
+        let written = self.find_jibun_part(tokens)?;
         // find_jibun_part는 주소DB에 있는 장소 이름만 돌려준다.
-        let place = self.names.lookup(jibun.place)?;
+        let place = self.names.lookup(written.place)?;
+        let region = self.read_region(
+            &tokens[..written.at],
+            |t| self.has_name(t, PLACE),
+            |_| false,
+        );
+
+        let index = self.index();
+        // 법정동(법정리)으로 읽은 후보와 행정동으로 읽은 후보.
+        let read = |part: &JibunPart<'_>, region: &Region<'_>| {
+            let key = (part.mountain, part.main_no, part.sub_no);
+            let legal =
+                self.jibun_candidates(index.jibun_hits(self, place, key), false, part, region);
+            let mut admin =
+                self.jibun_candidates(index.admin_jibun_hits(self, place, key), true, part, region);
+            // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
+            admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
+            (legal, admin)
+        };
+        let as_sub = written.ho.map(|ho| JibunPart {
+            sub_no: ho,
+            next: written.next + 1,
+            ho: None,
+            ..written
+        });
+        let (mut legal, mut admin) = read(&written, &region);
+        let mut jibun = written;
+        // `Some(true)`: 호를 부번으로도 호수로도 읽었다. `Some(false)`: 부번으로만 읽었다.
+        let mut ho_reading = None;
+        if let Some(as_sub) = as_sub {
+            let (sub_legal, sub_admin) = read(&as_sub, &region);
+            if !sub_legal.is_empty() || !sub_admin.is_empty() {
+                let both = !legal.is_empty() || !admin.is_empty();
+                // 부번으로 읽은 후보를 앞에 둔다. 주소DB 스키마에서 지번부번의 이름이 `호`다.
+                let room_legal = std::mem::replace(&mut legal, sub_legal);
+                let room_admin = std::mem::replace(&mut admin, sub_admin);
+                for (e, j) in room_legal.into_iter().chain(room_admin) {
+                    let seen = |list: &[(AddressEntry<'_>, JibunRef<'_>)]| {
+                        list.iter().any(|(l, _)| l.cmp_mgmt_no(&e).is_eq())
+                    };
+                    if !seen(&legal) && !seen(&admin) {
+                        if j.place() == jibun.place {
+                            legal.push((e, j));
+                        } else {
+                            admin.push((e, j));
+                        }
+                    }
+                }
+                ho_reading = Some(both);
+                jibun = as_sub;
+            }
+        }
         let number = crate::format::building_number(jibun.main_no, jibun.sub_no);
         let mountain = if jibun.mountain { "산 " } else { "" };
         explanation.push(format!(
             "도로명주소로 찾지 못해 지번으로 찾음: {} {mountain}{number}",
             jibun.place
         ));
-        let region = self.read_region(&tokens[..jibun.at], |t| self.has_name(t, PLACE), |_| false);
-
-        let index = self.index();
-        let key = (jibun.mountain, jibun.main_no, jibun.sub_no);
-        let legal_hits = index.jibun_hits(self, place, key);
-        let admin_hits = index.admin_jibun_hits(self, place, key);
-        let legal = self.jibun_candidates(legal_hits, false, &jibun, &region);
-        let mut admin = self.jibun_candidates(admin_hits, true, &jibun, &region);
-        // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
-        admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
+        let ho_text = || format!("{mountain}{}번지 {}호", jibun.main_no, jibun.sub_no);
+        match ho_reading {
+            Some(false) => {
+                explanation.push(format!("호를 부번으로 읽음: {} → {number}", ho_text()))
+            }
+            Some(true) => explanation.push(format!(
+                "두 가지로 읽음: {} → 지번 {number}, {}번지의 {}호",
+                ho_text(),
+                jibun.main_no,
+                jibun.sub_no
+            )),
+            None => {}
+        }
         region.explain(
             "법정읍면동",
             |name| legal.iter().chain(&admin).any(|(e, _)| e.sigungu() == name),
@@ -644,20 +733,20 @@ impl AddressDb {
         }
         // 법정동(법정리)으로 읽은 후보를 앞에 둔다. 지번주소는 법정동으로 적는 것이 공식 표기다.
         // 짝의 `bool`은 행정동으로 읽은 후보인지.
-        let mut read: Vec<(AddressEntry<'_>, bool)> = legal
+        let mut found_by: Vec<(AddressEntry<'_>, bool)> = legal
             .into_iter()
             .map(|(e, _)| (e, false))
             .chain(admin.into_iter().map(|(e, _)| (e, true)))
             .collect();
         narrow_by_building_name(
-            &mut read,
+            &mut found_by,
             |&(e, _)| e,
             &[&tokens[jibun.next..], references],
             &mut explanation,
         );
-        let both = read.iter().any(|&(_, by_admin)| by_admin)
-            && read.iter().any(|&(_, by_admin)| !by_admin);
-        let found: Vec<AddressEntry<'_>> = read.into_iter().map(|(e, _)| e).collect();
+        let both = found_by.iter().any(|&(_, by_admin)| by_admin)
+            && found_by.iter().any(|&(_, by_admin)| !by_admin);
+        let found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|(e, _)| e).collect();
         region.explain_old_sigungu(
             found.iter().map(|e| (e.sido(), e.sigungu())),
             &mut explanation,
@@ -670,12 +759,10 @@ impl AddressDb {
             || {
                 // 지역 조건 없이 다시 찾아 그 지번이 어딘가에 있는지 본다.
                 let anywhere = Region::default();
-                let exists = !self
-                    .jibun_candidates(legal_hits, false, &jibun, &anywhere)
-                    .is_empty()
-                    || !self
-                        .jibun_candidates(admin_hits, true, &jibun, &anywhere)
-                        .is_empty();
+                let exists = std::iter::once(written).chain(as_sub).any(|part| {
+                    let (legal, admin) = read(&part, &anywhere);
+                    !legal.is_empty() || !admin.is_empty()
+                });
                 if exists {
                     let reason = "지번은 있지만 적은 지역에 없습니다";
                     (Code::NotInRegion, reason.to_owned())
@@ -685,7 +772,9 @@ impl AddressDb {
                 }
             },
             |n| {
-                if both {
+                if ho_reading == Some(true) {
+                    format!("호를 부번으로 읽은 건물과 호수로 읽은 건물이 모두 있습니다 ({n}곳)")
+                } else if both {
                     format!("법정동으로 읽은 건물과 행정동으로 읽은 건물이 모두 있습니다 ({n}곳)")
                 } else {
                     format!("같은 지번에 건물이 {n}개 있습니다")
@@ -751,19 +840,28 @@ impl AddressDb {
                 Some(level) => (level, at + 2),
                 None => (BuildingLevel::Ground, at + 1),
             };
-            let (main_no, sub_no) = parse_building_number(tokens.get(number_at)?)?;
+            let (number, glued) = strip_beonji(tokens.get(number_at)?);
+            let (main_no, sub_no) = parse_building_number(number)?;
+            let spaced = !glued && tokens.get(number_at + 1) == Some(&"번지");
+            let beonji = glued || spaced;
+            // `번지`는 지번에 붙이는 말이다. 동·리 이름이기도 한 도로명(`세종로`)이면 지번으로 읽게 둔다.
+            if beonji && self.has_name(road, PLACE | ADMIN) {
+                return None;
+            }
             Some(RoadPart {
                 at,
                 road,
                 level,
                 main_no,
                 sub_no,
-                next: number_at + 1,
+                beonji,
+                next: number_at + 1 + usize::from(spaced),
             })
         })
     }
 
-    /// 법정읍면동·법정리(또는 행정동) 다음에 (산) 지번이 오는 첫 위치를 찾는다. `산 7`, `산7` 모두 읽는다.
+    /// 법정읍면동·법정리(또는 행정동) 다음에 (산) 지번이 오는 첫 위치를 찾는다. `산 7`, `산7`, `7번지`,
+    /// `7 번지` 모두 읽는다. 부번 없는 번지 뒤의 `6호`는 [`JibunPart::ho`]에 둔다.
     fn find_jibun_part<'t>(&self, tokens: &[&'t str]) -> Option<JibunPart<'t>> {
         (0..tokens.len()).find_map(|at| {
             let place = tokens[at];
@@ -778,7 +876,11 @@ impl AddressDb {
             } else {
                 (false, next, at + 2)
             };
+            let (number, glued) = strip_beonji(number);
             let (main_no, sub_no) = parse_building_number(number)?;
+            let spaced = !glued && tokens.get(next_at) == Some(&"번지");
+            let next_at = next_at + usize::from(spaced);
+            let ho = (glued || spaced) && !number.contains('-');
             Some(JibunPart {
                 at,
                 place,
@@ -786,6 +888,10 @@ impl AddressDb {
                 main_no,
                 sub_no,
                 next: next_at,
+                ho: tokens
+                    .get(next_at)
+                    .filter(|_| ho)
+                    .and_then(|t| ho_number(t)),
             })
         })
     }
@@ -820,8 +926,14 @@ impl AddressDb {
         len: usize,
         mut explanation: Vec<String>,
     ) -> Option<MatchResult<'a>> {
+        // 앞에 적힌 도로명(건물번호가 없어 도로명으로는 찾지 못했다)은 무시하지 않고 후보 조건으로 쓴다.
+        // 지역 이름이기도 하면(`세종로`: 도로명이자 법정동) 지금처럼 지역으로 읽는다.
+        let (roads, before): (Vec<&str>, Vec<&str>) = tokens[..at]
+            .iter()
+            .copied()
+            .partition(|t| self.has_name(t, ROAD) && !self.is_region_name(t));
         let region = self.read_region(
-            &tokens[..at],
+            &before,
             |t| self.has_name(t, EUP_MYEON),
             |t| self.has_name(t, PLACE | ADMIN),
         );
@@ -846,15 +958,19 @@ impl AddressDb {
             .filter(|e| {
                 region.matches(e.sido(), e.sigungu())
                     && region.emd_matches(e.emd_name(), e.sigungu())
+                    && (roads.is_empty() || roads.contains(&e.road_name()))
             })
             .collect();
+        if !roads.is_empty() {
+            explanation.push(format!("도로명: {}", roads.join(", ")));
+        }
         region.explain(
             "읍면",
             |name| found.iter().any(|e| e.sigungu() == name),
             &mut explanation,
         );
         if let Some(dong) = region.dong {
-            // 도로명이 없으므로 동 이름도 지역 조건으로 쓴다. 맞지 않는 후보는 뺀다.
+            // 도로명·건물번호가 없으므로 동 이름도 지역 조건으로 쓴다. 맞지 않는 후보는 뺀다.
             found.retain(|e| {
                 dong_kind(e, dong).is_some() || region.dong_sigungus.contains(&e.sigungu())
             });
@@ -875,7 +991,11 @@ impl AddressDb {
             Code::BuildingName,
             // 건물명 색인에 있는 이름만 맞춰 보므로 그 이름의 건물은 어딘가에 있다.
             || {
-                let reason = "건물명은 있지만 적은 지역에 없습니다";
+                let reason = if roads.is_empty() {
+                    "건물명은 있지만 적은 지역에 없습니다"
+                } else {
+                    "건물명은 있지만 적은 지역·도로명에 없습니다"
+                };
                 (Code::NotInRegion, reason.to_owned())
             },
             |n| format!("같은 건물명이 {n}곳에 있습니다"),
@@ -894,7 +1014,7 @@ impl AddressDb {
         let numbered = |at: usize| {
             tokens
                 .get(at)
-                .is_some_and(|t| parse_level(t).is_some() || parse_building_number(t).is_some())
+                .is_some_and(|t| parse_level(t).is_some() || is_number(t))
         };
         let mut parts = Vec::new();
         let mut key = String::new();
@@ -916,11 +1036,13 @@ impl AddressDb {
         parts
     }
 
-    /// 주소에 쓰는 낱말인지: 지역 이름, 도로명, `지하`·`공중`·`수상`, 동·층·호.
+    /// 주소에 쓰는 낱말인지: 지역 이름, 도로명, `지하`·`공중`·`수상`, 번호(`209`, `1번지`), 동·층·호.
+    /// 숫자로만 된 건물명(`1번지`, `13-14`)도 실제로 있지만 건물명으로 읽지 않는다.
     fn is_address_word(&self, token: &str) -> bool {
         self.is_region_name(token)
             || self.has_name(token, ROAD)
             || parse_level(token).is_some()
+            || is_number(token)
             || is_unit(token)
     }
 
@@ -1048,14 +1170,13 @@ impl AddressDb {
         false
     }
 
-    /// 붙여 쓴 지역 이름 뒤에 올 수 있는 부분: 빈 문자열, 도로명, 건물번호를 붙인 도로명, (산) 번호.
+    /// 붙여 쓴 지역 이름 뒤에 올 수 있는 부분: 빈 문자열, 도로명, 건물번호를 붙인 도로명, (산) 번호(`번지` 포함).
     fn glued_tail<'t>(&self, rest: &'t str) -> Option<Vec<&'t str>> {
         let is_road = |road: &str| self.has_name(road, ROAD);
         if rest.is_empty() {
             return Some(Vec::new());
         }
-        let number = rest.strip_prefix('산').unwrap_or(rest);
-        if is_road(rest) || parse_building_number(number).is_some() {
+        if is_road(rest) || is_number(rest) {
             return Some(vec![rest]);
         }
         glued_parts(rest, is_road)
@@ -1085,6 +1206,7 @@ impl AddressDb {
         }
         // 번호 앞에 무언가 적혀 있으면 도로명을 잘못 적었거나 주소DB에 없는 도로명이다.
         let numbered = tokens.iter().enumerate().any(|(i, token)| {
+            let token = strip_beonji(token).0;
             let head = token.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
             parse_building_number(&token[head.len()..]).is_some() && (i > 0 || !head.is_empty())
         });
@@ -1314,6 +1436,8 @@ mod tests {
         assert_eq!(split("세종대로23길45"), Some(vec!["세종대로23길", "45"]));
         assert_eq!(split("마바사길지하7"), Some(vec!["마바사길", "지하", "7"]));
         assert_eq!(split("지하7"), Some(vec!["지하", "7"]));
+        // `번지`는 번호에 붙여 둔다. 도로명 경로가 무시할지 정한다.
+        assert_eq!(split("세종대로209번지"), Some(vec!["세종대로", "209번지"]));
 
         // 나누지 않는 것
         for token in [
@@ -1324,7 +1448,7 @@ mod tests {
             "지하1층",
             "모르는로12",
             "209",
-            "세종대로209번지",
+            "세종대로209번",
         ] {
             assert_eq!(split(token), None, "{token}");
         }

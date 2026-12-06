@@ -363,14 +363,10 @@ fn road_address_comes_first() {
 #[test]
 fn not_handled_yet() {
     let db = sample();
-    for input in [
-        "가나도로 12",      // 오타
-        "가상동 123-4번지", // 번지
-    ] {
-        let result = db.search(input);
-        assert_eq!(result.status, Status::NotFound, "{input}");
-        assert!(result.reason.is_some(), "{input}");
-    }
+    // 오타
+    let result = db.search("가나도로 12");
+    assert_eq!(result.status, Status::NotFound);
+    assert!(result.reason.is_some());
     assert_eq!(
         db.search("가나도로 12").reason.as_deref(),
         Some("도로명을 찾지 못했습니다")
@@ -1343,4 +1339,179 @@ fn building_name_is_not_guessed() {
         assert_eq!(result.code, code, "{input}");
         assert_eq!(result.reason.as_deref(), Some(reason), "{input}");
     }
+}
+
+/// `번지` 표기를 시험하는 가상 DB.
+///
+/// - 번지동 7(번지로 1)과 7-6(번지로 2)이 모두 있다. 8-3(번지로 3)은 8이 없고, 9(번지로 4)는 9-2가 없다.
+/// - 번지로 1의 시군구 건물명은 `1번지`다.
+/// - `세종로`는 가상구의 법정동이자 나상시의 도로명이다. 세종로 77-6은 두 곳에 모두 있다.
+fn beonji() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119907000001|번지로|A|01|가상특별시|A|가상구|A|번지동|A|1|101|0||||
+119907000002|종로길|A|01|가상특별시|A|가상구|A|세종로|A|1|101|0||||
+419907000003|세종로|A|01|나상도|A|나상시|A|나상동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199070100100070000000001|119907000001|01|0|1|0|09971||||0
+1199070100100070006000001|119907000001|01|0|2|0|09971||||0
+1199070100100080003000001|119907000001|01|0|3|0|09971||||0
+1199070100100090000000001|119907000001|01|0|4|0|09971||||0
+1199070200100770006000001|119907000002|01|0|5|0|09972||||0
+4199070100100010000000001|419907000003|01|0|77|6|49971||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199070100100070000000001|1|1199070100|가상특별시|가상구|번지동||0|7|0|1
+1199070100100070006000001|1|1199070100|가상특별시|가상구|번지동||0|7|6|1
+1199070100100080003000001|1|1199070100|가상특별시|가상구|번지동||0|8|3|1
+1199070100100090000000001|1|1199070100|가상특별시|가상구|번지동||0|9|0|1
+1199070200100770006000001|1|1199070200|가상특별시|가상구|세종로||0|77|6|1
+4199070100100010000000001|1|4199070100|나상도|나상시|나상동||0|1|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "1199070100100070000000001|1199071100|번지동|09971||||1번지|0\n",
+        "extra.txt",
+    )
+    .unwrap();
+    db
+}
+
+const BEONJI_7: &str = "1199070100100070000000001";
+const BEONJI_7_6: &str = "1199070100100070006000001";
+const BEONJI_8_3: &str = "1199070100100080003000001";
+const BEONJI_9: &str = "1199070100100090000000001";
+const SEJONG_DONG: &str = "1199070200100770006000001";
+const SEJONG_ROAD: &str = "4199070100100010000000001";
+
+#[test]
+fn beonji_after_jibun() {
+    let db = beonji();
+    for input in [
+        "번지동 7-6번지",
+        "번지동 7-6 번지",
+        "번지동7-6번지",
+        "가상특별시가상구번지동7-6번지",
+        "가상구 번지동 7-6번지, 3층",
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::Jibun, "{input}: {result:?}");
+        assert_eq!(result.best().unwrap().mgmt_no(), BEONJI_7_6, "{input}");
+    }
+    assert_eq!(
+        db.search("가상구 번지동 7-6번지, 3층").detail.floor,
+        Some(3)
+    );
+    // 부번이 있으면 뒤의 호는 호수다.
+    let result = db.search("번지동 7-6번지 2호");
+    assert_eq!(result.best().unwrap().mgmt_no(), BEONJI_7_6);
+    assert_eq!(result.detail.ho.as_deref(), Some("2"));
+    assert_eq!(db.search("번지동 10번지").code, Code::NoSuchNumber);
+}
+
+/// `7번지 6호`의 호는 부번(지번 7-6)으로도 호수(7번지의 6호)로도 읽을 수 있다.
+#[test]
+fn beonji_ho_is_read_both_ways() {
+    let db = beonji();
+    // 8번지는 없고 8-3만 있다.
+    let result = db.search("번지동 8번지 3호");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), BEONJI_8_3);
+    assert!(
+        has_line(&result, "호를 부번으로 읽음: 8번지 3호 → 8-3"),
+        "{:?}",
+        result.explanation
+    );
+    assert_eq!(result.detail.ho, None);
+    // 9-2는 없으므로 2호는 호수다.
+    let result = db.search("번지동 9번지 2호");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(result.best().unwrap().mgmt_no(), BEONJI_9);
+    assert_eq!(result.detail.ho.as_deref(), Some("2"));
+    // 둘 다 있으면 고르지 않는다. 부번으로 읽은 후보가 앞이다.
+    let result = db.search("번지동 7번지 6호");
+    assert_eq!(result.status, Status::Ambiguous);
+    assert_eq!(result.code, Code::MultipleBuildings);
+    let candidates: Vec<String> = result.candidates.iter().map(|e| e.mgmt_no()).collect();
+    assert_eq!(candidates, [BEONJI_7_6, BEONJI_7]);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("호를 부번으로 읽은 건물과 호수로 읽은 건물이 모두 있습니다 (2곳)")
+    );
+    assert!(
+        has_line(&result, "두 가지로 읽음: 7번지 6호 → 지번 7-6, 7번지의 6호"),
+        "{:?}",
+        result.explanation
+    );
+}
+
+/// 도로명주소에는 `번지`를 쓰지 않지만, 건물번호 뒤에 붙여 써도 읽는다.
+#[test]
+fn beonji_after_road_number() {
+    let db = beonji();
+    for input in [
+        "번지로 2번지",
+        "번지로 2 번지",
+        "번지로2번지",
+        "가상구 번지로 2번지 3층",
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::Road, "{input}: {result:?}");
+        assert_eq!(result.best().unwrap().mgmt_no(), BEONJI_7_6, "{input}");
+        assert!(
+            has_line(
+                &result,
+                "건물번호 뒤 `번지` 무시 (도로명주소에는 쓰지 않음)"
+            ),
+            "{input}: {:?}",
+            result.explanation
+        );
+    }
+    // `세종로`는 도로명이자 동 이름이다. `번지`가 붙으면 지번으로, 없으면 도로명으로 읽는다.
+    assert_eq!(confirmed_mgmt_no(&db, "세종로 77-6번지"), SEJONG_DONG);
+    assert_eq!(confirmed_mgmt_no(&db, "세종로 77-6"), SEJONG_ROAD);
+}
+
+/// 숫자로만 된 건물명(`1번지`)은 건물명으로 읽지 않는다.
+#[test]
+fn numbers_are_not_building_names() {
+    let db = beonji();
+    let result = db.search("가상특별시 가상구 1번지");
+    assert_eq!(result.code, Code::UnknownRoad, "{result:?}");
+    // 도로명 뒤의 `1번지`는 건물번호다.
+    assert_eq!(confirmed_mgmt_no(&db, "가상구 번지로 1번지"), BEONJI_7);
+}
+
+/// 건물명 앞의 도로명은 무시하지 않고 후보 조건으로 쓴다.
+#[test]
+fn road_before_building_name_is_a_condition() {
+    let db = building_names();
+    // 별빛타워는 별빛로 10에 있다.
+    let result = db.search("가상구 별빛로 별빛타워");
+    assert_eq!(result.code, Code::BuildingName, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), TOWER);
+    assert!(
+        has_line(&result, "도로명: 별빛로"),
+        "{:?}",
+        result.explanation
+    );
+
+    let result = db.search("가상구 은하로 별빛타워");
+    assert_eq!(result.code, Code::NotInRegion, "{result:?}");
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("건물명은 있지만 적은 지역·도로명에 없습니다")
+    );
 }

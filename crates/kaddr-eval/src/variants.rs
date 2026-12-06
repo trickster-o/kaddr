@@ -64,6 +64,12 @@ pub enum Kind {
     JibunName,
     /// 도로명·지번 없이 시도·시군구·읍면 + 건물명 (서울특별시 종로구 정부서울청사)
     NameOnly,
+    /// 대표지번 주소 뒤에 `번지` (서울특별시 종로구 세종로 77-6번지)
+    JibunBeonji,
+    /// 대표지번의 부번을 `호`로 (서울특별시 종로구 세종로 77번지 6호). 부번이 있는 지번만
+    JibunBeonjiHo,
+    /// 도로명주소 건물번호 뒤에 `번지` (서울특별시 종로구 세종대로 209번지). 공식 표기는 아니다
+    RoadBeonji,
     // 아래는 결과가 없어야 하는 입력이다. 정답 관리번호 대신 `-`를 적는다.
     /// 건물번호 없이 도로명까지만 (서울특별시 종로구 세종대로)
     MissingNumber,
@@ -76,7 +82,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 30] = [
+    pub const ALL: [Kind; 33] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -103,6 +109,9 @@ impl Kind {
         Kind::NoSigunguName,
         Kind::JibunName,
         Kind::NameOnly,
+        Kind::JibunBeonji,
+        Kind::JibunBeonjiHo,
+        Kind::RoadBeonji,
         Kind::MissingNumber,
         Kind::RegionOnly,
         Kind::NoSuchNumber,
@@ -138,6 +147,9 @@ impl Kind {
             Kind::NoSigunguName => "no_sigungu_name",
             Kind::JibunName => "jibun_name",
             Kind::NameOnly => "name_only",
+            Kind::JibunBeonji => "jibun_beonji",
+            Kind::JibunBeonjiHo => "jibun_beonji_ho",
+            Kind::RoadBeonji => "road_beonji",
             Kind::MissingNumber => "missing_number",
             Kind::RegionOnly => "region_only",
             Kind::NoSuchNumber => "no_such_number",
@@ -178,6 +190,9 @@ impl Kind {
             Kind::NoSigunguName => "시군구 생략 + 건물명",
             Kind::JibunName => "지번주소 + 건물명",
             Kind::NameOnly => "건물명 (도로명·지번 없이)",
+            Kind::JibunBeonji => "지번 + 번지",
+            Kind::JibunBeonjiHo => "지번 + 번지·호 (부번을 호로)",
+            Kind::RoadBeonji => "도로명 + 번지 (비공식)",
             Kind::MissingNumber => "도로명까지만 (건물번호 없음)",
             Kind::RegionOnly => "지역만",
             Kind::NoSuchNumber => "없는 건물번호",
@@ -214,6 +229,9 @@ impl Kind {
             Kind::NoSigunguName => "서울특별시 세종대로 209 정부서울청사",
             Kind::JibunName => "서울특별시 종로구 세종로 77-6 정부서울청사",
             Kind::NameOnly => "서울특별시 종로구 정부서울청사",
+            Kind::JibunBeonji => "서울특별시 종로구 세종로 77-6번지",
+            Kind::JibunBeonjiHo => "서울특별시 종로구 세종로 77번지 6호",
+            Kind::RoadBeonji => "서울특별시 종로구 세종대로 209번지",
             Kind::MissingNumber => "서울특별시 종로구 세종대로",
             Kind::RegionOnly => "서울특별시 종로구",
             Kind::NoSuchNumber => "서울특별시 종로구 세종대로 10209",
@@ -652,6 +670,19 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
         }
         out.push((Kind::NameOnly, p.with_name(name), None));
     }
+    // `번지` 변형은 나중에 더해서 맨 뒤에 둔다. 난수를 쓰지 않아 앞의 변형은 그대로다.
+    if let Some(jibun) = e.jibun_address() {
+        let sub = e.representative_jibun().map_or(0, |j| j.sub_no);
+        let as_ho = jibun
+            .strip_suffix(&format!("-{sub}"))
+            .filter(|_| sub > 0)
+            .map(|main| format!("{main}번지 {sub}호"));
+        out.push((Kind::JibunBeonji, format!("{jibun}번지"), None));
+        if let Some(as_ho) = as_ho {
+            out.push((Kind::JibunBeonjiHo, as_ho, None));
+        }
+    }
+    out.push((Kind::RoadBeonji, format!("{body}번지"), None));
     out
 }
 

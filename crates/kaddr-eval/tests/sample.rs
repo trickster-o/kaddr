@@ -37,6 +37,15 @@ fn generates_each_applicable_variant() {
     assert_eq!(count("name_only"), 6);
     assert_eq!(count("jibun_name"), 6);
     assert_eq!(count("no_sigungu_name"), 6);
+    // `번지` 변형. 부번을 호로 쓰는 변형은 대표지번에 부번이 있는 주소(가상동 123-4, 가상리 460-1)만 있다.
+    assert_eq!(count("jibun_beonji"), 6);
+    assert_eq!(count("road_beonji"), 6);
+    assert_eq!(count("jibun_beonji_ho"), 2);
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.input == "경기도 가상군 가상읍 가상리 460번지 1호")
+    );
     // 결과가 없어야 하는 입력. 다른 시도는 이 DB의 세 시도 중에서 고른다.
     for kind in [
         "missing_number",
@@ -113,6 +122,11 @@ fn baseline_scores() {
     // 도로명·지번 없이 건물명만 적어도 찾는다.
     let by_name = tally("name_only");
     assert_eq!((by_name.n, by_name.confirmed_correct), (6, 6));
+    // `번지`를 붙인 지번과 도로명 건물번호를 찾는다.
+    for kind in ["jibun_beonji", "jibun_beonji_ho", "road_beonji"] {
+        let t = tally(kind);
+        assert_eq!(t.confirmed_correct, t.n, "{kind}");
+    }
     // 오타는 아직 처리하지 못한다.
     assert!(tally("typo").top1 < 6);
     // 확정했는데 틀린 경우는 없어야 한다.
