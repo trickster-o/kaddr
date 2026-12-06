@@ -37,6 +37,26 @@ fn generates_each_applicable_variant() {
     assert_eq!(count("name_only"), 6);
     assert_eq!(count("jibun_name"), 6);
     assert_eq!(count("no_sigungu_name"), 6);
+    // 결과가 없어야 하는 입력. 다른 시도는 이 DB의 세 시도 중에서 고른다.
+    for kind in [
+        "missing_number",
+        "region_only",
+        "no_such_number",
+        "not_in_region",
+    ] {
+        assert_eq!(count(kind), 6, "{kind}");
+    }
+    assert!(
+        cases
+            .iter()
+            .filter(|c| c.kind == "region_only")
+            .all(|c| c.expected == "-")
+    );
+    assert!(
+        cases
+            .iter()
+            .any(|c| c.input == "서울특별시 가상구 가나다로 10015")
+    );
     assert!(
         cases
             .iter()
@@ -98,6 +118,19 @@ fn baseline_scores() {
     // 확정했는데 틀린 경우는 없어야 한다.
     let total = report.total();
     assert_eq!(total.confirmed, total.confirmed_correct);
+    // 결과가 없어야 하는 입력은 따로 세고, 모두 없음이면서 기대한 처리 코드여야 한다.
+    assert_eq!(total.n, cases.iter().filter(|c| c.expected != "-").count());
+    for kind in [
+        "missing_number",
+        "region_only",
+        "no_such_number",
+        "not_in_region",
+    ] {
+        let t = report.negative_tally(kind).unwrap();
+        assert_eq!((t.n, t.not_found, t.code_ok), (6, 6, 6), "{kind}");
+    }
+    assert!(report.negative_table().contains("| 지역만 |"));
+    assert!(report.code_table().contains("| `road` |"));
 
     let table = report.table();
     assert!(table.contains("| 공식 표기 |"));

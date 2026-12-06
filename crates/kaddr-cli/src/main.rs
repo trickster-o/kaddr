@@ -165,6 +165,11 @@ fn search(dir: PathBuf, address: &str) -> Result<()> {
     let db = load(&dir)?;
     let result = db.search(address);
     println!("상태        {}", result.status.label());
+    println!(
+        "처리 코드   {} ({})",
+        result.code.code(),
+        result.code.label()
+    );
     if let Some(reason) = &result.reason {
         println!("이유        {reason}");
     }

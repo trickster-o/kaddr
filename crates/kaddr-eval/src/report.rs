@@ -2,17 +2,20 @@
 //!
 //! 테스트셋은 탭으로 구분한 텍스트다: `변형<TAB>정답 관리번호<TAB>입력[<TAB>정답 상세주소]`.
 //! 넷째 칸은 상세주소 변형에만 있다 (v5부터). 세 칸짜리 예전 테스트셋도 그대로 읽는다.
+//! 결과가 없어야 하는 입력은 정답 관리번호 자리에 [`NO_ANSWER`](`-`)를 적고 따로 집계한다 (v9부터).
 //! 실제 입력 테스트셋(인허가 데이터 등)도 같은 형식으로 만들면 같은 도구로 잰다.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail};
-use kaddr_core::{MatchResult, Status};
+use kaddr_core::{Code, MatchResult, Status};
 
 use crate::variants::Kind;
 
 const HEADER: &str = "kind\texpected\tinput\tdetail";
+/// 정답 관리번호 자리에 적는, 결과가 없어야 한다는 표시.
+pub const NO_ANSWER: &str = "-";
 /// v4까지의 머리줄
 const OLD_HEADER: &str = "kind\texpected\tinput";
 
@@ -21,7 +24,7 @@ const OLD_HEADER: &str = "kind\texpected\tinput";
 pub struct Case {
     /// 변형 이름 (`standard` 등)
     pub kind: String,
-    /// 정답 도로명주소 관리번호
+    /// 정답 도로명주소 관리번호. 결과가 없어야 하면 [`NO_ANSWER`].
     pub expected: String,
     pub input: String,
     /// 정답 상세주소 (`101동 1203호`). 상세주소 변형에만 있다.
@@ -123,6 +126,42 @@ impl Tally {
     }
 }
 
+/// 결과가 없어야 하는 변형 하나의 집계 (정답 자리가 [`NO_ANSWER`]인 테스트).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NegativeTally {
+    pub n: usize,
+    pub not_found: usize,
+    /// 없음이면서 처리 코드가 변형의 기대 코드([`Kind::expected_code`])와 같다
+    pub code_ok: usize,
+    pub ambiguous: usize,
+    /// 확정 (있지도 않은 주소를 하나로 정한 것이므로 가장 위험한 오류다)
+    pub confirmed: usize,
+}
+
+impl NegativeTally {
+    pub fn add(&mut self, result: &MatchResult<'_>, expected_code: Option<Code>) {
+        self.n += 1;
+        match result.status {
+            Status::Confirmed => self.confirmed += 1,
+            Status::Ambiguous => self.ambiguous += 1,
+            Status::NotFound => {
+                self.not_found += 1;
+                if expected_code == Some(result.code) {
+                    self.code_ok += 1;
+                }
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: &NegativeTally) {
+        self.n += other.n;
+        self.not_found += other.not_found;
+        self.code_ok += other.code_ok;
+        self.ambiguous += other.ambiguous;
+        self.confirmed += other.confirmed;
+    }
+}
+
 /// 상세주소 변형 하나의 집계 (정답 상세주소가 있는 테스트만).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DetailTally {
@@ -167,6 +206,10 @@ pub struct Report {
     rows: Vec<(String, Tally, Vec<Miss>)>,
     /// 정답 상세주소가 있는 변형의 상세주소 집계와 틀린 예
     details: Vec<(String, DetailTally, Vec<Miss>)>,
+    /// 결과가 없어야 하는 변형의 집계와 틀린 예
+    negatives: Vec<(String, NegativeTally, Vec<Miss>)>,
+    /// 정답이 있는 테스트의 처리 코드별 건수 ([`Code::ALL`] 순서)
+    codes: [usize; Code::ALL.len()],
     keep_misses: usize,
 }
 
@@ -179,11 +222,20 @@ impl Report {
         Report {
             rows,
             details: Vec::new(),
+            negatives: Vec::new(),
+            codes: [0; Code::ALL.len()],
             keep_misses,
         }
     }
 
     pub fn add(&mut self, case: &Case, result: &MatchResult<'_>) {
+        if case.expected == NO_ANSWER {
+            self.add_negative(case, result);
+            return;
+        }
+        if let Some(i) = Code::ALL.iter().position(|&c| c == result.code) {
+            self.codes[i] += 1;
+        }
         let at = match self.rows.iter().position(|(k, ..)| *k == case.kind) {
             Some(at) => at,
             None => {
@@ -210,6 +262,44 @@ impl Report {
                 got,
             });
         }
+    }
+
+    fn add_negative(&mut self, case: &Case, result: &MatchResult<'_>) {
+        let at = match self.negatives.iter().position(|(k, ..)| *k == case.kind) {
+            Some(at) => at,
+            None => {
+                self.negatives
+                    .push((case.kind.clone(), NegativeTally::default(), Vec::new()));
+                self.negatives.len() - 1
+            }
+        };
+        let expected_code = Kind::from_code(&case.kind).and_then(Kind::expected_code);
+        let (_, tally, misses) = &mut self.negatives[at];
+        tally.add(result, expected_code);
+        let ok = result.status == Status::NotFound
+            && expected_code.is_none_or(|code| code == result.code);
+        if !ok && misses.len() < self.keep_misses {
+            let got = match result.best() {
+                Some(best) => best.road_address(),
+                None => format!(
+                    "{} {}",
+                    result.code.code(),
+                    result.reason.as_deref().unwrap_or("")
+                ),
+            };
+            misses.push(Miss {
+                input: case.input.clone(),
+                status: result.status,
+                got,
+            });
+        }
+    }
+
+    pub fn negative_tally(&self, kind: &str) -> Option<&NegativeTally> {
+        self.negatives
+            .iter()
+            .find(|(k, ..)| k == kind)
+            .map(|(_, t, _)| t)
     }
 
     fn add_detail(&mut self, case: &Case, expected_detail: &str, result: &MatchResult<'_>) {
@@ -309,12 +399,7 @@ impl Report {
             return String::new();
         }
         let mut details = self.details.clone();
-        details.sort_by_key(|(code, ..)| {
-            Kind::ALL
-                .iter()
-                .position(|k| k.code() == code)
-                .unwrap_or(usize::MAX)
-        });
+        details.sort_by_key(|(code, ..)| kind_order(code));
         let mut s = String::new();
         s.push_str("| 변형 | 건수 | 동·층·호 정답 | 주소와 동·층·호 모두 정답 |\n");
         s.push_str("|---|---:|---:|---:|\n");
@@ -328,7 +413,78 @@ impl Report {
         s
     }
 
-    /// 변형별 실패 예. 주소를 틀린 예 다음에 상세주소를 틀린 예를 둔다.
+    /// 결과가 없어야 하는 변형의 표. 그런 테스트가 없으면 빈 문자열.
+    pub fn negative_table(&self) -> String {
+        if self.negatives.is_empty() {
+            return String::new();
+        }
+        let mut negatives = self.negatives.clone();
+        negatives.sort_by_key(|(code, ..)| kind_order(code));
+        let mut s = String::new();
+        s.push_str("| 변형 | 예 | 건수 | 없음 | 처리 코드 맞음 | 모호 | 확정 |\n");
+        s.push_str("|---|---|---:|---:|---:|---:|---:|\n");
+        let mut total = NegativeTally::default();
+        for (code, t, _) in &negatives {
+            let kind = Kind::from_code(code);
+            let label = kind.map_or(code.as_str(), |k| k.label());
+            let example = kind.map_or("", Kind::example);
+            let expected = kind.and_then(Kind::expected_code);
+            let code_ok = match expected {
+                Some(c) => format!("{} (`{}`)", percent(t.code_ok, t.n), c.code()),
+                None => "-".to_owned(),
+            };
+            let _ = writeln!(
+                s,
+                "| {label} | {example} | {} | {} | {code_ok} | {} | {} |",
+                t.n,
+                percent(t.not_found, t.n),
+                percent(t.ambiguous, t.n),
+                percent(t.confirmed, t.n)
+            );
+            total.merge(t);
+        }
+        let _ = writeln!(
+            s,
+            "| **전체** | | {} | {} | | {} | {} |",
+            total.n,
+            percent(total.not_found, total.n),
+            percent(total.ambiguous, total.n),
+            percent(total.confirmed, total.n)
+        );
+        s
+    }
+
+    /// 결과가 없어야 하는 입력을 확정한 건수를 반올림 없이 적은 한 줄.
+    pub fn negative_confirmed_line(&self) -> String {
+        let mut total = NegativeTally::default();
+        for (_, t, _) in &self.negatives {
+            total.merge(t);
+        }
+        format!(
+            "결과가 없어야 하는 입력을 확정한 경우: {}건 ({}건 중)",
+            total.confirmed, total.n
+        )
+    }
+
+    /// 정답이 있는 테스트의 처리 코드 분포 표.
+    pub fn code_table(&self) -> String {
+        let total: usize = self.codes.iter().sum();
+        let mut s = String::new();
+        s.push_str("| 처리 코드 | 설명 | 건수 | 비율 |\n");
+        s.push_str("|---|---|---:|---:|\n");
+        for (code, &n) in Code::ALL.iter().zip(&self.codes).filter(|(_, n)| **n > 0) {
+            let _ = writeln!(
+                s,
+                "| `{}` | {} | {n} | {} |",
+                code.code(),
+                code.label(),
+                percent(n, total)
+            );
+        }
+        s
+    }
+
+    /// 변형별 실패 예. 주소를 틀린 예, 상세주소를 틀린 예, 결과가 없어야 하는데 다르게 나온 예 순이다.
     pub fn misses(&self) -> String {
         let mut s = String::new();
         let address = self.rows.iter().map(|(code, _, m)| (code, "", m));
@@ -336,7 +492,9 @@ impl Report {
             .details
             .iter()
             .map(|(code, _, m)| (code, " 상세주소", m));
-        for (code, suffix, misses) in address.chain(detail).filter(|(_, _, m)| !m.is_empty()) {
+        let negative = self.negatives.iter().map(|(code, _, m)| (code, "", m));
+        let all = address.chain(detail).chain(negative);
+        for (code, suffix, misses) in all.filter(|(_, _, m)| !m.is_empty()) {
             let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
             let _ = writeln!(s, "[{label}{suffix}]");
             for m in misses {
@@ -345,6 +503,14 @@ impl Report {
         }
         s
     }
+}
+
+/// [`Kind::ALL`] 안의 순서. 모르는 변형은 맨 뒤.
+fn kind_order(code: &str) -> usize {
+    Kind::ALL
+        .iter()
+        .position(|k| k.code() == code)
+        .unwrap_or(usize::MAX)
 }
 
 fn percent(part: usize, whole: usize) -> String {
@@ -427,6 +593,7 @@ mod tests {
     fn detail_counts_only_a_clean_split() {
         let result = |dong: &str, other: &[&str]| MatchResult {
             status: Status::NotFound,
+            code: Code::NotAddress,
             candidates: Vec::new(),
             total: 0,
             explanation: Vec::new(),
@@ -475,6 +642,45 @@ mod tests {
             report.wrong_confirmed_line(),
             "확정했는데 틀린 경우: 7건 (확정 29700건 중. 행정동 + 지번 7)"
         );
+    }
+
+    #[test]
+    fn negatives_are_counted_apart() {
+        let result = |code: Code| MatchResult {
+            status: code.status(),
+            code,
+            candidates: Vec::new(),
+            total: 0,
+            explanation: Vec::new(),
+            reason: None,
+            rest: String::new(),
+            detail: kaddr_core::Detail::default(),
+        };
+        let case = |kind: &str| Case {
+            kind: kind.into(),
+            expected: NO_ANSWER.into(),
+            input: format!("{kind} 입력"),
+            detail: None,
+        };
+        let mut report = Report::new(5);
+        report.add(&case("region_only"), &result(Code::RegionOnly));
+        report.add(&case("region_only"), &result(Code::NotAddress));
+        // 기대 코드가 없는 변형(실제 입력 테스트셋 등)은 없음이기만 하면 된다.
+        report.add(&case("custom"), &result(Code::NotAddress));
+
+        let t = report.negative_tally("region_only").unwrap();
+        assert_eq!((t.n, t.not_found, t.code_ok), (2, 2, 1));
+        assert_eq!(report.negative_tally("custom").unwrap().not_found, 1);
+        // 정답이 있는 표와 처리 코드 분포에는 넣지 않는다.
+        assert_eq!(report.total().n, 0);
+        assert_eq!(report.code_table().lines().count(), 2);
+        assert_eq!(
+            report.negative_confirmed_line(),
+            "결과가 없어야 하는 입력을 확정한 경우: 0건 (3건 중)"
+        );
+        let misses = report.misses();
+        assert!(misses.contains("region_only 입력  →  없음: not_address"));
+        assert!(!misses.contains("custom 입력"));
     }
 
     #[test]

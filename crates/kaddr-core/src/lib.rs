@@ -15,6 +15,8 @@
 //!     Status::Ambiguous => println!("후보 {}개: {:?}", result.total, result.reason),
 //!     Status::NotFound => println!("없음: {:?}", result.reason),
 //! }
+//! // 처리 코드: `road`, `multiple_regions`, `missing_number` 등
+//! println!("{}", result.code.code());
 //! # Ok::<(), kaddr_core::Error>(())
 //! ```
 //!
@@ -38,4 +40,4 @@ pub use detail::Detail;
 pub use error::{Error, Result};
 pub use model::{BuildingLevel, ChangeCode, EmdKind, ExtraInfo, Jibun, RoadAddress, RoadCode};
 pub use parse::FileKind;
-pub use search::{MAX_CANDIDATES, MatchResult, Status, parse_building_number};
+pub use search::{Code, MAX_CANDIDATES, MatchResult, Status, parse_building_number};

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use kaddr_core::{AddressDb, Status};
+use kaddr_core::{AddressDb, Code, Status};
 
 fn sample() -> AddressDb {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample");
@@ -71,9 +71,10 @@ fn underground_must_be_written() {
     // 공식 표기는 지하 건물에 반드시 "지하"를 적으므로, 빠지면 지상 7번을 찾고 없다고 답한다.
     let result = db.search("마바사길 7");
     assert_eq!(result.status, Status::NotFound);
+    assert_eq!(result.code, Code::NoSuchNumber);
     assert_eq!(
         result.reason.as_deref(),
-        Some("도로명과 건물번호가 맞는 주소가 없습니다")
+        Some("도로명은 있지만 그 건물번호가 없습니다")
     );
 }
 
@@ -332,14 +333,18 @@ fn jibun_must_match_mountain_and_region() {
     // 산 7은 있지만 대지 7은 없다.
     let result = db.search("가상동 7");
     assert_eq!(result.status, Status::NotFound);
+    assert_eq!(result.code, Code::NoSuchNumber);
     assert_eq!(
         result.reason.as_deref(),
-        Some("지번이 맞는 주소가 없습니다")
+        Some("동·리 이름은 있지만 그 지번이 없습니다")
     );
     // 가상동 123-4는 가상구에 있다.
+    let result = db.search("경기도 가상군 가상동 123-4");
+    assert_eq!(result.status, Status::NotFound);
+    assert_eq!(result.code, Code::NotInRegion);
     assert_eq!(
-        db.search("경기도 가상군 가상동 123-4").status,
-        Status::NotFound
+        result.reason.as_deref(),
+        Some("지번은 있지만 적은 지역에 없습니다")
     );
 }
 
@@ -374,6 +379,82 @@ fn not_handled_yet() {
         db.search("가나다로 3층").reason.as_deref(),
         Some("도로명 '가나다로' 바로 뒤에 건물번호가 없습니다")
     );
+}
+
+/// 상태마다 처리 코드가 결과를 어떻게 얻었는지, 무엇이 빠졌는지를 나눈다.
+#[test]
+fn codes_tell_how_and_why() {
+    let db = sample();
+    for (input, code, reason) in [
+        ("가나다로 12", Code::Road, None),
+        ("서울특별시 가상구 가상동 123-4", Code::Jibun, None),
+        // 가나다로 12는 가상특별시에 있다.
+        (
+            "경기도 가나다로 12",
+            Code::NotInRegion,
+            Some("도로명과 건물번호는 있지만 적은 지역에 없습니다"),
+        ),
+        (
+            "가나다로 98",
+            Code::NoSuchNumber,
+            Some("도로명은 있지만 그 건물번호가 없습니다"),
+        ),
+        // 폐지된 주소는 적재하지 않으므로 없는 건물번호다.
+        ("가나다로 99", Code::NoSuchNumber, None),
+        ("가나도로 12", Code::UnknownRoad, None),
+        ("가상구 가나도로12", Code::UnknownRoad, None),
+        ("서울특별시 가상구 가나다로", Code::MissingNumber, None),
+        (
+            "서울특별시 가상구 가상동",
+            Code::MissingNumber,
+            Some("동·리 이름 '가상동' 바로 뒤에 지번이 없습니다"),
+        ),
+        (
+            "서울특별시 가상구",
+            Code::RegionOnly,
+            Some("지역 이름 외에 도로명·지번·건물명이 없습니다"),
+        ),
+        ("경기도 가상군 가상읍", Code::RegionOnly, None),
+        (
+            "부재 시 경비실에 맡겨 주세요",
+            Code::NotAddress,
+            Some("주소로 읽을 수 있는 부분이 없습니다"),
+        ),
+        ("-", Code::NotAddress, None),
+        ("010-0000-0000", Code::NotAddress, None),
+        // 번호만 있으면 도로명을 잘못 적었다고 보기 어렵다.
+        ("12345", Code::NotAddress, None),
+        ("", Code::NotAddress, None),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, code, "{input}: {result:?}");
+        assert_eq!(result.status, code.status(), "{input}");
+        if let Some(reason) = reason {
+            assert_eq!(result.reason.as_deref(), Some(reason), "{input}");
+        }
+    }
+
+    // 1:N은 후보가 여러 지역에 걸쳤는지로 나눈다.
+    assert_eq!(
+        two_central_roads().search("중앙로 10").code,
+        Code::MultipleRegions
+    );
+    assert_eq!(
+        shared_jibun().search("공유동 5").code,
+        Code::MultipleBuildings
+    );
+    let db = building_names();
+    assert_eq!(db.search("가상구 별빛타워").code, Code::BuildingName);
+    assert_eq!(db.search("가상구 주택").code, Code::MultipleBuildings);
+}
+
+#[test]
+fn code_strings_are_unique() {
+    let mut seen = std::collections::HashSet::new();
+    for code in Code::ALL {
+        assert!(seen.insert(code.code()), "{code:?}");
+        assert!(!code.label().is_empty());
+    }
 }
 
 /// 지번 하나를 건물 두 채가 함께 쓰는 가상 DB.
@@ -1226,9 +1307,10 @@ fn building_name_without_road_or_jibun() {
 
     let result = db.search("나상구 별빛타워");
     assert_eq!(result.status, Status::NotFound);
+    assert_eq!(result.code, Code::NotInRegion);
     assert_eq!(
         result.reason.as_deref(),
-        Some("건물명이 맞는 주소가 없습니다")
+        Some("건물명은 있지만 적은 지역에 없습니다")
     );
 }
 
@@ -1236,19 +1318,29 @@ fn building_name_without_road_or_jibun() {
 #[test]
 fn building_name_is_not_guessed() {
     let db = building_names();
-    for (input, reason) in [
+    for (input, code, reason) in [
         // 지역이 없으면 찾지 않는다.
-        ("별빛타워", "도로명을 찾지 못했습니다"),
+        (
+            "별빛타워",
+            Code::MissingRegion,
+            "건물명은 있지만 지역이 없어 찾지 않았습니다",
+        ),
         // 주소 낱말(여기서는 도로명)은 건물명으로 읽지 않는다. 은하로 6의 건물명이 `은하로`다.
         (
             "가상특별시 은하로",
+            Code::MissingNumber,
             "도로명 '은하로' 바로 뒤에 건물번호가 없습니다",
         ),
         // 바로 뒤에 번호가 오면 도로명을 잘못 적은 것일 수 있다.
-        ("가상구 별빛타워 10", "도로명을 찾지 못했습니다"),
+        (
+            "가상구 별빛타워 10",
+            Code::UnknownRoad,
+            "도로명을 찾지 못했습니다",
+        ),
     ] {
         let result = db.search(input);
         assert_eq!(result.status, Status::NotFound, "{input}: {result:?}");
+        assert_eq!(result.code, code, "{input}");
         assert_eq!(result.reason.as_deref(), Some(reason), "{input}");
     }
 }

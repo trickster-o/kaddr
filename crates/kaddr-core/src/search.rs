@@ -14,6 +14,7 @@
 //! - 건물번호·지번 뒤나 괄호 안에 적힌 건물명으로 후보 좁히기(시군구 건물명·건축물대장 건물명)
 //! - 도로명·지번 없이 지역과 건물명만 적은 입력 조회(`서울특별시 종로구 정부서울청사`)
 //! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
+//! - 결과를 어떻게 얻었는지, 왜 하나로 정하지 못했는지를 나눈 처리 코드([`Code`])
 //!
 //! 아직 처리하지 않는 입력: 오타, `번지` 표기.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
@@ -51,10 +52,116 @@ impl Status {
     }
 }
 
+/// 처리 코드. 결과를 어떻게 얻었는지, 하나로 정하지 못했다면 왜인지를 나눈 값이다.
+/// 상태([`Status`])보다 잘게 나누며, 코드마다 상태가 하나로 정해진다([`Code::status`]).
+///
+/// 코드 문자열([`Code::code`])은 일괄 처리 결과에 그대로 적을 수 있게 바꾸지 않는다.
+/// 코드는 앞으로 늘어날 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Code {
+    /// 확정: 도로명과 건물번호로 찾았다.
+    Road,
+    /// 확정: 도로명주소로는 못 찾고 지번으로 찾았다.
+    Jibun,
+    /// 확정: 도로명·지번 없이 지역과 건물명으로 찾았다.
+    BuildingName,
+    /// 모호: 후보가 여러 지역(시도·시군구·읍면)에 걸쳐 있다. 지역을 더 적으면 좁혀진다.
+    MultipleRegions,
+    /// 모호: 후보가 한 지역 안에 여럿이다 (같은 지번의 여러 건물 등). 건물명을 적으면 좁혀질 수 있다.
+    MultipleBuildings,
+    /// 없음: 도로명과 건물번호(또는 지번, 건물명)는 주소DB에 있지만 적은 지역에는 없다.
+    NotInRegion,
+    /// 없음: 도로명(또는 동·리 이름)은 있지만 그 건물번호(지번)는 어디에도 없다.
+    NoSuchNumber,
+    /// 없음: 번호는 있지만 그 앞의 도로명·동 이름을 주소DB에서 찾지 못했다.
+    UnknownRoad,
+    /// 없음: 도로명이나 동·리 이름 뒤에 건물번호·지번이 없다.
+    MissingNumber,
+    /// 없음: 건물명은 있지만 지역이 없어 찾지 않았다. 건물명은 전국에서 겹치는 경우가 많다.
+    MissingRegion,
+    /// 없음: 지역 이름만 있다.
+    RegionOnly,
+    /// 없음: 주소로 읽을 수 있는 부분이 없다.
+    NotAddress,
+}
+
+impl Code {
+    /// 바뀌지 않는 영문 코드 (`road`, `multiple_regions`, `not_address` 등).
+    pub fn code(self) -> &'static str {
+        match self {
+            Code::Road => "road",
+            Code::Jibun => "jibun",
+            Code::BuildingName => "building_name",
+            Code::MultipleRegions => "multiple_regions",
+            Code::MultipleBuildings => "multiple_buildings",
+            Code::NotInRegion => "not_in_region",
+            Code::NoSuchNumber => "no_such_number",
+            Code::UnknownRoad => "unknown_road",
+            Code::MissingNumber => "missing_number",
+            Code::MissingRegion => "missing_region",
+            Code::RegionOnly => "region_only",
+            Code::NotAddress => "not_address",
+        }
+    }
+
+    /// 사람이 읽는 짧은 설명.
+    pub fn label(self) -> &'static str {
+        match self {
+            Code::Road => "도로명주소로 찾음",
+            Code::Jibun => "지번주소로 찾음",
+            Code::BuildingName => "건물명으로 찾음",
+            Code::MultipleRegions => "여러 지역에 후보 있음",
+            Code::MultipleBuildings => "한 지역에 후보 여럿",
+            Code::NotInRegion => "적은 지역에 없음",
+            Code::NoSuchNumber => "없는 건물번호·지번",
+            Code::UnknownRoad => "모르는 도로명",
+            Code::MissingNumber => "건물번호·지번 누락",
+            Code::MissingRegion => "지역 누락",
+            Code::RegionOnly => "지역만 있음",
+            Code::NotAddress => "주소 아님",
+        }
+    }
+
+    /// 이 코드의 상태.
+    pub fn status(self) -> Status {
+        match self {
+            Code::Road | Code::Jibun | Code::BuildingName => Status::Confirmed,
+            Code::MultipleRegions | Code::MultipleBuildings => Status::Ambiguous,
+            Code::NotInRegion
+            | Code::NoSuchNumber
+            | Code::UnknownRoad
+            | Code::MissingNumber
+            | Code::MissingRegion
+            | Code::RegionOnly
+            | Code::NotAddress => Status::NotFound,
+        }
+    }
+
+    /// 모든 코드. 상태 순(확정, 모호, 없음)이다.
+    pub const ALL: [Code; 12] = [
+        Code::Road,
+        Code::Jibun,
+        Code::BuildingName,
+        Code::MultipleRegions,
+        Code::MultipleBuildings,
+        Code::NotInRegion,
+        Code::NoSuchNumber,
+        Code::UnknownRoad,
+        Code::MissingNumber,
+        Code::MissingRegion,
+        Code::RegionOnly,
+        Code::NotAddress,
+    ];
+}
+
 /// 주소 문자열 하나를 찾은 결과.
 #[derive(Debug, Clone)]
 pub struct MatchResult<'a> {
+    /// 상태. 언제나 `code.status()`와 같다.
     pub status: Status,
+    /// 처리 코드
+    pub code: Code,
     /// 후보. 시도·시군구·관리번호 순으로 정렬하고 최대 [`MAX_CANDIDATES`]개만 담는다.
     pub candidates: Vec<AddressEntry<'a>>,
     /// 잘라 내기 전의 후보 수
@@ -396,30 +503,35 @@ impl AddressDb {
             }
         }
 
-        let by_road = self.search_road(&tokens, &references, explanation.clone());
+        let Some(road) = self.find_road_part(&tokens) else {
+            // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
+            if let Some(by_jibun) = self.search_jibun(&tokens, &references, explanation.clone()) {
+                return by_jibun;
+            }
+            if let Some(by_name) = self.search_name(&tokens, explanation.clone()) {
+                return by_name;
+            }
+            let (code, reason) = self.why_unread(&tokens);
+            return not_found(explanation, code, reason);
+        };
+        let by_road = self.search_road(&road, &tokens, &references, explanation.clone());
         if by_road.status != Status::NotFound {
             return by_road;
         }
-        let no_road = self.find_road_part(&tokens).is_none();
-        match self.search_jibun(&tokens, &references, explanation.clone()) {
-            // 지번으로도 못 찾았을 때, 입력에 도로명이 아예 없었다면 지번 쪽 이유가 더 알맞다.
-            Some(by_jibun) if by_jibun.status != Status::NotFound || no_road => by_jibun,
-            Some(_) => by_road,
-            // 도로명·건물번호도 지번도 없으면 건물명으로 찾아본다.
-            None if no_road => self.search_name(&tokens, explanation).unwrap_or(by_road),
-            None => by_road,
+        // 지번으로도 못 찾으면 도로명 쪽 이유를 알린다.
+        match self.search_jibun(&tokens, &references, explanation) {
+            Some(by_jibun) if by_jibun.status != Status::NotFound => by_jibun,
+            _ => by_road,
         }
     }
 
     fn search_road<'a>(
         &'a self,
+        road: &RoadPart<'_>,
         tokens: &[&str],
         references: &[&str],
         mut explanation: Vec<String>,
     ) -> MatchResult<'a> {
-        let Some(road) = self.find_road_part(tokens) else {
-            return not_found(explanation, self.why_no_road(tokens));
-        };
         explanation.push(format!("도로명: {}", road.road));
         if road.level != BuildingLevel::Ground {
             explanation.push(format!("건물 위치: {}", road.level.label()));
@@ -466,7 +578,21 @@ impl AddressDb {
             found,
             explanation,
             &tokens[road.next..],
-            "도로명과 건물번호가 맞는 주소가 없습니다",
+            Code::Road,
+            || {
+                let numbered = self.on_road(road.road).any(|e| {
+                    e.main_no() == road.main_no
+                        && e.sub_no() == road.sub_no
+                        && e.level() == road.level
+                });
+                if numbered {
+                    let reason = "도로명과 건물번호는 있지만 적은 지역에 없습니다";
+                    (Code::NotInRegion, reason.to_owned())
+                } else {
+                    let reason = "도로명은 있지만 그 건물번호가 없습니다";
+                    (Code::NoSuchNumber, reason.to_owned())
+                }
+            },
             |n| format!("같은 도로명·건물번호가 {n}곳에 있습니다"),
         )
     }
@@ -491,14 +617,10 @@ impl AddressDb {
 
         let index = self.index();
         let key = (jibun.mountain, jibun.main_no, jibun.sub_no);
-        let legal =
-            self.jibun_candidates(index.jibun_hits(self, place, key), false, &jibun, &region);
-        let mut admin = self.jibun_candidates(
-            index.admin_jibun_hits(self, place, key),
-            true,
-            &jibun,
-            &region,
-        );
+        let legal_hits = index.jibun_hits(self, place, key);
+        let admin_hits = index.admin_jibun_hits(self, place, key);
+        let legal = self.jibun_candidates(legal_hits, false, &jibun, &region);
+        let mut admin = self.jibun_candidates(admin_hits, true, &jibun, &region);
         // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
         admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
         region.explain(
@@ -544,7 +666,24 @@ impl AddressDb {
             found,
             explanation,
             &tokens[jibun.next..],
-            "지번이 맞는 주소가 없습니다",
+            Code::Jibun,
+            || {
+                // 지역 조건 없이 다시 찾아 그 지번이 어딘가에 있는지 본다.
+                let anywhere = Region::default();
+                let exists = !self
+                    .jibun_candidates(legal_hits, false, &jibun, &anywhere)
+                    .is_empty()
+                    || !self
+                        .jibun_candidates(admin_hits, true, &jibun, &anywhere)
+                        .is_empty();
+                if exists {
+                    let reason = "지번은 있지만 적은 지역에 없습니다";
+                    (Code::NotInRegion, reason.to_owned())
+                } else {
+                    let reason = "동·리 이름은 있지만 그 지번이 없습니다";
+                    (Code::NoSuchNumber, reason.to_owned())
+                }
+            },
             |n| {
                 if both {
                     format!("법정동으로 읽은 건물과 행정동으로 읽은 건물이 모두 있습니다 ({n}곳)")
@@ -733,7 +872,12 @@ impl AddressDb {
             found,
             explanation,
             &tokens[at + len..],
-            "건물명이 맞는 주소가 없습니다",
+            Code::BuildingName,
+            // 건물명 색인에 있는 이름만 맞춰 보므로 그 이름의 건물은 어딘가에 있다.
+            || {
+                let reason = "건물명은 있지만 적은 지역에 없습니다";
+                (Code::NotInRegion, reason.to_owned())
+            },
             |n| format!("같은 건물명이 {n}곳에 있습니다"),
         ))
     }
@@ -933,11 +1077,38 @@ impl AddressDb {
             .find(|reading| reading.iter().all(|a| self.has_name(a.sido, SIDO)))
     }
 
-    fn why_no_road(&self, tokens: &[&str]) -> String {
-        match tokens.iter().find(|t| self.has_name(t, ROAD)) {
-            Some(road) => format!("도로명 '{road}' 바로 뒤에 건물번호가 없습니다"),
-            None => "도로명을 찾지 못했습니다".to_owned(),
+    /// 도로명주소·지번·건물명 어느 것으로도 읽지 못한 입력에서 무엇이 빠졌는지 가린다.
+    fn why_unread(&self, tokens: &[&str]) -> (Code, String) {
+        if let Some(road) = tokens.iter().find(|t| self.has_name(t, ROAD)) {
+            let reason = format!("도로명 '{road}' 바로 뒤에 건물번호가 없습니다");
+            return (Code::MissingNumber, reason);
         }
+        // 번호 앞에 무언가 적혀 있으면 도로명을 잘못 적었거나 주소DB에 없는 도로명이다.
+        let numbered = tokens.iter().enumerate().any(|(i, token)| {
+            let head = token.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+            parse_building_number(&token[head.len()..]).is_some() && (i > 0 || !head.is_empty())
+        });
+        if numbered {
+            return (Code::UnknownRoad, "도로명을 찾지 못했습니다".to_owned());
+        }
+        let place = tokens.iter().find(|t| {
+            let kinds = self.name_kinds(t);
+            kinds & (PLACE | ADMIN) != 0 && kinds & (SIDO | SIGUNGU | EUP_MYEON) == 0
+        });
+        if let Some(place) = place {
+            let reason = format!("동·리 이름 '{place}' 바로 뒤에 지번이 없습니다");
+            return (Code::MissingNumber, reason);
+        }
+        if !self.name_parts(tokens).is_empty() {
+            let reason = "건물명은 있지만 지역이 없어 찾지 않았습니다";
+            return (Code::MissingRegion, reason.to_owned());
+        }
+        if tokens.iter().any(|t| self.is_region_name(t)) {
+            let reason = "지역 이름 외에 도로명·지번·건물명이 없습니다";
+            return (Code::RegionOnly, reason.to_owned());
+        }
+        let reason = "주소로 읽을 수 있는 부분이 없습니다";
+        (Code::NotAddress, reason.to_owned())
     }
 }
 
@@ -1047,19 +1218,41 @@ fn region_order(a: &AddressEntry<'_>, b: &AddressEntry<'_>) -> Ordering {
         .then_with(|| a.cmp_mgmt_no(b))
 }
 
+/// 모호한 후보를 나누는 지역: 시도, 시군구, 읍면. 동 지역의 법정동은 넣지 않는다.
+fn area_of<'e>(e: &AddressEntry<'e>) -> (&'e str, &'e str, &'e str) {
+    let eup_myeon = match e.emd_kind() {
+        EmdKind::EupMyeon => e.emd_name(),
+        _ => "",
+    };
+    (e.sido(), e.sigungu(), eup_myeon)
+}
+
 /// 정렬된 후보 목록으로 결과를 조립한다. `rest`는 건물번호(또는 지번) 뒤에 남은 토큰이다.
+/// `matched`는 후보가 하나일 때의 코드, `not_found`는 후보가 없을 때의 코드와 이유다.
 fn finish<'a>(
     mut found: Vec<AddressEntry<'a>>,
     mut explanation: Vec<String>,
     rest: &[&str],
-    not_found_reason: &str,
+    matched: Code,
+    not_found: impl FnOnce() -> (Code, String),
     ambiguous_reason: impl Fn(usize) -> String,
 ) -> MatchResult<'a> {
     let total = found.len();
-    let (status, reason) = match total {
-        0 => (Status::NotFound, Some(not_found_reason.to_owned())),
-        1 => (Status::Confirmed, None),
-        n => (Status::Ambiguous, Some(ambiguous_reason(n))),
+    let (code, reason) = match found.as_slice() {
+        [] => {
+            let (code, reason) = not_found();
+            (code, Some(reason))
+        }
+        [_] => (matched, None),
+        // 잘라 내기 전의 후보 전체로 가린다.
+        [first, others @ ..] => {
+            let code = if others.iter().any(|e| area_of(e) != area_of(first)) {
+                Code::MultipleRegions
+            } else {
+                Code::MultipleBuildings
+            };
+            (code, Some(ambiguous_reason(total)))
+        }
     };
     found.truncate(MAX_CANDIDATES);
     // 상세주소 자리의 건물명·법정동명은 후보에서 가져온다. 읍면은 본문에 들어가므로 참고항목이 아니다.
@@ -1073,7 +1266,8 @@ fn finish<'a>(
     let detail = crate::detail::split(rest, &names);
     detail.explain(&mut explanation);
     MatchResult {
-        status,
+        status: code.status(),
+        code,
         candidates: found,
         total,
         explanation,
@@ -1083,9 +1277,10 @@ fn finish<'a>(
     }
 }
 
-fn not_found<'a>(explanation: Vec<String>, reason: String) -> MatchResult<'a> {
+fn not_found<'a>(explanation: Vec<String>, code: Code, reason: String) -> MatchResult<'a> {
     MatchResult {
-        status: Status::NotFound,
+        status: code.status(),
+        code,
         candidates: Vec::new(),
         total: 0,
         explanation,

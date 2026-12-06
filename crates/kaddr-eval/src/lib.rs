@@ -11,12 +11,19 @@ pub mod variants;
 
 use kaddr_core::{AddressDb, AddressEntry};
 
-use crate::report::{Case, Report};
+use crate::report::{Case, NO_ANSWER, Report};
 use crate::rng::Rng;
 
 /// 주소 `count`개를 뽑아 변형마다 테스트 한 건씩 만든다. 같은 DB와 시드면 결과가 같다.
 pub fn generate(db: &AddressDb, count: usize, seed: u64) -> Vec<Case> {
     let entries: Vec<AddressEntry<'_>> = db.entries().collect();
+    let mut sidos: Vec<&str> = Vec::new();
+    for e in &entries {
+        if !sidos.contains(&e.sido()) {
+            sidos.push(e.sido());
+        }
+    }
+    sidos.sort_unstable();
     let mut rng = Rng::new(seed);
     let mut picked = rng.sample_indices(entries.len(), count);
     // 뽑은 순서가 아니라 DB 순서로 두면 파일을 비교하기 쉽다.
@@ -30,6 +37,15 @@ pub fn generate(db: &AddressDb, count: usize, seed: u64) -> Vec<Case> {
                 expected: entry.mgmt_no(),
                 input: v.input,
                 detail: v.detail,
+            });
+        }
+        // 결과가 없어야 하는 입력은 맨 뒤에 둔다. 난수를 쓰지 않아 앞의 변형은 그대로다.
+        for v in variants::negatives(entry, db, &sidos) {
+            cases.push(Case {
+                kind: v.kind.code().to_owned(),
+                expected: NO_ANSWER.to_owned(),
+                input: v.input,
+                detail: None,
             });
         }
     }

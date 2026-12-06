@@ -116,6 +116,19 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize) -> Result<()> {
     print!("{}", report.table());
     println!();
     println!("{}", report.wrong_confirmed_line());
+    println!();
+    println!("처리 코드 (정답이 있는 테스트)");
+    println!();
+    print!("{}", report.code_table());
+    let negatives = report.negative_table();
+    if !negatives.is_empty() {
+        println!();
+        println!("결과가 없어야 하는 입력");
+        println!();
+        print!("{negatives}");
+        println!();
+        println!("{}", report.negative_confirmed_line());
+    }
     let details = report.detail_table();
     if !details.is_empty() {
         println!();

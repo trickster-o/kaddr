@@ -5,7 +5,7 @@
 //! 약칭·옛 이름 표는 **입력을 만드는 데만** 쓴다. 검색 엔진은 이 표를 보지 않는다.
 
 use kaddr_core::format::building_number;
-use kaddr_core::{AddressEntry, EmdKind};
+use kaddr_core::{AddressDb, AddressEntry, Code, EmdKind, RoadQuery};
 
 use crate::rng::Rng;
 
@@ -64,10 +64,19 @@ pub enum Kind {
     JibunName,
     /// 도로명·지번 없이 시도·시군구·읍면 + 건물명 (서울특별시 종로구 정부서울청사)
     NameOnly,
+    // 아래는 결과가 없어야 하는 입력이다. 정답 관리번호 대신 `-`를 적는다.
+    /// 건물번호 없이 도로명까지만 (서울특별시 종로구 세종대로)
+    MissingNumber,
+    /// 시도·시군구·읍면만 (서울특별시 종로구)
+    RegionOnly,
+    /// 그 도로명에 없는 건물번호 (본번 + 10000). 같은 도로명이 전국 어디에도 그 번호를 쓰지 않을 때만
+    NoSuchNumber,
+    /// 다른 시도 + 도로명·건물번호. 그 시도에 같은 도로명·건물번호가 없을 때만
+    NotInRegion,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 26] = [
+    pub const ALL: [Kind; 30] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -94,6 +103,10 @@ impl Kind {
         Kind::NoSigunguName,
         Kind::JibunName,
         Kind::NameOnly,
+        Kind::MissingNumber,
+        Kind::RegionOnly,
+        Kind::NoSuchNumber,
+        Kind::NotInRegion,
     ];
 
     /// 테스트셋 파일에 적는 이름.
@@ -125,6 +138,10 @@ impl Kind {
             Kind::NoSigunguName => "no_sigungu_name",
             Kind::JibunName => "jibun_name",
             Kind::NameOnly => "name_only",
+            Kind::MissingNumber => "missing_number",
+            Kind::RegionOnly => "region_only",
+            Kind::NoSuchNumber => "no_such_number",
+            Kind::NotInRegion => "not_in_region",
         }
     }
 
@@ -161,6 +178,10 @@ impl Kind {
             Kind::NoSigunguName => "시군구 생략 + 건물명",
             Kind::JibunName => "지번주소 + 건물명",
             Kind::NameOnly => "건물명 (도로명·지번 없이)",
+            Kind::MissingNumber => "도로명까지만 (건물번호 없음)",
+            Kind::RegionOnly => "지역만",
+            Kind::NoSuchNumber => "없는 건물번호",
+            Kind::NotInRegion => "다른 시도 + 도로명·건물번호",
         }
     }
 
@@ -193,6 +214,21 @@ impl Kind {
             Kind::NoSigunguName => "서울특별시 세종대로 209 정부서울청사",
             Kind::JibunName => "서울특별시 종로구 세종로 77-6 정부서울청사",
             Kind::NameOnly => "서울특별시 종로구 정부서울청사",
+            Kind::MissingNumber => "서울특별시 종로구 세종대로",
+            Kind::RegionOnly => "서울특별시 종로구",
+            Kind::NoSuchNumber => "서울특별시 종로구 세종대로 10209",
+            Kind::NotInRegion => "부산광역시 세종대로 209",
+        }
+    }
+
+    /// 결과가 없어야 하는 변형이 받아야 할 처리 코드. 다른 변형은 `None`.
+    pub fn expected_code(self) -> Option<Code> {
+        match self {
+            Kind::MissingNumber => Some(Code::MissingNumber),
+            Kind::RegionOnly => Some(Code::RegionOnly),
+            Kind::NoSuchNumber => Some(Code::NoSuchNumber),
+            Kind::NotInRegion => Some(Code::NotInRegion),
+            _ => None,
         }
     }
 }
@@ -366,6 +402,13 @@ impl<'a> Parts<'a> {
         out.join(" ")
     }
 
+    /// `시도 시군구 [읍면]`.
+    fn region_text(&self) -> String {
+        let mut out = vec![self.sido];
+        out.extend(self.region.iter().copied());
+        out.join(" ")
+    }
+
     /// 시군구·읍면 자리에 `dong`을 넣은 `시도 동 도로명 [지하] 번호`.
     fn with_dong(&self, dong: &str) -> String {
         let mut out = vec![self.sido, dong, self.road_name];
@@ -456,6 +499,47 @@ pub struct Variant {
     pub input: String,
     /// 정답 상세주소 (동·층·호를 공식 순서로 띄어 쓴 것). 상세주소 변형에만 있다.
     pub detail: Option<String>,
+}
+
+/// 주소 하나로 만들 수 있는, 결과가 없어야 하는 입력. 난수를 쓰지 않는다.
+/// `sidos`는 주소DB에 있는 시도명 (이름순)이다.
+pub fn negatives(e: &AddressEntry<'_>, db: &AddressDb, sidos: &[&str]) -> Vec<Variant> {
+    let p = Parts::new(e);
+    let region = p.region_text();
+    let mut out = vec![
+        (Kind::MissingNumber, format!("{region} {}", p.road_name)),
+        (Kind::RegionOnly, region.clone()),
+    ];
+    let exists = |sido: Option<&str>, main_no: u32, sub_no: u32| {
+        let query = RoadQuery {
+            sido,
+            sigungu: None,
+            road_name: p.road_name,
+            main_no,
+            sub_no,
+        };
+        !db.find_by_road(&query).is_empty()
+    };
+    let number = e.main_no() + 10_000;
+    if !exists(None, number, 0) {
+        out.push((
+            Kind::NoSuchNumber,
+            format!("{region} {} {number}", p.road_name),
+        ));
+    }
+    let other = sidos
+        .iter()
+        .find(|&&s| s != p.sido && !exists(Some(s), e.main_no(), e.sub_no()));
+    if let Some(other) = other {
+        out.push((Kind::NotInRegion, p.without_region(other)));
+    }
+    out.into_iter()
+        .map(|(kind, input)| Variant {
+            kind,
+            input,
+            detail: None,
+        })
+        .collect()
 }
 
 /// 주소 하나로 만들 수 있는 모든 변형.
