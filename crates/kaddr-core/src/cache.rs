@@ -310,6 +310,7 @@ impl AddressDb {
             registry_names,
             index,
             typo_index: OnceLock::new(),
+            mgmt_order: OnceLock::new(),
         })
     }
 }

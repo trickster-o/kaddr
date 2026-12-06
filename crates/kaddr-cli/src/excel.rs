@@ -29,6 +29,8 @@ pub struct ExcelTable {
     pub sheet_names: Vec<String>,
     pub active_sheet: String,
     pub rows: Vec<Vec<String>>,
+    /// `rows`와 같은 순서의 엑셀 행 번호(1부터). 빈 행을 건너뛰어도 원본 위치를 알 수 있다.
+    pub row_numbers: Vec<usize>,
     pub total_non_empty_rows: usize,
     pub max_cols: usize,
     pub truncated: bool,
@@ -67,13 +69,14 @@ pub fn read_xlsx_rows(
     let sheet_xml = read_zip_text(&entries, bytes, &sheet_path)?
         .ok_or_else(|| format!("시트 파일 `{sheet_path}`를 찾을 수 없습니다"))?;
 
-    let (rows, total_non_empty_rows, max_cols, truncated) =
+    let (rows, row_numbers, total_non_empty_rows, max_cols, truncated) =
         parse_worksheet(&sheet_xml, &shared_strings, max_rows);
 
     Ok(ExcelTable {
         sheet_names,
         active_sheet,
         rows,
+        row_numbers,
         total_non_empty_rows,
         max_cols,
         truncated,
@@ -818,8 +821,10 @@ fn parse_worksheet(
     xml: &str,
     shared_strings: &[String],
     max_rows: usize,
-) -> (Vec<Vec<String>>, usize, usize, bool) {
+) -> (Vec<Vec<String>>, Vec<usize>, usize, usize, bool) {
     let mut rows = Vec::new();
+    let mut row_numbers = Vec::new();
+    let mut last_row_no = 0usize;
     let mut total_non_empty = 0usize;
     let mut max_cols = 0usize;
     let mut truncated = false;
@@ -838,6 +843,11 @@ fn parse_worksheet(
         let Some(gt) = after.find('>') else {
             break;
         };
+        // `r` 속성이 없으면 바로 앞 행의 다음 번호로 본다.
+        let row_no = extract_attr(&after[..gt], "r")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(last_row_no + 1);
+        last_row_no = row_no;
         if after[..gt].ends_with('/') {
             rest = &after[gt + 1..];
             continue;
@@ -929,12 +939,13 @@ fn parse_worksheet(
         }
         if rows.len() < max_rows {
             rows.push(cells);
+            row_numbers.push(row_no);
         } else {
             truncated = true;
         }
     }
 
-    (rows, total_non_empty, max_cols, truncated)
+    (rows, row_numbers, total_non_empty, max_cols, truncated)
 }
 
 #[cfg(test)]

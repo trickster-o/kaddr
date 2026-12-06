@@ -199,3 +199,19 @@ fn check_reports_counts_and_links() {
     assert_eq!(r.addresses_without_extra, 1);
     assert_eq!(r.problems().len(), 3);
 }
+
+#[test]
+fn get_finds_every_address_by_management_number_and_marks_abolished() {
+    let db = load();
+    for entry in db.entries() {
+        let found = db.get(&entry.mgmt_no()).expect("current address is found");
+        assert_eq!(found.mgmt_no(), entry.mgmt_no());
+        assert!(!found.is_abolished());
+    }
+    let abolished = db
+        .get("1199010100100040000000001")
+        .expect("abolished row is kept");
+    assert!(abolished.is_abolished());
+    assert!(db.get("1199010100199990000000001").is_none());
+    assert!(db.get("관리번호").is_none());
+}

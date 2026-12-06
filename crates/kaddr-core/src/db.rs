@@ -152,6 +152,8 @@ pub struct AddressDb {
     pub(crate) index: OnceLock<Index>,
     /// 도로명 오타를 처음 고쳐 읽을 때 만든다. 데이터를 더하면 지운다.
     pub(crate) typo_index: OnceLock<TypoIndex>,
+    /// 관리번호 순으로 정렬한 `addrs` 행 번호. 관리번호로 처음 찾을 때 만든다. 데이터를 더하면 지운다.
+    pub(crate) mgmt_order: OnceLock<Vec<u32>>,
 }
 
 /// 도로명주소 한 건. 주소DB 안의 값을 가리키기만 하므로 복사해도 싸다.
@@ -262,6 +264,11 @@ impl<'a> AddressEntry<'a> {
 
     pub(crate) fn mgmt_key(&self) -> u128 {
         self.db.addr_mgmt[self.i as usize]
+    }
+
+    /// 폐지된 주소인지 (`이동사유코드` 63). 일반 검색 결과에는 나오지 않고 [`AddressDb::get`]으로만 얻는다.
+    pub fn is_abolished(&self) -> bool {
+        self.addr().abolished
     }
 
     /// 12자리 도로명코드.
@@ -558,6 +565,7 @@ impl AddressDb {
     fn add_rows(&mut self, text: &str, label: &str) -> Result<(FileKind, usize)> {
         self.index = OnceLock::new();
         self.typo_index = OnceLock::new();
+        self.mgmt_order = OnceLock::new();
         let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
         let mut rows = 0;
         let kind = parse::visit_rows(text, label, |row, ctx| {
@@ -740,11 +748,22 @@ impl AddressDb {
             .filter_map(|i| self.entry_at(i))
     }
 
-    /// 관리번호로 찾는다.
+    /// 관리번호로 찾는다. 폐지된 주소도 돌려주므로 현재 주소만 원하면 [`AddressEntry::is_abolished`]를 확인한다.
+    /// 같은 관리번호가 여러 행이면 파일에서 먼저 읽은 행이다.
+    ///
+    /// 처음 부를 때 관리번호 정렬 순서(행당 4바이트)를 만들고, 이후에는 이진 탐색한다.
     pub fn get(&self, mgmt_no: &str) -> Option<AddressEntry<'_>> {
         let key = mgmt_key(mgmt_no)?;
-        let i = self.addr_mgmt.iter().position(|&k| k == key)?;
-        self.entry_at(to_u32(i))
+        let order = self.mgmt_order.get_or_init(|| {
+            let mut order: Vec<u32> = (0..to_u32(self.addr_mgmt.len())).collect();
+            // 안정 정렬이라 같은 관리번호끼리는 파일 순서가 유지된다.
+            order.sort_by_key(|&i| self.addr_mgmt[i as usize]);
+            order
+        });
+        let first = order.partition_point(|&i| self.addr_mgmt[i as usize] < key);
+        let &i = order.get(first)?;
+        (self.addr_mgmt[i as usize] == key).then_some(())?;
+        self.entry_at(i)
     }
 
     /// 도로명과 건물번호가 정확히 일치하는 주소를 찾는다. 지하·공중·수상 여부는 보지 않는다.

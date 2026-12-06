@@ -1,7 +1,7 @@
 //! 로컬 사용자 사전 (`kaddr-dict.tsv`) — 내가 고친 주소 기억하기.
 //!
 //! 검토 화면에서 수동 확정·추천 채택하거나 사용자가 직접 등록한 매핑(사내 약칭, 자주 틀리는
-//! 거래처 주소, 도로명 개명·신축 건물 등)을 사람도 열어 볼 수 있는 UTF-8 TSV 파일에 저장하고
+//! 거래처 주소 등)을 사람도 열어 볼 수 있는 UTF-8 TSV 파일에 저장하고
 //! 다음 단건 조회·일괄 정제(`kaddr search --dict`, `kaddr ui`)에서 자동으로 재사용한다.
 
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use kaddr_core::parse::decode;
-use kaddr_core::{AddressDb, AddressEntry, Detail};
+use kaddr_core::{AddressDb, AddressEntry, Detail, Status};
 
 const HEADER: &str = "pattern\tmgmt_no\troad_address\tdetail\tnote";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -24,12 +24,48 @@ pub struct DictEntry {
     pub pattern: String,
     /// 영구 불변 25자리 건물관리번호 (DB에 있으면 최신 공식 주소·영문주소·정부 코드로 자동 연결)
     pub mgmt_no: String,
-    /// 표시·예비용 표준 도로명주소 (DB에 없는 신축 주소일 때도 사용)
+    /// 표시·예비용 표준 도로명주소. 관리번호가 없으면 이 주소를 검색해 하나로 확정될 때만 적용한다
+    /// (DB에 없는 주소는 확인할 수 없으므로 적용하지 않는다).
     pub road_address: String,
     /// 고정 상세주소 (비어 있으면 입력 뒤에 붙은 상세주소를 그대로 이어 받는다)
     pub detail: String,
     /// 메모 (예: 거래처 약칭, 검토 탭 수동 확정, 옛 도로명 이력)
     pub note: String,
+}
+
+/// DB와 대조해 확정해도 된다고 확인한 사전 적중. [`UserDict::find`]가 만든다.
+#[derive(Clone)]
+pub struct DictMatch<'d, 'db> {
+    pub entry: &'d DictEntry,
+    /// 사전 항목이 가리키는 현재(폐지되지 않은) 주소
+    pub address: AddressEntry<'db>,
+    /// 표준 표기로 정리한 상세주소 (`3F` → `3층`)
+    pub detail_text: String,
+    pub detail: Option<Detail>,
+    /// 정확 일치인지(`false`이면 앞부분 패턴 + 뒤쪽 상세주소 매칭)
+    pub prefix_match: bool,
+}
+
+/// 사전 항목이 DB의 어떤 주소와 이어지는지.
+#[derive(Clone, Copy)]
+pub enum DbLink<'a> {
+    /// 현재 주소와 이어진다.
+    Active(AddressEntry<'a>),
+    /// 관리번호가 가리키는 주소가 폐지되었다.
+    Abolished,
+    /// DB에서 찾지 못했다(없는 관리번호, 확정되지 않는 저장 주소).
+    Missing,
+}
+
+impl DbLink<'_> {
+    /// API·화면에 쓰는 상태 이름: `active`, `abolished`, `missing`.
+    pub fn key(&self) -> &'static str {
+        match self {
+            DbLink::Active(_) => "active",
+            DbLink::Abolished => "abolished",
+            DbLink::Missing => "missing",
+        }
+    }
 }
 
 /// 사용자 사전 매칭 결과.
@@ -147,22 +183,28 @@ impl UserDict {
         out
     }
 
-    fn insert_in_memory(&mut self, entry: DictEntry) {
+    /// 메모리에서만 항목을 넣거나 바꾸고, 같은 패턴의 이전 항목을 돌려준다.
+    fn insert_in_memory(&mut self, entry: DictEntry) -> Option<DictEntry> {
         let key = Self::normalize_key(&entry.pattern);
         if key.is_empty() {
-            return;
+            return None;
         }
         if let Some(&idx) = self.by_key.get(&key) {
-            self.entries[idx] = entry;
+            Some(std::mem::replace(&mut self.entries[idx], entry))
         } else {
             let idx = self.entries.len();
             self.entries.push(entry);
             self.by_key.insert(key, idx);
+            None
         }
     }
 
     /// 항목을 추가하거나 같은 패턴을 갱신하고 디스크에 원자적으로 저장한다.
-    pub fn upsert(&mut self, entry: DictEntry) -> Result<()> {
+    /// 같은 패턴의 이전 항목이 있었으면 돌려준다(되돌리기용).
+    ///
+    /// 바꾼 사본을 먼저 저장하고, 저장에 성공했을 때만 메모리 사전에 반영한다.
+    /// 저장에 실패하면 현재 사전은 바뀌지 않는다.
+    pub fn upsert(&mut self, entry: DictEntry) -> Result<Option<DictEntry>> {
         let key = Self::normalize_key(&entry.pattern);
         if key.is_empty() {
             anyhow::bail!("기억할 입력 패턴이 비어 있습니다");
@@ -170,22 +212,30 @@ impl UserDict {
         if entry.mgmt_no.is_empty() && entry.road_address.is_empty() {
             anyhow::bail!("연결할 표준 주소 또는 건물관리번호가 필요합니다");
         }
-        self.insert_in_memory(entry);
-        self.save()
+        let mut next = self.clone();
+        let previous = next.insert_in_memory(entry);
+        next.save()?;
+        *self = next;
+        Ok(previous)
     }
 
     /// 패턴에 해당하는 항목을 삭제하고 디스크에 저장한다. 삭제된 항목이 있으면 `true`.
+    /// 저장에 실패하면 현재 사전은 바뀌지 않는다.
     pub fn remove(&mut self, pattern: &str) -> Result<bool> {
         let key = Self::normalize_key(pattern);
-        let Some(idx) = self.by_key.remove(&key) else {
+        if !self.by_key.contains_key(&key) {
             return Ok(false);
-        };
-        self.entries.remove(idx);
-        self.by_key.clear();
-        for (i, e) in self.entries.iter().enumerate() {
-            self.by_key.insert(Self::normalize_key(&e.pattern), i);
         }
-        self.save()?;
+        let mut next = self.clone();
+        if let Some(idx) = next.by_key.remove(&key) {
+            next.entries.remove(idx);
+        }
+        next.by_key.clear();
+        for (i, e) in next.entries.iter().enumerate() {
+            next.by_key.insert(Self::normalize_key(&e.pattern), i);
+        }
+        next.save()?;
+        *self = next;
         Ok(true)
     }
 
@@ -210,31 +260,86 @@ impl UserDict {
             });
         }
 
-        // 앞부분 패턴 + 뒤쪽 상세주소 일치 (가장 긴 패턴 우선)
-        let mut best: Option<(usize, &DictEntry, &str)> = None;
-        for (key, &idx) in &self.by_key {
-            let entry = &self.entries[idx];
-            if !entry.detail.is_empty() || key.len() >= norm.len() {
+        // 앞부분 패턴 + 뒤쪽 상세주소 일치 (가장 긴 패턴 우선).
+        // 공백·쉼표 자리마다 그 앞부분을 키로 찾으므로 사전 크기와 상관없이 입력 길이만큼만 찾는다.
+        for (pos, c) in norm.char_indices().rev() {
+            if c != ' ' && c != ',' {
                 continue;
             }
-            let Some(rest) = norm.strip_prefix(key.as_str()) else {
+            let Some(&idx) = self.by_key.get(&norm[..pos]) else {
                 continue;
             };
-            let sep_ok = rest.starts_with(' ') || rest.starts_with(',');
-            if !sep_ok {
+            let entry = &self.entries[idx];
+            if !entry.detail.is_empty() {
                 continue;
             }
-            let trailing = rest.trim_start_matches([' ', ',']).trim();
+            let trailing = norm[pos..].trim_start_matches([' ', ',']).trim();
             if trailing.is_empty() {
                 continue;
             }
-            if best.is_none_or(|(best_len, _, _)| key.len() > best_len) {
-                best = Some((key.len(), entry, trailing));
-            }
+            return Some(DictHit {
+                entry,
+                detail: trailing.to_owned(),
+                prefix_match: true,
+            });
         }
-        best.map(|(_, entry, trailing)| DictHit {
-            entry,
-            detail: trailing.to_owned(),
+        None
+    }
+
+    /// 입력에 맞는 사전 항목을 찾고, DB와 대조해 확정해도 되는 경우만 돌려준다.
+    ///
+    /// - 항목이 현재 주소와 이어지지 않으면(폐지·미수록) 적용하지 않는다.
+    /// - 앞부분 일치는 남은 입력이 동·층·호·건물명 같은 상세주소로만 읽히고,
+    ///   원문을 그대로 검색했을 때 다른 건물로 확정되지 않을 때만 적용한다.
+    ///   (`가나다로` → 12번 항목이 `가나다로 15-3`까지 잡지 않게 한다)
+    ///
+    /// `None`이면 호출한 쪽은 일반 검색으로 넘어간다.
+    pub fn find<'d, 'db>(&'d self, db: &'db AddressDb, input: &str) -> Option<DictMatch<'d, 'db>> {
+        let hit = self.lookup(input)?;
+        let DbLink::Active(address) = link_entry(db, hit.entry) else {
+            return None;
+        };
+        if hit.prefix_match && starts_with_bare_number(&hit.detail) {
+            // 패턴 바로 뒤의 맨 번호(`12`, `15-3`)는 호수보다 건물번호일 가능성이 크다.
+            return None;
+        }
+        if !hit.prefix_match {
+            let (detail_text, detail) = parse_hit_detail(db, Some(address), &hit.detail);
+            return Some(DictMatch {
+                entry: hit.entry,
+                address,
+                detail_text,
+                detail,
+                prefix_match: false,
+            });
+        }
+
+        let whole = db.search(input);
+        if whole.status == Status::Confirmed
+            && whole
+                .best()
+                .is_some_and(|e| e.mgmt_no() != address.mgmt_no())
+        {
+            return None;
+        }
+        let probe = db.search(&format!("{} {}", address.road_address(), hit.detail));
+        let same_building = probe.status == Status::Confirmed
+            && probe
+                .best()
+                .is_some_and(|e| e.mgmt_no() == address.mgmt_no());
+        if !same_building || !probe.detail.other.is_empty() {
+            return None;
+        }
+        let detail_text = probe.detail.text();
+        Some(DictMatch {
+            entry: hit.entry,
+            address,
+            detail_text: if detail_text.is_empty() {
+                hit.detail.clone()
+            } else {
+                detail_text
+            },
+            detail: Some(probe.detail),
             prefix_match: true,
         })
     }
@@ -293,20 +398,39 @@ impl UserDict {
     }
 }
 
-/// 사용자 사전 항목의 `mgmt_no`로 DB 항목을 찾는다.
-pub fn resolve_entry<'a>(db: &'a AddressDb, entry: &DictEntry) -> Option<AddressEntry<'a>> {
+/// 첫 토큰이 `12`나 `15-3`처럼 숫자(와 하이픈)만으로 되어 있는지.
+fn starts_with_bare_number(text: &str) -> bool {
+    let first = text.split([' ', ',']).next().unwrap_or("");
+    let mut parts = first.splitn(2, '-');
+    let main = parts.next().unwrap_or("");
+    let sub_ok = parts
+        .next()
+        .is_none_or(|sub| !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_digit()));
+    !main.is_empty() && main.bytes().all(|b| b.is_ascii_digit()) && sub_ok
+}
+
+/// 사전 항목이 DB의 어떤 주소와 이어지는지 확인한다.
+///
+/// 관리번호가 있으면 관리번호로만 판단한다. 관리번호가 가리키는 주소가 폐지되었으면
+/// 저장 주소로 다시 찾지 않는다(폐지 후 다른 건물이 같은 주소를 받았을 수 있다).
+/// 관리번호가 없으면 저장 주소를 검색해 하나로 확정될 때만 이어진 것으로 본다.
+pub fn link_entry<'a>(db: &'a AddressDb, entry: &DictEntry) -> DbLink<'a> {
     if !entry.mgmt_no.is_empty() {
-        if let Some(found) = db.get(&entry.mgmt_no) {
-            return Some(found);
-        }
+        return match db.get(&entry.mgmt_no) {
+            Some(found) if found.is_abolished() => DbLink::Abolished,
+            Some(found) => DbLink::Active(found),
+            None => DbLink::Missing,
+        };
     }
     if !entry.road_address.is_empty() {
         let res = db.search(&entry.road_address);
-        if res.status == kaddr_core::Status::Confirmed {
-            return res.candidates.into_iter().next();
+        if res.status == Status::Confirmed {
+            if let Some(found) = res.candidates.into_iter().next() {
+                return DbLink::Active(found);
+            }
         }
     }
-    None
+    DbLink::Missing
 }
 
 /// 사전 적중 시 상세주소 문자열과 파싱된 `Detail`을 함께 돌려준다 (`3F` → `3층` 등).
@@ -328,15 +452,6 @@ pub fn parse_hit_detail(
         }
     }
     (trimmed.to_owned(), None)
-}
-
-/// 사전 적중 시 상세주소 문자열을 DB 표준 상세주소로 정규화한다 (`3F` → `3층` 등).
-pub fn normalize_hit_detail(
-    db: &AddressDb,
-    entry: Option<AddressEntry<'_>>,
-    raw_detail: &str,
-) -> String {
-    parse_hit_detail(db, entry, raw_detail).0
 }
 
 fn clean_cell(s: &str) -> String {
@@ -395,6 +510,44 @@ mod tests {
         assert!(reloaded.remove("가상구 우리본사").unwrap());
         assert!(reloaded.is_empty());
         assert!(UserDict::load(path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_leaves_dict_unchanged_and_upsert_returns_previous() {
+        let dir = std::env::temp_dir().join(format!(
+            "kaddr-dict-fail-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 사전 폴더 자리에 파일이 있어 저장이 반드시 실패한다.
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "").unwrap();
+        let entry = |mgmt: &str| DictEntry {
+            pattern: "가상구 우리본사".to_owned(),
+            mgmt_no: mgmt.to_owned(),
+            road_address: String::new(),
+            detail: String::new(),
+            note: String::new(),
+        };
+
+        let mut broken = UserDict::load(blocker.join("kaddr-dict.tsv")).unwrap();
+        assert!(broken.upsert(entry("1199010100100020000000001")).is_err());
+        assert!(broken.is_empty());
+        assert!(broken.lookup("가상구 우리본사").is_none());
+
+        let mut dict = UserDict::load(dir.join("kaddr-dict.tsv")).unwrap();
+        assert_eq!(
+            dict.upsert(entry("1199010100100020000000001")).unwrap(),
+            None
+        );
+        let previous = dict.upsert(entry("1199010100100010000000001")).unwrap();
+        assert_eq!(
+            previous.map(|e| e.mgmt_no),
+            Some("1199010100100020000000001".to_owned())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

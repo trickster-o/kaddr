@@ -543,31 +543,24 @@ fn api_search(raw: &str, state: &AppState) -> Response {
     let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let started = Instant::now();
 
-    let dict_hit = if query.is_empty() {
-        None
-    } else {
+    if !query.is_empty() {
         let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .lookup(query)
-            .map(|h| (h.entry.clone(), h.detail, h.prefix_match))
-    };
-    if let Some((dict_entry, raw_detail, prefix_match)) = dict_hit {
-        let resolved = dict::resolve_entry(&state.db, &dict_entry);
-        let (detail_text, detail_parsed) = dict::parse_hit_detail(&state.db, resolved, &raw_detail);
-        let elapsed_us = started.elapsed().as_micros();
-        let mut out = Vec::with_capacity(1024);
-        let _ = write_dict_hit_json(
-            &mut out,
-            query,
-            &dict_entry,
-            resolved,
-            &detail_text,
-            detail_parsed.as_ref(),
-            prefix_match,
-            Some(elapsed_us),
-            None,
-        );
-        return Response::json(200, "OK", out);
+        if let Some(hit) = guard.find(&state.db, query) {
+            let elapsed_us = started.elapsed().as_micros();
+            let mut out = Vec::with_capacity(1024);
+            let _ = write_dict_hit_json(
+                &mut out,
+                query,
+                hit.entry,
+                Some(hit.address),
+                &hit.detail_text,
+                hit.detail.as_ref(),
+                hit.prefix_match,
+                Some(elapsed_us),
+                None,
+            );
+            return Response::json(200, "OK", out);
+        }
     }
 
     let result = state.db.search(query);
@@ -671,8 +664,7 @@ fn api_dict_list(state: &AppState) -> Response {
         if i > 0 {
             let _ = out.write_all(b",");
         }
-        let resolved = dict::resolve_entry(&state.db, e);
-        let _ = write_dict_entry_json(&mut out, e, resolved);
+        let _ = write_dict_entry_json(&mut out, e, dict::link_entry(&state.db, e));
     }
     let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
@@ -742,18 +734,29 @@ fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
         note,
     };
 
-    let count = {
+    let (count, previous) = {
         let mut guard = state.dict.write().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = guard.upsert(entry.clone()) {
-            return Response::error(500, "Internal Server Error", &err.to_string());
-        }
-        guard.entries().len()
+        let previous = match guard.upsert(entry.clone()) {
+            Ok(previous) => previous,
+            Err(err) => return Response::error(500, "Internal Server Error", &err.to_string()),
+        };
+        (guard.entries().len(), previous)
     };
 
-    let resolved = dict::resolve_entry(&state.db, &entry);
+    let link = dict::link_entry(&state.db, &entry);
     let mut out = Vec::with_capacity(256);
     let _ = write!(out, "{{\"ok\":true,\"count\":{count},\"entry\":");
-    let _ = write_dict_entry_json(&mut out, &entry, resolved);
+    let _ = write_dict_entry_json(&mut out, &entry, link);
+    // 같은 패턴을 덮어썼으면 이전 항목을 함께 돌려준다. GUI가 되돌리기에 쓴다.
+    let _ = out.write_all(b",\"previous\":");
+    match &previous {
+        Some(prev) => {
+            let _ = write_dict_entry_json(&mut out, prev, dict::link_entry(&state.db, prev));
+        }
+        None => {
+            let _ = out.write_all(b"null");
+        }
+    }
     let _ = out.write_all(b"}");
     Response::json(200, "OK", out)
 }
@@ -794,8 +797,12 @@ fn api_dict_export(state: &AppState) -> Response {
 fn write_dict_entry_json(
     out: &mut impl Write,
     entry: &DictEntry,
-    resolved: Option<AddressEntry<'_>>,
+    link: dict::DbLink<'_>,
 ) -> io::Result<()> {
+    let resolved = match link {
+        dict::DbLink::Active(e) => Some(e),
+        dict::DbLink::Abolished | dict::DbLink::Missing => None,
+    };
     let resolved_road = resolved
         .map(|e| e.road_address())
         .unwrap_or_else(|| entry.road_address.clone());
@@ -814,6 +821,9 @@ fn write_dict_entry_json(
     write_json_str(out, &entry.detail)?;
     out.write_all(b",\"note\":")?;
     write_json_str(out, &entry.note)?;
+    // `db_state`: active(적용됨) · abolished(연결된 주소가 폐지되어 적용 안 됨) · missing(DB에 없어 적용 안 됨)
+    out.write_all(b",\"db_state\":")?;
+    write_json_str(out, link.key())?;
     write!(out, ",\"in_db\":{}}}", resolved.is_some())
 }
 
@@ -962,6 +972,13 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         .unwrap_or(0.99);
 
     let is_xlsx = excel::is_xlsx_bytes(body);
+    let text_mode = DelimMode::from_param(query_param(query, "mode").as_deref());
+    // 한 줄에 주소 하나인 모드에는 열이 하나뿐이다. 이전 파일의 열 번호가 넘어와도 무시한다.
+    let col = if !is_xlsx && text_mode == DelimMode::Lines {
+        0
+    } else {
+        col
+    };
     let excel_table = if is_xlsx {
         let req_sheet = query_param(query, "sheet");
         match excel::read_xlsx_rows(body, req_sheet.as_deref(), MAX_BATCH_ROWS + 2) {
@@ -990,14 +1007,15 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut dict_hits = 0usize;
     let mut ambiguous = 0usize;
     let mut not_found = 0usize;
+    let mut empty_inputs = 0usize;
     let mut truncated = excel_table.as_ref().is_some_and(|t| t.truncated);
     let mut skipped_header = false;
     let mut orig_headers: Vec<String> = Vec::new();
     let mut dup_counts: HashMap<String, usize> = HashMap::new();
     let dict_snapshot = state.dict.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut dict_resolved_cache: HashMap<String, Option<AddressEntry<'_>>> = HashMap::new();
 
-    let mut process_row = |cells: &[&str]| -> bool {
+    // `src_row`: 원본 표의 행 번호(1부터, 헤더·빈 행 포함). 결과를 원본과 맞춰 볼 때 쓴다.
+    let mut process_row = |src_row: usize, cells: &[&str]| -> bool {
         if cells.iter().all(|c| c.trim().is_empty()) {
             return true;
         }
@@ -1014,17 +1032,27 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
             .get(col)
             .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
             .unwrap_or("");
+        if total > 0 {
+            let _ = out.write_all(b",");
+        }
+        let row_start = out.len();
         if input.is_empty() {
+            // 다른 열에 고객 데이터가 있는 행이므로 결과에서 빼지 않고 `없음`으로 남긴다.
+            let mut result = state.db.search("");
+            result.reason = Some("주소 칸이 비어 있습니다".to_owned());
+            not_found += 1;
+            empty_inputs += 1;
+            let _ = write_rich_result_json(&mut out, input, &result, &[], None, Some(cells));
+            tag_src_row(&mut out, row_start, src_row);
+            total += 1;
             return true;
         }
 
         if !dict_snapshot.is_empty() {
-            if let Some(hit) = dict_snapshot.lookup(input) {
-                let resolved = *dict_resolved_cache
-                    .entry(hit.entry.pattern.clone())
-                    .or_insert_with(|| dict::resolve_entry(&state.db, hit.entry));
-                let (detail_text, detail_parsed) =
-                    dict::parse_hit_detail(&state.db, resolved, &hit.detail);
+            if let Some(hit) = dict_snapshot.find(&state.db, input) {
+                let resolved = Some(hit.address);
+                let detail_text = hit.detail_text.clone();
+                let detail_parsed = hit.detail.clone();
                 confirmed += 1;
                 dict_hits += 1;
                 if 1.0 >= threshold {
@@ -1038,9 +1066,6 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                     let key = make_dup_key_opt(&key_id, detail_parsed.as_ref(), &detail_text);
                     *dup_counts.entry(key).or_insert(0) += 1;
                 }
-                if total > 0 {
-                    let _ = out.write_all(b",");
-                }
                 let _ = write_dict_hit_json(
                     &mut out,
                     input,
@@ -1052,6 +1077,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                     None,
                     Some(cells),
                 );
+                tag_src_row(&mut out, row_start, src_row);
                 total += 1;
                 return true;
             }
@@ -1073,25 +1099,26 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
             Status::NotFound => not_found += 1,
         }
 
-        if total > 0 {
-            let _ = out.write_all(b",");
-        }
         let _ = write_rich_result_json(&mut out, input, &result, &[], None, Some(cells));
+        tag_src_row(&mut out, row_start, src_row);
         total += 1;
         true
     };
 
     if let Some(table) = excel_table {
-        for row in &table.rows {
+        for (row, &row_no) in table.rows.iter().zip(&table.row_numbers) {
             let refs: Vec<&str> = row.iter().map(String::as_str).collect();
-            if !process_row(&refs) {
+            if !process_row(row_no, &refs) {
                 break;
             }
         }
     } else {
         let text = decode(body);
-        let mode = DelimMode::from_param(query_param(query, "mode").as_deref());
-        visit_table_rows(&text, mode, process_row);
+        let mut line_no = 0usize;
+        visit_table_rows(&text, text_mode, |cells| {
+            line_no += 1;
+            process_row(line_no, cells)
+        });
     }
 
     let mut dup_groups = 0usize;
@@ -1110,7 +1137,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let _ = write!(
         out,
-        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"truncated\":{truncated},\"orig_headers\":["
+        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"empty_inputs\":{empty_inputs},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"truncated\":{truncated},\"orig_headers\":["
     );
     for (i, h) in orig_headers.iter().enumerate() {
         if i > 0 {
@@ -1346,6 +1373,14 @@ fn write_dict_hit_json(
         write_candidate_json(out, entry, detail)?;
     }
     out.write_all(b"],\"suggestions\":[]}")
+}
+
+/// `start`에서 시작하는 행 JSON 객체 맨 앞에 원본 행 번호를 끼워 넣는다.
+fn tag_src_row(out: &mut Vec<u8>, start: usize, src_row: usize) {
+    if out.get(start) == Some(&b'{') {
+        let tag = format!("\"src_row\":{src_row},");
+        out.splice(start + 1..start + 1, tag.into_bytes());
+    }
 }
 
 fn write_rich_result_json(
@@ -1907,6 +1942,53 @@ mod tests {
             is_sample: true,
             allowed_host: "127.0.0.1".to_string(),
         }
+    }
+
+    #[test]
+    fn batch_keeps_every_customer_row_with_source_row_numbers() {
+        let state = sample_state();
+        let batch = |query: &str, body: &str| {
+            let resp = dispatch(
+                &Request {
+                    method: "POST".into(),
+                    path: "/api/batch".into(),
+                    query: query.into(),
+                    body: body.as_bytes().to_vec(),
+                },
+                &state,
+            );
+            assert_eq!(resp.status, 200);
+            String::from_utf8(resp.body).unwrap()
+        };
+
+        // 주소 칸이 빈 고객 행도 `없음`으로 결과에 남고, 원본 행 번호가 붙는다.
+        let csv = batch(
+            "mode=csv&col=1&header=1",
+            "고객,주소
+C001,가나다로 15-3
+
+C002,
+C003,가나다로 15-3
+",
+        );
+        assert!(csv.contains("\"total\":3"), "{csv}");
+        assert!(csv.contains("\"empty_inputs\":1"), "{csv}");
+        assert!(csv.contains("\"not_found\":1"), "{csv}");
+        assert!(csv.contains("주소 칸이 비어 있습니다"), "{csv}");
+        assert!(csv.contains("{\"src_row\":2,\"input\""), "{csv}");
+        assert!(csv.contains("{\"src_row\":4,\"input\":\"\""), "{csv}");
+        assert!(csv.contains("{\"src_row\":5,\"input\""), "{csv}");
+
+        // 한 줄 한 주소 모드에서는 이전 파일의 열 번호가 넘어와도 첫 열을 읽는다.
+        let lines = batch(
+            "mode=lines&col=1",
+            "가나다로 15-3
+가나다로 15-3
+",
+        );
+        assert!(lines.contains("\"total\":2"), "{lines}");
+        assert!(lines.contains("\"confirmed\":2"), "{lines}");
+        assert!(lines.contains("\"empty_inputs\":0"), "{lines}");
     }
 
     #[test]

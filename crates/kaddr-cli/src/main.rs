@@ -341,17 +341,26 @@ fn search(
     };
 
     let (db, from_cache) = load(&db_path, quiet)?;
-    let mut out: Box<dyn Write> = match &output {
-        Some(path) => {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    // 입력을 먼저 연다. 출력은 임시 파일에 쓰고 끝까지 성공했을 때만 교체하므로
+    // 입력을 못 열거나 중간에 실패해도 기존 출력 파일과 입력 파일은 그대로 남는다.
+    let input_file = match &input {
+        Some(in_path) => {
+            let file = File::open(in_path)
+                .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
+            if let Some(out_path) = &output {
+                ensure_distinct_files(in_path, out_path)?;
             }
-            let file = File::create(path)
-                .with_context(|| format!("출력 파일을 만들지 못했습니다: {}", path.display()))?;
-            Box::new(BufWriter::new(file))
+            Some(file)
         }
-        None => Box::new(BufWriter::new(io::stdout().lock())),
+        None => None,
+    };
+    let (mut out, pending): (Box<dyn Write>, Option<PendingOutput>) = match &output {
+        Some(path) => {
+            let pending = PendingOutput::create(path)?;
+            let file = pending.file()?;
+            (Box::new(BufWriter::new(file)), Some(pending))
+        }
+        None => (Box::new(BufWriter::new(io::stdout().lock())), None),
     };
 
     if has_address {
@@ -359,10 +368,9 @@ fn search(
         if format == OutputFormat::Tsv {
             write_tsv_header(&mut out)?;
         }
-        if let Some(hit) = user_dict.as_ref().and_then(|d| d.lookup(query)) {
-            write_dict_formatted(&mut out, &db, query, &hit, format, false)?;
-            out.flush()?;
-            return Ok(());
+        if let Some(hit) = user_dict.as_ref().and_then(|d| d.find(&db, query)) {
+            write_dict_formatted(&mut out, query, &hit, format, false)?;
+            return finish_output(out, pending);
         }
         let result = db.search(query);
         let sugs = if with_suggest && result.status == Status::NotFound {
@@ -371,8 +379,7 @@ fn search(
             Vec::new()
         };
         write_formatted(&mut out, query, &result, &sugs, format, false)?;
-        out.flush()?;
-        return Ok(());
+        return finish_output(out, pending);
     }
 
     if !from_cache {
@@ -383,9 +390,7 @@ fn search(
         }
     }
 
-    if let Some(in_path) = input {
-        let file = File::open(&in_path)
-            .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
+    if let Some(file) = input_file {
         search_lines(
             &db,
             user_dict.as_ref(),
@@ -417,8 +422,77 @@ fn search(
             with_suggest,
         )?;
     }
-    out.flush()?;
+    finish_output(out, pending)
+}
+
+/// 입력 파일과 출력 파일이 같은 파일이면 거절한다. 출력 파일이 아직 없으면 다를 수밖에 없다.
+fn ensure_distinct_files(input: &Path, output: &Path) -> Result<()> {
+    let Ok(out_real) = std::fs::canonicalize(output) else {
+        return Ok(());
+    };
+    let in_real = std::fs::canonicalize(input)
+        .with_context(|| format!("입력 파일 경로를 확인하지 못했습니다: {}", input.display()))?;
+    if in_real == out_real {
+        bail!(
+            "입력 파일과 출력 파일이 같습니다. 다른 출력 파일을 지정해 주세요: {}",
+            output.display()
+        );
+    }
     Ok(())
+}
+
+/// 출력 파일 옆의 임시 파일. `commit`하기 전에 버려지면 임시 파일을 지운다.
+struct PendingOutput {
+    target: PathBuf,
+    tmp: PathBuf,
+    committed: bool,
+}
+
+impl PendingOutput {
+    fn create(target: &Path) -> Result<Self> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+        }
+        let mut tmp = target.as_os_str().to_os_string();
+        tmp.push(format!(".tmp.{}", std::process::id()));
+        Ok(Self {
+            target: target.to_path_buf(),
+            tmp: PathBuf::from(tmp),
+            committed: false,
+        })
+    }
+
+    fn file(&self) -> Result<File> {
+        File::create(&self.tmp)
+            .with_context(|| format!("출력 파일을 만들지 못했습니다: {}", self.target.display()))
+    }
+
+    fn commit(mut self) -> Result<()> {
+        std::fs::rename(&self.tmp, &self.target).with_context(|| {
+            format!("출력 파일을 교체하지 못했습니다: {}", self.target.display())
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// 출력을 모두 내보낸 뒤 파일 출력이면 임시 파일을 최종 파일로 교체한다.
+fn finish_output(mut out: Box<dyn Write>, pending: Option<PendingOutput>) -> Result<()> {
+    out.flush()?;
+    drop(out);
+    match pending {
+        Some(p) => p.commit(),
+        None => Ok(()),
+    }
 }
 
 /// 주소를 한 줄씩 읽어 찾는다. 빈 줄은 건너뛰며 UTF-8과 CP949를 모두 읽는다.
@@ -458,9 +532,9 @@ fn search_lines(
             break;
         }
         let started = Instant::now();
-        if let Some(hit) = user_dict.and_then(|d| d.lookup(address)) {
+        if let Some(hit) = user_dict.and_then(|d| d.find(db, address)) {
             let elapsed = started.elapsed();
-            write_dict_formatted(out, db, address, &hit, format, !prompt)?;
+            write_dict_formatted(out, address, &hit, format, !prompt)?;
             if prompt {
                 writeln!(out, "({:.2}ms)", elapsed.as_secs_f64() * 1000.0)?;
             }
@@ -489,21 +563,15 @@ fn search_lines(
 
 fn write_dict_formatted(
     out: &mut impl Write,
-    db: &AddressDb,
     input: &str,
-    hit: &dict::DictHit<'_>,
+    hit: &dict::DictMatch<'_, '_>,
     format: OutputFormat,
     show_input: bool,
 ) -> io::Result<()> {
-    let resolved = dict::resolve_entry(db, hit.entry);
-    let detail = dict::normalize_hit_detail(db, resolved, &hit.detail);
-    let road = match resolved {
-        Some(e) => e.road_address_with_detail(&detail),
-        None if !detail.is_empty() => format!("{}, {detail}", hit.entry.road_address),
-        None => hit.entry.road_address.clone(),
-    };
-    let jibun = resolved.and_then(|e| e.jibun_address());
-    let postal = resolved.map(|e| e.postal_code()).unwrap_or("");
+    let detail = &hit.detail_text;
+    let road = hit.address.road_address_with_detail(detail);
+    let jibun = hit.address.jibun_address();
+    let postal = hit.address.postal_code();
     let note_part = if hit.entry.note.is_empty() {
         String::new()
     } else {
@@ -538,7 +606,7 @@ fn write_dict_formatted(
             sanitize_tsv(&road),
             sanitize_tsv(jibun.as_deref().unwrap_or("")),
             sanitize_tsv(postal),
-            sanitize_tsv(&detail),
+            sanitize_tsv(detail),
         ),
         OutputFormat::Jsonl => {
             out.write_all(b"{\"input\":")?;
@@ -552,7 +620,7 @@ fn write_dict_formatted(
             out.write_all(b",\"postal_code\":")?;
             write_json_opt_str(out, (!postal.is_empty()).then_some(postal))?;
             out.write_all(b",\"detail\":")?;
-            write_json_str(out, &detail)?;
+            write_json_str(out, detail)?;
             out.write_all(b",\"total\":1,\"reason\":null,\"confidence\":1.0000,\"explanation\":[")?;
             write_json_str(out, &explain)?;
             writeln!(out, "]}}")
@@ -840,7 +908,7 @@ mod tests {
 
     use kaddr_core::AddressDb;
 
-    use super::{OutputFormat, parse_number, search_lines};
+    use super::{OutputFormat, parse_number, search, search_lines};
 
     fn sample() -> AddressDb {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
@@ -1140,5 +1208,151 @@ mod tests {
         let jsonl = String::from_utf8(jsonl).unwrap();
         assert!(jsonl.contains("\"code\":\"user_dict\""), "{jsonl}");
         assert!(jsonl.contains("\"postal_code\":\"09902\""), "{jsonl}");
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kaddr-cli-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_dir() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample")
+    }
+
+    #[test]
+    fn search_file_output_never_destroys_input_or_previous_output() {
+        let dir = scratch_dir("out");
+        let input = dir.join("customers.txt");
+        std::fs::write(&input, "가나다로 15-3\n").unwrap();
+
+        // 입력과 출력이 같은 파일이면 거절하고 원본을 건드리지 않는다.
+        let same = search(
+            sample_dir(),
+            "",
+            Some(input.clone()),
+            Some(input.clone()),
+            OutputFormat::Tsv,
+            true,
+            false,
+            None,
+        );
+        assert!(same.is_err());
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), "가나다로 15-3\n");
+
+        // 입력을 열지 못하면 기존 출력 파일이 그대로 남는다.
+        let output = dir.join("result.tsv");
+        std::fs::write(&output, "이전 결과").unwrap();
+        let missing = search(
+            sample_dir(),
+            "",
+            Some(dir.join("없는 파일.txt")),
+            Some(output.clone()),
+            OutputFormat::Tsv,
+            true,
+            false,
+            None,
+        );
+        assert!(missing.is_err());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "이전 결과");
+
+        // 정상 처리하면 출력 파일을 교체하고 임시 파일은 남기지 않는다.
+        search(
+            sample_dir(),
+            "",
+            Some(input.clone()),
+            Some(output.clone()),
+            OutputFormat::Tsv,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&output).unwrap();
+        assert!(written.contains("가나다로 15-3"), "{written}");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp.")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dict_applies_only_when_db_confirms_the_entry_and_trailing_detail() {
+        use crate::dict::{DbLink, DictEntry, UserDict, link_entry};
+        let db = sample();
+        db.build_index();
+        let entry = |pattern: &str, mgmt: &str| DictEntry {
+            pattern: pattern.to_owned(),
+            mgmt_no: mgmt.to_owned(),
+            road_address: String::new(),
+            detail: String::new(),
+            note: String::new(),
+        };
+        let mut dict = UserDict::in_memory();
+        // 도로명만 적은 짧은 패턴이 가나다로 12를 가리킨다.
+        dict.upsert(entry("가나다로", "1199010100100010000000001"))
+            .unwrap();
+        dict.upsert(entry("옛 창고", "1199010100100040000000001"))
+            .unwrap();
+        dict.upsert(entry("없는 건물", "1199010100199990000000001"))
+            .unwrap();
+
+        // 같은 도로의 다른 건물번호는 사전이 잡지 않는다.
+        assert!(dict.lookup("가나다로 15-3").is_some());
+        assert!(dict.find(&db, "가나다로 15-3").is_none());
+        // 없는 건물번호도 상세주소로 보지 않는다.
+        assert!(dict.find(&db, "가나다로 999").is_none());
+        // 상세주소로 읽히는 꼬리만 이어 받는다.
+        let hit = dict.find(&db, "가나다로 3층").expect("floor is a detail");
+        assert!(hit.prefix_match);
+        assert_eq!(hit.address.mgmt_no(), "1199010100100010000000001");
+        assert_eq!(hit.detail_text, "3층");
+        // 상세주소로 읽히지 않는 꼬리는 적용하지 않는다.
+        assert!(dict.find(&db, "가나다로 별관 접수처").is_none());
+
+        // 폐지·미수록 항목은 정확히 일치해도 적용하지 않는다.
+        assert!(matches!(
+            link_entry(&db, &dict.entries()[1]),
+            DbLink::Abolished
+        ));
+        assert!(dict.find(&db, "옛 창고").is_none());
+        assert!(matches!(
+            link_entry(&db, &dict.entries()[2]),
+            DbLink::Missing
+        ));
+        assert!(dict.find(&db, "없는 건물").is_none());
+
+        // 일반 검색으로 넘어가 엔진 결과가 나온다.
+        let mut tsv = Vec::new();
+        search_lines(
+            &db,
+            Some(&dict),
+            "가나다로 15-3\n".as_bytes(),
+            &mut tsv,
+            false,
+            false,
+            OutputFormat::Tsv,
+            false,
+        )
+        .unwrap();
+        let tsv = String::from_utf8(tsv).unwrap();
+        let row: Vec<&str> = tsv.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(row[2], "road", "{row:?}");
+        assert!(row[3].contains("가나다로 15-3"), "{row:?}");
     }
 }
