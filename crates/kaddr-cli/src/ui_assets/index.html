@@ -1,0 +1,2339 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>kaddr — 오프라인 도로명주소 엔진</title>
+<style>
+  :root {
+    --font-sans: "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Segoe UI Variable", "Malgun Gothic", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+
+    /* Light Liquid Glass palette */
+    --bg-base: #e7f0fb;
+    --bg-grad-1: rgba(147, 197, 253, 0.55);
+    --bg-grad-2: rgba(196, 181, 253, 0.42);
+    --bg-grad-3: rgba(165, 243, 252, 0.45);
+    --map-stroke: rgba(71, 108, 168, 0.20);
+    --map-river: rgba(110, 160, 232, 0.34);
+    --map-road: rgba(255, 255, 255, 0.72);
+
+    --glass-shell: rgba(244, 248, 255, 0.52);
+    --glass-sidebar: rgba(248, 251, 255, 0.48);
+    --glass-card: rgba(255, 255, 255, 0.62);
+    --glass-card-strong: rgba(255, 255, 255, 0.78);
+    --glass-pill: rgba(255, 255, 255, 0.58);
+    --glass-pill-hover: rgba(255, 255, 255, 0.82);
+    --glass-input: rgba(255, 255, 255, 0.68);
+    --glass-border: rgba(255, 255, 255, 0.80);
+    --glass-border-outer: rgba(148, 178, 218, 0.36);
+    --glass-highlight: rgba(255, 255, 255, 0.94);
+    --glass-inner-shade: rgba(15, 23, 42, 0.05);
+    --glass-shadow: 0 28px 70px rgba(30, 58, 110, 0.16), 0 6px 20px rgba(15, 23, 42, 0.06);
+    --card-shadow: 0 12px 32px rgba(30, 58, 110, 0.09), 0 2px 8px rgba(15, 23, 42, 0.04);
+
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+    --text-muted: #64748b;
+    --divider: rgba(100, 126, 168, 0.16);
+
+    --accent: #1d7afc;
+    --accent-soft: rgba(29, 122, 252, 0.14);
+    --accent-border: rgba(29, 122, 252, 0.36);
+
+    --ok-bg: rgba(22, 163, 112, 0.88);
+    --ok-soft: rgba(16, 185, 129, 0.14);
+    --ok-border: rgba(16, 185, 129, 0.44);
+    --ok-text: #065f46;
+    --ok-glow: 0 0 18px rgba(16, 185, 129, 0.28);
+
+    --warn-bg: rgba(245, 179, 53, 0.90);
+    --warn-soft: rgba(245, 158, 11, 0.16);
+    --warn-border: rgba(217, 119, 6, 0.42);
+    --warn-text: #92400e;
+
+    --err-bg: rgba(235, 108, 130, 0.90);
+    --err-soft: rgba(244, 63, 94, 0.14);
+    --err-border: rgba(225, 29, 72, 0.38);
+    --err-text: #9f1239;
+
+    --manual-bg: rgba(124, 58, 237, 0.88);
+    --manual-soft: rgba(139, 92, 246, 0.14);
+    --manual-border: rgba(139, 92, 246, 0.40);
+    --manual-text: #5b21b6;
+  }
+
+  [data-theme="dark"] {
+    --bg-base: #081122;
+    --bg-grad-1: rgba(37, 99, 235, 0.34);
+    --bg-grad-2: rgba(124, 58, 237, 0.28);
+    --bg-grad-3: rgba(6, 182, 212, 0.24);
+    --map-stroke: rgba(148, 197, 255, 0.14);
+    --map-river: rgba(56, 189, 248, 0.22);
+    --map-road: rgba(226, 232, 240, 0.16);
+
+    --glass-shell: rgba(15, 23, 42, 0.56);
+    --glass-sidebar: rgba(15, 23, 42, 0.46);
+    --glass-card: rgba(24, 36, 62, 0.56);
+    --glass-card-strong: rgba(30, 46, 78, 0.72);
+    --glass-pill: rgba(30, 44, 74, 0.56);
+    --glass-pill-hover: rgba(45, 65, 106, 0.72);
+    --glass-input: rgba(17, 27, 48, 0.66);
+    --glass-border: rgba(255, 255, 255, 0.18);
+    --glass-border-outer: rgba(148, 197, 255, 0.22);
+    --glass-highlight: rgba(255, 255, 255, 0.26);
+    --glass-inner-shade: rgba(0, 0, 0, 0.26);
+    --glass-shadow: 0 32px 80px rgba(0, 0, 0, 0.55), 0 8px 24px rgba(0, 0, 0, 0.35);
+    --card-shadow: 0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.22);
+
+    --text-primary: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --divider: rgba(148, 163, 184, 0.18);
+
+    --accent: #4d9cff;
+    --accent-soft: rgba(77, 156, 255, 0.18);
+    --accent-border: rgba(96, 165, 250, 0.42);
+
+    --ok-soft: rgba(16, 185, 129, 0.18);
+    --ok-border: rgba(52, 211, 153, 0.46);
+    --ok-text: #6ee7b7;
+    --ok-glow: 0 0 22px rgba(52, 211, 153, 0.32);
+
+    --warn-soft: rgba(245, 158, 11, 0.18);
+    --warn-border: rgba(251, 191, 36, 0.44);
+    --warn-text: #fcd34d;
+
+    --err-soft: rgba(244, 63, 94, 0.18);
+    --err-border: rgba(251, 113, 133, 0.42);
+    --err-text: #fda4af;
+
+    --manual-soft: rgba(139, 92, 246, 0.22);
+    --manual-border: rgba(167, 139, 250, 0.44);
+    --manual-text: #ddd6fe;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    min-height: 100%;
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    background: var(--bg-base);
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  /* Atmospheric Topographic Backdrop */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 14% 18%, var(--bg-grad-1), transparent 46%),
+      radial-gradient(circle at 86% 24%, var(--bg-grad-2), transparent 48%),
+      radial-gradient(circle at 52% 88%, var(--bg-grad-3), transparent 52%),
+      var(--bg-base);
+  }
+
+  .backdrop-orb {
+    position: absolute;
+    border-radius: 999px;
+    filter: blur(70px);
+    opacity: 0.65;
+    animation: drift 22s ease-in-out infinite alternate;
+  }
+  .orb-1 { width: 520px; height: 520px; left: -120px; top: -100px; background: var(--bg-grad-1); }
+  .orb-2 { width: 460px; height: 460px; right: -80px; bottom: -120px; background: var(--bg-grad-2); animation-delay: -8s; }
+  .orb-3 { width: 380px; height: 380px; left: 45%; top: 38%; background: var(--bg-grad-3); animation-delay: -14s; }
+
+  @keyframes drift {
+    0%   { transform: translate3d(0, 0, 0) scale(1); }
+    100% { transform: translate3d(38px, -28px, 0) scale(1.08); }
+  }
+
+  .backdrop svg.topo {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0.92;
+  }
+
+  /* App Floating Liquid Glass Shell */
+  .viewport {
+    position: relative;
+    z-index: 1;
+    min-height: 100vh;
+    padding: 24px;
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+  }
+
+  .app-shell {
+    width: 100%;
+    max-width: 1280px;
+    height: calc(100vh - 48px);
+    min-height: 620px;
+    border-radius: 26px;
+    background: var(--glass-shell);
+    backdrop-filter: blur(30px) saturate(185%) brightness(1.04);
+    -webkit-backdrop-filter: blur(30px) saturate(185%) brightness(1.04);
+    border: 1px solid var(--glass-border-outer);
+    box-shadow:
+      inset 0 1.5px 0 var(--glass-highlight),
+      inset 0 -1px 1px var(--glass-inner-shade),
+      var(--glass-shadow);
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    overflow: hidden;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--glass-sidebar);
+    border-right: 1px solid var(--divider);
+    padding: 22px 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .window-dots {
+    display: flex;
+    gap: 8px;
+    padding: 0 6px;
+    margin-bottom: 4px;
+  }
+  .dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.55), 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .dot.red { background: #ff5f57; }
+  .dot.yellow { background: #febc2e; }
+  .dot.green { background: #28c840; }
+
+  .brand {
+    padding: 0 6px;
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    background: linear-gradient(145deg, rgba(255, 255, 255, 0.82), rgba(191, 219, 254, 0.42));
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 1px var(--glass-highlight), 0 4px 12px rgba(29, 122, 252, 0.16);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  [data-theme="dark"] .brand-icon {
+    background: linear-gradient(145deg, rgba(96, 165, 250, 0.34), rgba(30, 58, 138, 0.48));
+  }
+  .brand-title {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+  }
+  .version-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--glass-pill);
+    border: 1px solid var(--glass-border);
+    color: var(--text-secondary);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+  }
+  .db-status {
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .status-led {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: #10b981;
+    box-shadow: 0 0 10px rgba(16, 185, 129, 0.7);
+    flex-shrink: 0;
+  }
+
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .nav-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 14.5px;
+    font-weight: 600;
+    padding: 11px 14px;
+    border-radius: 14px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    transition: all 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    text-align: left;
+  }
+  .nav-btn svg {
+    width: 18px;
+    height: 18px;
+    opacity: 0.78;
+    flex-shrink: 0;
+  }
+  .nav-btn:hover {
+    background: var(--glass-pill);
+    color: var(--text-primary);
+  }
+  .nav-btn.active {
+    background: var(--glass-card-strong);
+    color: var(--text-primary);
+    border-color: var(--glass-border);
+    box-shadow:
+      inset 0 1px 0 var(--glass-highlight),
+      0 6px 18px rgba(30, 58, 110, 0.10);
+  }
+  .nav-btn.active svg {
+    opacity: 1;
+    color: var(--accent);
+  }
+  .nav-badge {
+    margin-left: auto;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    border: 1px solid var(--warn-border);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--divider);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .theme-toggle {
+    appearance: none;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill);
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 9px 12px;
+    border-radius: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+    transition: all 160ms ease;
+  }
+  .theme-toggle:hover {
+    background: var(--glass-pill-hover);
+    color: var(--text-primary);
+  }
+
+  /* Main Workspace */
+  .main {
+    padding: 26px 28px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    min-width: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--glass-border-outer) transparent;
+  }
+
+  .view {
+    display: none;
+    flex-direction: column;
+    gap: 20px;
+    animation: fadeSlide 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .view.active {
+    display: flex;
+  }
+
+  @keyframes fadeSlide {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Liquid Glass Surface Mixins */
+  .glass-card {
+    position: relative;
+    border-radius: 22px;
+    background: var(--glass-card);
+    backdrop-filter: blur(22px) saturate(185%);
+    -webkit-backdrop-filter: blur(22px) saturate(185%);
+    border: 1px solid var(--glass-border);
+    box-shadow:
+      inset 0 1.5px 0 var(--glass-highlight),
+      inset 0 -1px 1px var(--glass-inner-shade),
+      var(--card-shadow);
+    padding: 22px 24px;
+    overflow: hidden;
+  }
+  .glass-card.sheen::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(
+      360px circle at var(--mx, 50%) var(--my, 0%),
+      rgba(255, 255, 255, 0.34),
+      transparent 65%
+    );
+    opacity: 0;
+    transition: opacity 220ms ease;
+    pointer-events: none;
+  }
+  [data-theme="dark"] .glass-card.sheen::before {
+    background: radial-gradient(
+      360px circle at var(--mx, 50%) var(--my, 0%),
+      rgba(147, 197, 253, 0.14),
+      transparent 65%
+    );
+  }
+  .glass-card.sheen:hover::before {
+    opacity: 1;
+  }
+
+  /* Floating Search Pill */
+  .search-shell {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 8px 7px 18px;
+    border-radius: 999px;
+    background: var(--glass-input);
+    backdrop-filter: blur(24px) saturate(190%);
+    -webkit-backdrop-filter: blur(24px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow:
+      inset 0 1.5px 0 var(--glass-highlight),
+      0 10px 28px rgba(30, 58, 110, 0.09);
+    transition: border-color 180ms ease, box-shadow 180ms ease;
+  }
+  .search-shell:focus-within {
+    border-color: var(--accent-border);
+    box-shadow:
+      inset 0 1.5px 0 var(--glass-highlight),
+      0 0 0 4px var(--accent-soft),
+      0 12px 30px rgba(29, 122, 252, 0.14);
+  }
+  .search-shell svg {
+    width: 20px;
+    height: 20px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .search-input {
+    flex: 1;
+    border: none;
+    outline: none;
+    background: transparent;
+    font-family: inherit;
+    font-size: 16.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+  .search-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  /* Buttons */
+  .btn {
+    appearance: none;
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    padding: 9px 18px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill);
+    color: var(--text-primary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    box-shadow: inset 0 1px 0 var(--glass-highlight), 0 4px 12px rgba(15, 23, 42, 0.06);
+    transition: all 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    white-space: nowrap;
+  }
+  .btn:hover {
+    background: var(--glass-pill-hover);
+    transform: translateY(-1px);
+  }
+  .btn:active {
+    transform: translateY(0);
+  }
+  .btn.primary {
+    background: linear-gradient(180deg, #3b93ff 0%, #146ef5 100%);
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.42);
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.45),
+      0 8px 20px rgba(20, 110, 245, 0.30);
+  }
+  .btn.primary:hover {
+    filter: brightness(1.06);
+  }
+  .btn.subtle-glass {
+    background: linear-gradient(180deg, rgba(78, 106, 158, 0.78), rgba(52, 76, 126, 0.88));
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.48);
+    padding: 9px 22px;
+    box-shadow:
+      inset 0 1px 1px rgba(255, 255, 255, 0.42),
+      0 6px 16px rgba(30, 58, 110, 0.18);
+  }
+  .btn.subtle-glass:hover {
+    filter: brightness(1.08);
+  }
+  [data-theme="dark"] .btn.subtle-glass {
+    background: linear-gradient(180deg, rgba(77, 156, 255, 0.45), rgba(37, 99, 235, 0.62));
+  }
+  .btn.sm {
+    font-size: 12px;
+    padding: 6px 12px;
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
+  }
+
+  /* Quick Example Chips */
+  .sample-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: -8px;
+  }
+  .sample-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-right: 2px;
+  }
+  .chip {
+    appearance: none;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill);
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+    transition: all 150ms ease;
+  }
+  .chip:hover {
+    background: var(--glass-card-strong);
+    color: var(--text-primary);
+    border-color: var(--accent-border);
+  }
+  .chip.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+    font-weight: 600;
+  }
+
+  /* Status & Confidence Badges */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 700;
+    padding: 5px 13px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .pill.confirmed {
+    background: var(--ok-bg);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 4px 12px rgba(16, 185, 129, 0.24);
+  }
+  .pill.ambiguous {
+    background: var(--warn-bg);
+    color: #451a03;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 4px 12px rgba(245, 158, 11, 0.22);
+  }
+  .pill.not_found {
+    background: var(--err-bg);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 4px 12px rgba(244, 63, 94, 0.22);
+  }
+  .pill.manual {
+    background: var(--manual-bg);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 4px 12px rgba(124, 58, 237, 0.24);
+  }
+  .pill.code {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .pill.confidence {
+    background: var(--ok-soft);
+    color: var(--ok-text);
+    border: 1.5px solid var(--ok-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight), var(--ok-glow);
+    padding: 6px 14px;
+    font-size: 13.5px;
+  }
+  .pill.confidence.mid {
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    border-color: var(--warn-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+  }
+  .pill.confidence.low {
+    background: var(--err-soft);
+    color: var(--err-text);
+    border-color: var(--err-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+  }
+
+  /* Hero Result Card */
+  .result-top {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .result-top-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .result-address-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .result-address {
+    font-size: 26px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.32;
+    word-break: keep-all;
+  }
+  .result-meta {
+    margin-top: 8px;
+    font-size: 14.5px;
+    color: var(--text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+  }
+  .result-meta .sep {
+    opacity: 0.4;
+  }
+  .reason-banner {
+    margin-top: 10px;
+    padding: 10px 14px;
+    border-radius: 13px;
+    background: var(--glass-pill);
+    border: 1px solid var(--glass-border);
+    font-size: 13.5px;
+    color: var(--text-secondary);
+  }
+  .explain-row {
+    margin-top: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .explain-tag {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: var(--glass-pill);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
+  }
+
+  /* Candidate List (inside Ambiguous result) */
+  .candidates-grid {
+    margin-top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .cand-item {
+    padding: 13px 16px;
+    border-radius: 15px;
+    background: var(--glass-pill);
+    border: 1px solid var(--glass-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    transition: all 150ms ease;
+  }
+  .cand-item:hover {
+    background: var(--glass-card-strong);
+    border-color: var(--accent-border);
+  }
+  .cand-item.clickable {
+    cursor: pointer;
+  }
+  .cand-item.selected {
+    background: var(--manual-soft);
+    border-color: var(--manual-border);
+  }
+  .cand-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .cand-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .cand-road {
+    font-size: 14.5px;
+    font-weight: 700;
+  }
+  .cand-sub {
+    margin-top: 3px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  /* Lower Preview / Data Table */
+  .card-header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .card-title {
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .stat-pill {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--glass-pill);
+    border: 1px solid var(--glass-border);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .header-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: 14px;
+  }
+  table.glass-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  .glass-table th {
+    text-align: left;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-muted);
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--divider);
+    white-space: nowrap;
+  }
+  .glass-table td {
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--divider);
+    vertical-align: middle;
+  }
+  .glass-table tr:last-child td {
+    border-bottom: none;
+  }
+  .glass-table tbody tr {
+    transition: background 120ms ease;
+  }
+  .glass-table tbody tr:hover {
+    background: var(--glass-pill);
+  }
+  .mono-num {
+    font-variant-numeric: tabular-nums;
+    font-family: var(--font-mono);
+    font-size: 13px;
+  }
+
+  /* Batch Workbench */
+  .batch-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .dropzone {
+    border: 1.5px dashed var(--accent-border);
+    border-radius: 18px;
+    padding: 24px 20px;
+    background: var(--glass-pill);
+    text-align: center;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: all 180ms ease;
+  }
+  .dropzone:hover, .dropzone.dragover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    transform: translateY(-1px);
+  }
+  .dropzone-title {
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .dropzone-sub {
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+  .paste-area {
+    width: 100%;
+    min-height: 122px;
+    border-radius: 16px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-input);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.55;
+    padding: 12px 14px;
+    resize: vertical;
+    outline: none;
+  }
+  .paste-area:focus {
+    border-color: var(--accent-border);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .batch-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    margin-top: 14px;
+  }
+  .control-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+  select.glass-select {
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: var(--glass-input);
+    border: 1px solid var(--glass-border);
+    border-radius: 10px;
+    padding: 6px 10px;
+    outline: none;
+  }
+
+  /* Review Queue Split View */
+  .review-split {
+    display: grid;
+    grid-template-columns: 320px minmax(0, 1fr);
+    gap: 16px;
+    min-height: 460px;
+  }
+  .review-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 540px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .review-row {
+    padding: 12px 14px;
+    border-radius: 15px;
+    background: var(--glass-pill);
+    border: 1px solid var(--glass-border);
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+  .review-row:hover {
+    background: var(--glass-card-strong);
+  }
+  .review-row.active {
+    background: var(--glass-card-strong);
+    border-color: var(--accent-border);
+    box-shadow: 0 6px 16px rgba(29, 122, 252, 0.14);
+  }
+  .review-row-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    margin-bottom: 5px;
+    word-break: break-all;
+  }
+  .review-row-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  /* KPI Grid (DB & API Tab) */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .kpi-tile {
+    padding: 18px 20px;
+    border-radius: 18px;
+    background: var(--glass-card);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-highlight), var(--card-shadow);
+  }
+  .kpi-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+  .kpi-value {
+    margin-top: 8px;
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .code-block {
+    margin-top: 10px;
+    padding: 12px 14px;
+    border-radius: 13px;
+    background: var(--glass-input);
+    border: 1px solid var(--glass-border);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--text-primary);
+    overflow-x: auto;
+    white-space: pre;
+  }
+
+  .empty-state {
+    padding: 36px 20px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 14px;
+    line-height: 1.6;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    right: 28px;
+    bottom: 28px;
+    z-index: 50;
+    padding: 11px 18px;
+    border-radius: 999px;
+    background: var(--glass-card-strong);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--card-shadow);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: all 200ms ease;
+  }
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  @media (max-width: 960px) {
+    .viewport { padding: 12px; }
+    .app-shell { grid-template-columns: 1fr; height: auto; }
+    .main { overflow-y: visible; }
+    .sidebar { border-right: none; border-bottom: 1px solid var(--divider); }
+    .nav { flex-direction: row; flex-wrap: wrap; }
+    .batch-grid, .review-split, .kpi-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <!-- Luminous Topographic Liquid Glass Backdrop -->
+  <div class="backdrop" aria-hidden="true">
+    <div class="backdrop-orb orb-1"></div>
+    <div class="backdrop-orb orb-2"></div>
+    <div class="backdrop-orb orb-3"></div>
+    <svg class="topo" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+      <!-- Abstract Han River ribbon -->
+      <path d="M-80 610 C 160 540, 320 690, 560 630 C 800 570, 960 440, 1220 480 C 1410 510, 1520 420, 1680 390"
+            fill="none" stroke="var(--map-river)" stroke-width="52" stroke-linecap="round" />
+      <!-- Subtle urban arterial grid -->
+      <g fill="none" stroke="var(--map-stroke)" stroke-width="1.6">
+        <path d="M-40 240 Q 280 280, 620 190 T 1340 260 T 1660 180" />
+        <path d="M-60 410 Q 340 360, 740 430 T 1640 310" />
+        <path d="M-40 780 Q 420 710, 860 760 T 1660 670" />
+        <path d="M220 -40 Q 290 300, 190 620 T 260 1040" />
+        <path d="M540 -40 Q 490 290, 610 560 T 520 1040" />
+        <path d="M920 -40 Q 980 260, 880 540 T 970 1040" />
+        <path d="M1280 -40 Q 1210 310, 1340 620 T 1260 1040" />
+      </g>
+      <g fill="none" stroke="var(--map-road)" stroke-width="2.4" opacity="0.65">
+        <path d="M120 120 L 420 340 L 820 280 L 1180 410 L 1490 240" />
+        <path d="M310 860 L 660 610 L 980 690 L 1390 540" />
+        <circle cx="420" cy="340" r="6" fill="var(--map-road)" />
+        <circle cx="820" cy="280" r="5" fill="var(--map-road)" />
+        <circle cx="1180" cy="410" r="6" fill="var(--map-road)" />
+      </g>
+    </svg>
+  </div>
+
+  <div class="viewport">
+    <div class="app-shell">
+      <!-- Floating Glass Sidebar -->
+      <aside class="sidebar">
+        <div>
+          <div class="window-dots" aria-hidden="true">
+            <span class="dot red"></span>
+            <span class="dot yellow"></span>
+            <span class="dot green"></span>
+          </div>
+          <div class="brand">
+            <div class="brand-row">
+              <div class="brand-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="#1d7afc" />
+                  <path d="M12 22V12M21 7L12 12L3 7" stroke="#64748b" opacity="0.8" />
+                </svg>
+              </div>
+              <span class="brand-title">kaddr</span>
+              <span class="version-pill" id="appVersion">v0.2</span>
+            </div>
+            <div class="db-status">
+              <span class="status-led"></span>
+              <span id="dbStatusText">오프라인 DB 연결 중…</span>
+            </div>
+          </div>
+        </div>
+
+        <nav class="nav" aria-label="주요 메뉴">
+          <button class="nav-btn active" data-tab="single">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <circle cx="11" cy="11" r="7" /><path d="M20 20L16.2 16.2" />
+            </svg>
+            <span>단건 조회</span>
+          </button>
+          <button class="nav-btn" data-tab="batch">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="4" width="16" height="16" rx="3" /><path d="M8 9H16M8 13H16M8 17H12" />
+            </svg>
+            <span>일괄 정제</span>
+          </button>
+          <button class="nav-btn" data-tab="review">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 11L12 14L20 6" /><path d="M20 12V18A2 2 0 0 1 18 20H6A2 2 0 0 1 4 18V6A2 2 0 0 1 6 4H15" />
+            </svg>
+            <span>모호 검토</span>
+            <span class="nav-badge" id="reviewNavBadge" style="display:none;">0</span>
+          </button>
+          <button class="nav-btn" data-tab="cache">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="6" rx="8" ry="3" />
+              <path d="M4 6V12C4 13.7 7.6 15 12 15C16.4 15 20 13.7 20 12V6" />
+              <path d="M4 12V18C4 19.7 7.6 21 12 21C16.4 21 20 19.7 20 18V12" />
+            </svg>
+            <span>색인 캐시</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button class="theme-toggle" id="themeToggle" type="button">
+            <span id="themeLabel">라이트 글래스</span>
+            <span id="themeIcon" aria-hidden="true">☀</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Content -->
+      <main class="main">
+        <!-- TAB 1: SINGLE LOOKUP -->
+        <section class="view active" id="view-single">
+          <form class="search-shell" id="searchForm" autocomplete="off">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <circle cx="11" cy="11" r="7" /><path d="M20 20L16.2 16.2" />
+            </svg>
+            <input
+              id="searchInput"
+              class="search-input"
+              type="text"
+              placeholder="도로명·지번·오타·상세주소를 입력하세요 (예: 서울 종로구 세종대러209, 3층)"
+              spellcheck="false"
+            />
+            <button type="submit" class="btn subtle-glass">검색</button>
+          </form>
+
+          <div class="sample-chips" id="sampleChips">
+            <span class="sample-label">빠른 예시</span>
+          </div>
+
+          <div class="glass-card sheen" id="heroResultCard">
+            <div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 신뢰도 점수를 계산합니다.</div>
+          </div>
+
+          <div class="glass-card" id="lowerPreviewCard">
+            <div class="card-header">
+              <span class="card-title" id="previewTitle">일괄 정제 미리보기</span>
+              <span class="stat-pill" id="previewStat1">자동 승인 ≥0.99 · —</span>
+              <span class="stat-pill" id="previewStat2">모호 · —</span>
+              <span class="stat-pill" id="previewStat3">없음 · —</span>
+              <div class="header-actions">
+                <button class="btn sm" id="previewDemoBtn" type="button">예시 배치 실행</button>
+                <button class="btn sm primary" id="previewExportBtn" type="button" disabled>TSV 내보내기</button>
+              </div>
+            </div>
+            <div class="table-wrap" id="previewTableWrap">
+              <div class="empty-state">
+                <strong>일괄 정제</strong> 탭에서 CSV·TSV·TXT 파일을 올리거나 <strong>예시 배치 실행</strong>을 눌러 보세요.
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: BATCH CLEANSING -->
+        <section class="view" id="view-batch">
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">일괄 정제 (UTF-8 · CP949 자동 판별)</span>
+              <div class="header-actions">
+                <button class="btn sm" id="loadDemoBatchBtn" type="button">예시 목록 채우기</button>
+                <button class="btn sm primary" id="runBatchBtn" type="button">일괄 정제 실행</button>
+              </div>
+            </div>
+
+            <div class="batch-grid">
+              <div>
+                <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="파일 선택 또는 드래그 앤 드롭">
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" style="color:var(--accent);">
+                    <path d="M12 16V4M12 4L7 9M12 4L17 9" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M4 16V18A2 2 0 0 0 6 20H18A2 2 0 0 0 20 18V16" stroke-linecap="round" />
+                  </svg>
+                  <div class="dropzone-title" id="dropzoneTitle">CSV · TSV · TXT 파일을 끌어다 놓거나 클릭</div>
+                  <div class="dropzone-sub" id="dropzoneSub">Windows 엑셀 CP949 인코딩과 따옴표 쉼표 주소도 자동 처리합니다</div>
+                  <input type="file" id="fileInput" accept=".txt,.tsv,.csv" hidden />
+                </div>
+              </div>
+              <div>
+                <textarea
+                  id="batchTextarea"
+                  class="paste-area"
+                  placeholder="또는 주소를 한 줄에 하나씩 붙여 넣으세요&#10;서울 종로구 세종대러209, 3층&#10;서울특별시 종로구 세종로 77-6&#10;부산광역시 세종대로 209"
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="batch-controls">
+              <div class="control-group" id="modeControl">
+                <span>형식</span>
+                <select id="batchMode" class="glass-select">
+                  <option value="lines">한 줄에 주소 하나 (TXT)</option>
+                  <option value="tsv">탭 구분 (TSV)</option>
+                  <option value="csv">쉼표 구분 (CSV)</option>
+                </select>
+              </div>
+              <div class="control-group" id="colControl" style="display:none;">
+                <span>주소 열</span>
+                <select id="batchCol" class="glass-select"></select>
+              </div>
+              <label class="control-group" id="headerControl" style="display:none; cursor:pointer;">
+                <input type="checkbox" id="batchHeader" checked />
+                <span>첫 행 헤더 제외</span>
+              </label>
+              <div class="control-group">
+                <span>자동 승인 임계값</span>
+                <div style="display:flex; gap:5px;" id="thresholdPills">
+                  <button type="button" class="chip" data-th="0.90">≥0.90</button>
+                  <button type="button" class="chip" data-th="0.95">≥0.95</button>
+                  <button type="button" class="chip active" data-th="0.99">≥0.99</button>
+                  <button type="button" class="chip" data-th="0.999">≥0.999</button>
+                </div>
+              </div>
+              <span class="stat-pill" id="batchEncodingBadge" style="display:none;"></span>
+            </div>
+          </div>
+
+          <div class="glass-card" id="batchResultsCard" style="display:none;">
+            <div class="card-header">
+              <span class="card-title">정제 결과</span>
+              <span class="stat-pill" id="bStatTotal">전체 0건</span>
+              <span class="stat-pill" id="bStatAuto">자동 승인 0%</span>
+              <span class="stat-pill" id="bStatReview">검토 필요 0건</span>
+              <span class="stat-pill" id="bStatSpeed">0ms</span>
+              <div class="header-actions">
+                <button class="btn sm" id="goReviewBtn" type="button">모호 검토 열기</button>
+                <button class="btn sm" id="exportJsonlBtn" type="button">JSONL</button>
+                <button class="btn sm primary" id="exportTsvBtn" type="button">TSV 내보내기</button>
+              </div>
+            </div>
+
+            <div class="batch-controls" style="margin-top:0; margin-bottom:14px;">
+              <div style="display:flex; flex-wrap:wrap; gap:6px;" id="batchFilterPills">
+                <button type="button" class="chip active" data-filter="all">전체</button>
+                <button type="button" class="chip" data-filter="auto">자동 승인</button>
+                <button type="button" class="chip" data-filter="review">검토 필요</button>
+                <button type="button" class="chip" data-filter="manual">수동 확정</button>
+                <button type="button" class="chip" data-filter="not_found">없음</button>
+              </div>
+              <input
+                type="text"
+                id="batchFilterQuery"
+                class="glass-select"
+                style="margin-left:auto; min-width:210px; padding:7px 12px;"
+                placeholder="결과 내 검색…"
+              />
+            </div>
+
+            <div class="table-wrap">
+              <table class="glass-table">
+                <thead>
+                  <tr>
+                    <th style="width:48px;">#</th>
+                    <th>입력 주소</th>
+                    <th>정규화 도로명주소</th>
+                    <th style="width:110px;">상태</th>
+                    <th style="width:120px;">코드</th>
+                    <th style="width:86px; text-align:right;">신뢰도</th>
+                  </tr>
+                </thead>
+                <tbody id="batchTableBody"></tbody>
+              </table>
+            </div>
+            <div id="batchPagination" style="margin-top:12px; display:flex; align-items:center; justify-content:space-between; font-size:12.5px; color:var(--text-muted);"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: AMBIGUOUS REVIEW QUEUE -->
+        <section class="view" id="view-review">
+          <div class="glass-card" style="padding:18px 22px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <span class="card-title">모호 · 저신뢰 검토 대기열</span>
+              <span class="stat-pill" id="reviewProgressPill">대기 0건</span>
+              <span class="stat-pill">단축키: ↑/↓ 이동 · 1~5 후보 선택</span>
+              <div class="header-actions">
+                <button class="btn sm primary" id="reviewExportBtn" type="button" disabled>검토 반영 TSV 내보내기</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="review-split" id="reviewWorkspace">
+            <div class="glass-card" style="padding:14px;">
+              <div class="review-list" id="reviewList">
+                <div class="empty-state">일괄 정제를 실행하면 모호하거나 임계값 미만인 행이 여기에 모입니다.</div>
+              </div>
+            </div>
+            <div class="glass-card sheen" id="reviewDetailCard">
+              <div class="empty-state">왼쪽 목록에서 검토할 주소를 선택해 후보 중 하나를 수동 확정할 수 있습니다.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: INDEX CACHE & LOCAL API -->
+        <section class="view" id="view-cache">
+          <div class="kpi-grid">
+            <div class="kpi-tile">
+              <div class="kpi-label">도로명주소</div>
+              <div class="kpi-value" id="kpiAddresses">—</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">지번 레코드</div>
+              <div class="kpi-value" id="kpiJibuns">—</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">도로명코드</div>
+              <div class="kpi-value" id="kpiRoadCodes">—</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">적재 시간</div>
+              <div class="kpi-value" id="kpiLoadTime">—</div>
+            </div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">로컬 DB 상태</span>
+              <span class="stat-pill" id="cacheSourcePill">—</span>
+            </div>
+            <p style="font-size:14px; color:var(--text-secondary); line-height:1.65;">
+              모든 주소 조회와 일괄 정제는 이 PC 내부의 <code>kaddr-core</code> 엔진에서만 실행되며, 외부 네트워크로 어떤 주소 데이터도 전송하지 않습니다.
+              <code>kaddr build data/ data/kaddr.idx</code>로 바이너리 캐시를 만들어 두면 전국 643만 건을 약 0.45초 만에 적재합니다.
+            </p>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">로컬 HTTP JSON API</span>
+              <span class="stat-pill" id="apiOriginPill">http://127.0.0.1:7878</span>
+              <div class="header-actions">
+                <button class="btn sm" id="copyCurlBtn" type="button">curl 예시 복사</button>
+              </div>
+            </div>
+            <p style="font-size:13.5px; color:var(--text-secondary); line-height:1.6;">
+              이 화면과 동일한 로컬 서버를 Python, 스크립트, 사내 도구에서 바로 호출할 수 있습니다.
+            </p>
+            <div class="code-block" id="apiCurlBlock"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  const state = {
+    info: null,
+    lastSearch: null,
+    history: [],
+    uploadedBytes: null,
+    uploadedName: null,
+    batchMode: "lines",
+    batchCol: 0,
+    batchHeader: false,
+    threshold: 0.99,
+    batchMeta: null,
+    batchRows: [],
+    overrides: new Map(), // rowIndex -> candidateIndex
+    filter: "all",
+    filterQuery: "",
+    page: 0,
+    pageSize: 50,
+    reviewRowIndex: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._timer);
+    el._timer = setTimeout(() => el.classList.remove("show"), 2200);
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtNum(n) {
+    return Number(n || 0).toLocaleString("ko-KR");
+  }
+
+  function fmtMan(n) {
+    if (n >= 10000) return `${Math.round(n / 10000).toLocaleString("ko-KR")}만 건`;
+    return `${fmtNum(n)}건`;
+  }
+
+  function fmtConf(p) {
+    return typeof p === "number" ? p.toFixed(4) : "—";
+  }
+
+  function confClass(p) {
+    if (typeof p !== "number") return "low";
+    if (p >= 0.95) return "";
+    if (p >= 0.60) return "mid";
+    return "low";
+  }
+
+  async function copyText(text, label = "클립보드에 복사했습니다") {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(label);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      showToast(label);
+    }
+  }
+
+  // Pointer-tracking specular Liquid Glass sheen
+  document.addEventListener("pointermove", (e) => {
+    document.querySelectorAll(".glass-card.sheen").forEach((card) => {
+      const r = card.getBoundingClientRect();
+      card.style.setProperty("--mx", `${e.clientX - r.left}px`);
+      card.style.setProperty("--my", `${e.clientY - r.top}px`);
+    });
+  });
+
+  // Theme toggle
+  const savedTheme = localStorage.getItem("kaddr-theme");
+  if (savedTheme === "dark" || savedTheme === "light") {
+    document.documentElement.dataset.theme = savedTheme;
+  }
+  function syncThemeUi() {
+    const dark = document.documentElement.dataset.theme === "dark";
+    $("themeLabel").textContent = dark ? "다크 글래스" : "라이트 글래스";
+    $("themeIcon").textContent = dark ? "☾" : "☀";
+  }
+  syncThemeUi();
+  $("themeToggle").addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("kaddr-theme", next);
+    syncThemeUi();
+  });
+
+  // Navigation
+  function switchTab(tab) {
+    document.querySelectorAll(".nav-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    });
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === `view-${tab}`);
+    });
+    if (tab === "review") renderReviewView();
+  }
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  // Load DB Info
+  async function loadInfo() {
+    const res = await fetch("/api/info");
+    const info = await res.json();
+    state.info = info;
+    $("appVersion").textContent = `v${info.version}`;
+    $("dbStatusText").textContent = `오프라인 DB · ${fmtMan(info.stats.road_addresses)}`;
+    $("kpiAddresses").textContent = fmtNum(info.stats.road_addresses);
+    $("kpiJibuns").textContent = fmtNum(info.stats.jibuns);
+    $("kpiRoadCodes").textContent = fmtNum(info.stats.road_codes);
+    $("kpiLoadTime").textContent = info.load_ms < 1000
+      ? `${info.load_ms}ms`
+      : `${(info.load_ms / 1000).toFixed(2)}초`;
+    $("cacheSourcePill").textContent = `${info.from_cache ? "바이너리 캐시" : "원본 폴더"} · ${info.source}`;
+
+    const origin = window.location.origin;
+    $("apiOriginPill").textContent = origin;
+    const sampleQ = info.is_sample ? "가나다로 15-3, 101동" : "서울 종로구 세종대러209, 3층";
+    $("apiCurlBlock").textContent =
+`# 1. DB 정보 확인
+curl "${origin}/api/info"
+
+# 2. 단건 조회 (GET / POST)
+curl -G "${origin}/api/search" --data-urlencode "q=${sampleQ}"
+
+# 3. 일괄 정제 (UTF-8 / CP949 파일 그대로 전송)
+curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주소목록.txt`;
+
+    renderSampleChips(info.is_sample);
+
+    // Run initial showcase query so screen immediately displays live result
+    const initialQuery = info.is_sample
+      ? "가나다로 15-3, 101동 1203호"
+      : "서울 종로구 세종대러209, 3층";
+    $("searchInput").value = initialQuery;
+    await runSingleSearch(initialQuery, true);
+  }
+
+  function sampleQueries(isSample) {
+    if (isSample) {
+      return [
+        "가나다로 15-3, 101동 1203호",
+        "가상구 가나다러 12",
+        "가상동 130",
+        "하늘로 999",
+      ];
+    }
+    return [
+      "서울 종로구 세종대러209, 3층",
+      "서울특별시종로구세대로209",
+      "서울특별시 종로구 세종로 77-6",
+      "부산광역시 세종대로 209",
+    ];
+  }
+
+  function demoBatchLines(isSample) {
+    if (isSample) {
+      return [
+        "서울특별시 가상구 가나다로 15-3, 101동 1203호",
+        "가상구 가나다러 12",
+        "서울특별시 가상구 가상동 130",
+        "부산광역시 가나다로 12",
+      ];
+    }
+    return [
+      "서울 종로구 세종대로 209",
+      "서울 종로구 세종대러209, 3층",
+      "서울특별시종로구세대로209",
+      "서울특별시 종로구 세종로 77-6",
+      "경기도 광명로 354",
+      "부산광역시 세종대로 209",
+    ];
+  }
+
+  function renderSampleChips(isSample) {
+    const wrap = $("sampleChips");
+    wrap.innerHTML = `<span class="sample-label">빠른 예시</span>`;
+    for (const q of sampleQueries(isSample)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip";
+      btn.textContent = q;
+      btn.addEventListener("click", () => {
+        $("searchInput").value = q;
+        runSingleSearch(q, true);
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  // Single Lookup
+  let searchTimer = null;
+  let searchSeq = 0;
+
+  $("searchForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    clearTimeout(searchTimer);
+    runSingleSearch($("searchInput").value, true);
+  });
+
+  $("searchInput").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    const val = $("searchInput").value.trim();
+    if (!val) {
+      $("heroResultCard").innerHTML = `<div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 신뢰도 점수를 계산합니다.</div>`;
+      return;
+    }
+    searchTimer = setTimeout(() => runSingleSearch(val, false), 120);
+  });
+
+  async function runSingleSearch(raw, recordHistory) {
+    const q = raw.trim();
+    if (!q) return;
+    const mySeq = ++searchSeq;
+    const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+    const data = await res.json();
+    if (mySeq !== searchSeq) return;
+    state.lastSearch = data;
+    renderHeroResult(data);
+
+    if (recordHistory) {
+      state.history = [data, ...state.history.filter((h) => h.input !== data.input)].slice(0, 8);
+      if (state.batchRows.length === 0) renderLowerPreview();
+    }
+  }
+
+  function renderHeroResult(r) {
+    const card = $("heroResultCard");
+    const elapsedText = typeof r.elapsed_us === "number"
+      ? (r.elapsed_us < 1000 ? `${r.elapsed_us}µs` : `${(r.elapsed_us / 1000).toFixed(2)}ms`)
+      : "";
+    const confPill = typeof r.confidence === "number"
+      ? `<span class="pill confidence ${confClass(r.confidence)}">신뢰도 ${r.confidence.toFixed(4)}</span>`
+      : `<span class="pill confidence low">신뢰도 없음</span>`;
+
+    let mainBlock = "";
+    if (r.status_key === "confirmed" && r.normalized) {
+      const c0 = r.candidates[0] || {};
+      const bldg = c0.building_name ? `<span class="sep">·</span><span>건물명 ${escapeHtml(c0.building_name)}</span>` : "";
+      mainBlock = `
+        <div class="result-address-row">
+          <div class="result-address">${escapeHtml(r.normalized)}</div>
+          <button type="button" class="btn sm" id="copyNormBtn">복사</button>
+        </div>
+        <div class="result-meta">
+          ${r.jibun ? `<span>지번 ${escapeHtml(r.jibun)}</span><span class="sep">·</span>` : ""}
+          ${r.postal_code ? `<span>우편번호 <strong class="mono-num">${escapeHtml(r.postal_code)}</strong></span>` : ""}
+          ${bldg}
+          ${elapsedText ? `<span class="sep">·</span><span class="mono-num">${elapsedText}</span>` : ""}
+        </div>
+      `;
+    } else if (r.status_key === "ambiguous") {
+      const candHtml = r.candidates.map((c, idx) => `
+        <div class="cand-item">
+          <span class="cand-num">${idx + 1}</span>
+          <div class="cand-body">
+            <div class="cand-road">${escapeHtml(c.road_address)}</div>
+            <div class="cand-sub">
+              ${c.jibun_address ? `지번 ${escapeHtml(c.jibun_address)} · ` : ""}우편번호 ${escapeHtml(c.postal_code)}${c.building_name ? ` · ${escapeHtml(c.building_name)}` : ""}
+            </div>
+          </div>
+          <button type="button" class="btn sm" data-copy="${escapeHtml(c.road_address)}">복사</button>
+        </div>
+      `).join("");
+      mainBlock = `
+        <div class="result-address" style="font-size:21px;">후보 ${fmtNum(r.total)}개가 있어 임의로 고르지 않았습니다</div>
+        ${r.reason ? `<div class="reason-banner">${escapeHtml(r.reason)}</div>` : ""}
+        <div class="candidates-grid">${candHtml}</div>
+      `;
+    } else {
+      mainBlock = `
+        <div class="result-address" style="font-size:21px; color:var(--text-secondary);">일치하는 주소를 찾지 못했습니다</div>
+        ${r.reason ? `<div class="reason-banner">${escapeHtml(r.reason)}</div>` : ""}
+      `;
+    }
+
+    const loadTag = state.info
+      ? `<span class="explain-tag">${state.info.from_cache ? `${(state.info.load_ms / 1000).toFixed(2)}초 캐시` : "로컬 색인"}</span>`
+      : "";
+    const explainTags = (r.explanation || [])
+      .map((line) => `<span class="explain-tag">${escapeHtml(line)}</span>`)
+      .join("");
+
+    card.innerHTML = `
+      <div class="result-top">
+        <span class="pill ${r.status_key}">${escapeHtml(r.status)}</span>
+        <span class="pill code">${escapeHtml(r.code)}</span>
+        <span style="font-size:13px; color:var(--text-muted); font-weight:600;">${escapeHtml(r.code_label)}</span>
+        <div class="result-top-right">${confPill}</div>
+      </div>
+      ${mainBlock}
+      <div class="explain-row">
+        ${explainTags}
+        ${loadTag}
+      </div>
+    `;
+
+    const copyBtn = $("copyNormBtn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => copyText(r.normalized, "표준 도로명주소를 복사했습니다"));
+    }
+    card.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", () => copyText(btn.dataset.copy, "후보 주소를 복사했습니다"));
+    });
+  }
+
+  // Batch helpers
+  function effectiveRow(row, idx) {
+    const ov = state.overrides.get(idx);
+    if (typeof ov === "number" && row.candidates && row.candidates[ov]) {
+      const c = row.candidates[ov];
+      return {
+        category: "manual",
+        badgeClass: "manual",
+        badgeText: "수동 확정",
+        road: c.road_address,
+        jibun: c.jibun_address || "",
+        postal: c.postal_code || "",
+        confText: "수동",
+      };
+    }
+    if (row.status_key === "confirmed") {
+      const isAuto = typeof row.confidence === "number" && row.confidence >= state.threshold;
+      return {
+        category: isAuto ? "auto" : "review",
+        badgeClass: "confirmed",
+        badgeText: isAuto ? "확정" : "저신뢰 확정",
+        road: row.normalized || "",
+        jibun: row.jibun || "",
+        postal: row.postal_code || "",
+        confText: fmtConf(row.confidence),
+      };
+    }
+    if (row.status_key === "ambiguous") {
+      return {
+        category: "review",
+        badgeClass: "ambiguous",
+        badgeText: `모호 (${row.total})`,
+        road: "",
+        jibun: "",
+        postal: "",
+        confText: fmtConf(row.confidence),
+      };
+    }
+    return {
+      category: "not_found",
+      badgeClass: "not_found",
+      badgeText: "없음",
+      road: "",
+      jibun: "",
+      postal: "",
+      confText: "—",
+    };
+  }
+
+  function batchCounts() {
+    let total = state.batchRows.length;
+    let auto = 0, review = 0, manual = 0, notFound = 0, ambiguous = 0;
+    state.batchRows.forEach((row, idx) => {
+      const eff = effectiveRow(row, idx);
+      if (eff.category === "auto") auto++;
+      else if (eff.category === "manual") manual++;
+      else if (eff.category === "review") {
+        review++;
+        if (row.status_key === "ambiguous") ambiguous++;
+      } else notFound++;
+    });
+    return { total, auto, review, manual, notFound, ambiguous };
+  }
+
+  function renderLowerPreview() {
+    const hasBatch = state.batchRows.length > 0;
+    const wrap = $("previewTableWrap");
+    $("previewExportBtn").disabled = !hasBatch;
+
+    if (!hasBatch) {
+      $("previewTitle").textContent = state.history.length > 0 ? "최근 조회 내역" : "일괄 정제 미리보기";
+      $("previewStat1").textContent = `자동 승인 ≥${state.threshold} · 대기`;
+      $("previewStat2").textContent = `최근 조회 ${state.history.length}건`;
+      $("previewStat3").textContent = "오프라인 로컬 처리";
+      if (state.history.length === 0) {
+        wrap.innerHTML = `<div class="empty-state"><strong>일괄 정제</strong> 탭에서 파일을 올리거나 <strong>예시 배치 실행</strong>을 눌러 보세요.</div>`;
+        return;
+      }
+      wrap.innerHTML = `
+        <table class="glass-table">
+          <tbody>
+            ${state.history.slice(0, 5).map((r) => `
+              <tr style="cursor:pointer;" data-replay="${escapeHtml(r.input)}">
+                <td>${escapeHtml(r.input)}</td>
+                <td style="width:120px;"><span class="pill ${r.status_key}">${escapeHtml(r.status)}${r.status_key === "ambiguous" ? ` (${r.total})` : ""}</span></td>
+                <td class="mono-num" style="width:90px; text-align:right;">${fmtConf(r.confidence)}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+      wrap.querySelectorAll("[data-replay]").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          $("searchInput").value = tr.dataset.replay;
+          runSingleSearch(tr.dataset.replay, false);
+        });
+      });
+      return;
+    }
+
+    const c = batchCounts();
+    const autoPct = c.total ? ((c.auto + c.manual) * 100 / c.total).toFixed(1) : "0.0";
+    const ambPct = c.total ? (c.review * 100 / c.total).toFixed(1) : "0.0";
+    const nfPct = c.total ? (c.notFound * 100 / c.total).toFixed(1) : "0.0";
+
+    $("previewTitle").textContent = "일괄 정제 미리보기";
+    $("previewStat1").textContent = `자동 승인 ≥${state.threshold} · ${autoPct}%`;
+    $("previewStat2").textContent = `모호/검토 · ${ambPct}%`;
+    $("previewStat3").textContent = `없음 · ${nfPct}%`;
+
+    const sample = state.batchRows.slice(0, 5);
+    wrap.innerHTML = `
+      <table class="glass-table">
+        <tbody>
+          ${sample.map((row, idx) => {
+            const eff = effectiveRow(row, idx);
+            return `
+              <tr style="cursor:pointer;" data-open-idx="${idx}">
+                <td>${escapeHtml(row.input)}</td>
+                <td style="color:var(--text-secondary);">${escapeHtml(eff.road || row.reason || "")}</td>
+                <td style="width:120px;"><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span></td>
+                <td class="mono-num" style="width:90px; text-align:right;">${escapeHtml(eff.confText)}</td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+    wrap.querySelectorAll("[data-open-idx]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const idx = Number(tr.dataset.openIdx);
+        const row = state.batchRows[idx];
+        if (!row) return;
+        $("searchInput").value = row.input;
+        runSingleSearch(row.input, false);
+      });
+    });
+  }
+
+  // Batch upload & decode
+  const dropzone = $("dropzone");
+  const fileInput = $("fileInput");
+  dropzone.addEventListener("click", () => fileInput.click());
+  dropzone.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); }
+  });
+  ["dragenter", "dragover"].forEach((ev) => {
+    dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+  });
+  ["dragleave", "drop"].forEach((ev) => {
+    dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.remove("dragover"); });
+  });
+  dropzone.addEventListener("drop", (e) => {
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleUploadedFile(file);
+  });
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files?.[0];
+    if (file) handleUploadedFile(file);
+  });
+
+  async function handleUploadedFile(file) {
+    const buf = await file.arrayBuffer();
+    state.uploadedBytes = new Uint8Array(buf);
+    state.uploadedName = file.name;
+    $("dropzoneTitle").textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+    await inspectUploadedBytes();
+  }
+
+  async function inspectUploadedBytes(forcedMode = "") {
+    if (!state.uploadedBytes) return;
+    const qs = forcedMode ? `?mode=${forcedMode}` : "";
+    const res = await fetch(`/api/decode${qs}`, {
+      method: "POST",
+      body: state.uploadedBytes,
+    });
+    const info = await res.json();
+    state.batchMode = info.mode;
+    $("batchMode").value = info.mode;
+    $("batchEncodingBadge").style.display = "inline-flex";
+    $("batchEncodingBadge").textContent = `${info.encoding} · ${fmtNum(info.total_rows)}행`;
+    $("dropzoneSub").textContent = `${info.encoding} 자동 감지 · ${fmtNum(info.total_rows)}행 · ${info.columns}개 열`;
+
+    const multiCol = info.mode !== "lines" && info.columns > 1;
+    $("colControl").style.display = multiCol ? "flex" : "none";
+    $("headerControl").style.display = multiCol ? "flex" : "none";
+    state.batchHeader = multiCol;
+    $("batchHeader").checked = multiCol;
+
+    if (multiCol) {
+      const sel = $("batchCol");
+      sel.innerHTML = "";
+      const head = info.preview[0] || [];
+      const row1 = info.preview[1] || [];
+      let bestCol = 0;
+      for (let i = 0; i < info.columns; i++) {
+        const h = (head[i] || `열 ${i + 1}`).trim();
+        const sample = (row1[i] || "").trim().slice(0, 22);
+        if (/주소|소재지|도로명|지번|addr/i.test(h)) bestCol = i;
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = sample ? `${i + 1}. ${h} (${sample})` : `${i + 1}. ${h}`;
+        sel.appendChild(opt);
+      }
+      sel.value = String(bestCol);
+      state.batchCol = bestCol;
+    } else {
+      state.batchCol = 0;
+    }
+    showToast(`${state.uploadedName} 준비 완료 (${info.encoding})`);
+  }
+
+  $("batchMode").addEventListener("change", () => {
+    state.batchMode = $("batchMode").value;
+    if (state.uploadedBytes) inspectUploadedBytes(state.batchMode);
+  });
+  $("batchCol").addEventListener("change", () => {
+    state.batchCol = Number($("batchCol").value) || 0;
+  });
+  $("batchHeader").addEventListener("change", () => {
+    state.batchHeader = $("batchHeader").checked;
+  });
+  $("batchTextarea").addEventListener("input", () => {
+    if ($("batchTextarea").value.trim().length > 0) {
+      state.uploadedBytes = null;
+      state.uploadedName = null;
+      $("dropzoneTitle").textContent = "CSV · TSV · TXT 파일을 끌어다 놓거나 클릭";
+      $("dropzoneSub").textContent = "현재 오른쪽 텍스트 상자의 주소를 사용합니다";
+      $("colControl").style.display = "none";
+      $("headerControl").style.display = "none";
+      $("batchEncodingBadge").style.display = "none";
+      state.batchMode = "lines";
+      $("batchMode").value = "lines";
+    }
+  });
+
+  $("thresholdPills").querySelectorAll("[data-th]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.threshold = Number(btn.dataset.th);
+      $("thresholdPills").querySelectorAll("[data-th]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      refreshBatchUi();
+    });
+  });
+
+  $("loadDemoBatchBtn").addEventListener("click", () => {
+    const lines = demoBatchLines(state.info?.is_sample);
+    state.uploadedBytes = null;
+    state.uploadedName = null;
+    $("batchTextarea").value = lines.join("\n");
+    $("batchMode").value = "lines";
+    state.batchMode = "lines";
+    $("colControl").style.display = "none";
+    $("headerControl").style.display = "none";
+    showToast("예시 주소를 채웠습니다");
+  });
+
+  $("previewDemoBtn").addEventListener("click", async () => {
+    const lines = demoBatchLines(state.info?.is_sample);
+    state.uploadedBytes = null;
+    $("batchTextarea").value = lines.join("\n");
+    state.batchMode = "lines";
+    $("batchMode").value = "lines";
+    await executeBatch();
+  });
+
+  $("runBatchBtn").addEventListener("click", executeBatch);
+
+  async function executeBatch() {
+    let payload = state.uploadedBytes;
+    if (!payload) {
+      const txt = $("batchTextarea").value;
+      if (!txt.trim()) {
+        showToast("정제할 파일을 올리거나 주소를 입력해 주세요");
+        return;
+      }
+      payload = new TextEncoder().encode(txt);
+    }
+
+    const params = new URLSearchParams({
+      mode: state.batchMode,
+      col: String(state.batchCol),
+      header: state.batchHeader ? "1" : "0",
+      threshold: String(state.threshold),
+    });
+    $("runBatchBtn").disabled = true;
+    $("runBatchBtn").textContent = "정제 중…";
+    try {
+      const res = await fetch(`/api/batch?${params}`, {
+        method: "POST",
+        body: payload,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || "일괄 정제 중 오류가 발생했습니다");
+        return;
+      }
+      state.batchMeta = data;
+      state.batchRows = data.rows || [];
+      state.overrides.clear();
+      state.page = 0;
+      state.reviewRowIndex = null;
+      refreshBatchUi();
+      showToast(`${fmtNum(data.total)}건 정제 완료 (${data.elapsed_ms.toFixed(1)}ms)`);
+    } finally {
+      $("runBatchBtn").disabled = false;
+      $("runBatchBtn").textContent = "일괄 정제 실행";
+    }
+  }
+
+  function refreshBatchUi() {
+    const c = batchCounts();
+    const badge = $("reviewNavBadge");
+    if (c.review > 0) {
+      badge.textContent = String(c.review);
+      badge.style.display = "inline-flex";
+    } else {
+      badge.style.display = "none";
+    }
+    $("reviewExportBtn").disabled = c.total === 0;
+    renderLowerPreview();
+
+    if (c.total === 0) {
+      $("batchResultsCard").style.display = "none";
+      return;
+    }
+    $("batchResultsCard").style.display = "block";
+    const autoPct = ((c.auto + c.manual) * 100 / c.total).toFixed(1);
+    const ms = state.batchMeta?.elapsed_ms || 0;
+    const rps = ms > 0 ? Math.round((c.total * 1000) / ms) : 0;
+    $("bStatTotal").textContent = `전체 ${fmtNum(c.total)}건`;
+    $("bStatAuto").textContent = `자동+수동 승인 ${autoPct}%`;
+    $("bStatReview").textContent = `검토 필요 ${fmtNum(c.review)}건`;
+    $("bStatSpeed").textContent = rps > 0 ? `${ms.toFixed(1)}ms (${fmtNum(rps)}건/초)` : `${ms.toFixed(1)}ms`;
+
+    renderBatchTable();
+    renderReviewView();
+  }
+
+  $("batchFilterPills").querySelectorAll("[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filter = btn.dataset.filter;
+      state.page = 0;
+      $("batchFilterPills").querySelectorAll("[data-filter]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderBatchTable();
+    });
+  });
+
+  $("batchFilterQuery").addEventListener("input", () => {
+    state.filterQuery = $("batchFilterQuery").value.trim().toLowerCase();
+    state.page = 0;
+    renderBatchTable();
+  });
+
+  function filteredBatchIndices() {
+    const out = [];
+    for (let i = 0; i < state.batchRows.length; i++) {
+      const row = state.batchRows[i];
+      const eff = effectiveRow(row, i);
+      if (state.filter !== "all" && eff.category !== state.filter) continue;
+      if (state.filterQuery) {
+        const hay = `${row.input} ${eff.road} ${row.code}`.toLowerCase();
+        if (!hay.includes(state.filterQuery)) continue;
+      }
+      out.push(i);
+    }
+    return out;
+  }
+
+  function renderBatchTable() {
+    const indices = filteredBatchIndices();
+    const totalPages = Math.max(1, Math.ceil(indices.length / state.pageSize));
+    if (state.page >= totalPages) state.page = totalPages - 1;
+    const start = state.page * state.pageSize;
+    const slice = indices.slice(start, start + state.pageSize);
+
+    const tbody = $("batchTableBody");
+    if (slice.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">조건에 맞는 행이 없습니다.</td></tr>`;
+    } else {
+      tbody.innerHTML = slice.map((idx) => {
+        const row = state.batchRows[idx];
+        const eff = effectiveRow(row, idx);
+        const canReview = row.status_key === "ambiguous" || eff.category === "review" || eff.category === "manual";
+        return `
+          <tr ${canReview ? `style="cursor:pointer;" data-review-idx="${idx}"` : ""}>
+            <td class="mono-num" style="color:var(--text-muted);">${idx + 1}</td>
+            <td>${escapeHtml(row.input)}</td>
+            <td style="color:var(--text-secondary);">${escapeHtml(eff.road || row.reason || "—")}</td>
+            <td><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span></td>
+            <td><span class="pill code">${escapeHtml(row.code)}</span></td>
+            <td class="mono-num" style="text-align:right;">${escapeHtml(eff.confText)}</td>
+          </tr>
+        `;
+      }).join("");
+      tbody.querySelectorAll("[data-review-idx]").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          state.reviewRowIndex = Number(tr.dataset.reviewIdx);
+          switchTab("review");
+        });
+      });
+    }
+
+    const pag = $("batchPagination");
+    pag.innerHTML = `
+      <span>표시 ${fmtNum(indices.length)}건 중 ${slice.length ? `${start + 1}–${start + slice.length}` : "0"}</span>
+      <div style="display:flex; gap:6px;">
+        <button class="btn sm" id="prevPageBtn" type="button" ${state.page <= 0 ? "disabled" : ""}>이전</button>
+        <span style="padding:6px 8px;">${state.page + 1} / ${totalPages}</span>
+        <button class="btn sm" id="nextPageBtn" type="button" ${state.page + 1 >= totalPages ? "disabled" : ""}>다음</button>
+      </div>
+    `;
+    $("prevPageBtn")?.addEventListener("click", () => { state.page--; renderBatchTable(); });
+    $("nextPageBtn")?.addEventListener("click", () => { state.page++; renderBatchTable(); });
+  }
+
+  // Review Queue
+  function reviewQueueIndices() {
+    const out = [];
+    for (let i = 0; i < state.batchRows.length; i++) {
+      const row = state.batchRows[i];
+      const eff = effectiveRow(row, i);
+      if (eff.category === "review" || eff.category === "manual") {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  function renderReviewView() {
+    const queue = reviewQueueIndices();
+    const done = queue.filter((i) => state.overrides.has(i)).length;
+    const pending = queue.length - done;
+    $("reviewProgressPill").textContent = queue.length
+      ? `검토 완료 ${done} / ${queue.length} (남음 ${pending}건)`
+      : "검토 대상 없음";
+
+    const listEl = $("reviewList");
+    const detailEl = $("reviewDetailCard");
+    if (queue.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">일괄 정제를 실행하면 모호하거나 임계값 미만인 행이 여기에 모입니다.</div>`;
+      detailEl.innerHTML = `<div class="empty-state">왼쪽 목록에서 검토할 주소를 선택해 후보 중 하나를 수동 확정할 수 있습니다.</div>`;
+      return;
+    }
+
+    if (state.reviewRowIndex === null || !queue.includes(state.reviewRowIndex)) {
+      state.reviewRowIndex = queue.find((i) => !state.overrides.has(i)) ?? queue[0];
+    }
+
+    listEl.innerHTML = queue.map((idx) => {
+      const row = state.batchRows[idx];
+      const eff = effectiveRow(row, idx);
+      const active = idx === state.reviewRowIndex ? "active" : "";
+      return `
+        <div class="review-row ${active}" data-qidx="${idx}">
+          <div class="review-row-title">#${idx + 1} ${escapeHtml(row.input)}</div>
+          <div class="review-row-meta">
+            <span class="pill ${eff.badgeClass}" style="font-size:11px; padding:3px 9px;">${escapeHtml(eff.badgeText)}</span>
+            <span class="mono-num">${escapeHtml(eff.confText)}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll("[data-qidx]").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.reviewRowIndex = Number(el.dataset.qidx);
+        renderReviewView();
+      });
+    });
+
+    const curIdx = state.reviewRowIndex;
+    const row = state.batchRows[curIdx];
+    const selectedCand = state.overrides.get(curIdx);
+    const cands = row.candidates || [];
+
+    detailEl.innerHTML = `
+      <div class="result-top">
+        <span class="pill ${typeof selectedCand === "number" ? "manual" : row.status_key}">
+          ${typeof selectedCand === "number" ? "수동 확정됨" : escapeHtml(row.status)}
+        </span>
+        <span class="pill code">${escapeHtml(row.code)}</span>
+        <div class="result-top-right">
+          ${typeof selectedCand === "number"
+            ? `<button type="button" class="btn sm" id="undoOverrideBtn">확정 취소</button>`
+            : ""}
+          <span class="pill confidence ${confClass(row.confidence)}">신뢰도 ${fmtConf(row.confidence)}</span>
+        </div>
+      </div>
+      <div style="font-size:12.5px; color:var(--text-muted); font-weight:600; margin-bottom:4px;">원본 입력 (#${curIdx + 1})</div>
+      <div class="result-address" style="font-size:21px;">${escapeHtml(row.input)}</div>
+      ${row.reason ? `<div class="reason-banner">${escapeHtml(row.reason)}</div>` : ""}
+      <div class="explain-row">
+        ${(row.explanation || []).map((e) => `<span class="explain-tag">${escapeHtml(e)}</span>`).join("")}
+      </div>
+      <div style="margin-top:18px; font-size:13px; font-weight:700; color:var(--text-secondary);">
+        후보를 클릭하거나 숫자 키(1–${Math.min(9, cands.length)})를 눌러 수동 확정하세요
+      </div>
+      <div class="candidates-grid">
+        ${cands.map((c, ci) => `
+          <div class="cand-item clickable ${selectedCand === ci ? "selected" : ""}" data-pick="${ci}">
+            <span class="cand-num">${ci + 1}</span>
+            <div class="cand-body">
+              <div class="cand-road">${escapeHtml(c.road_address)}</div>
+              <div class="cand-sub">
+                ${c.jibun_address ? `지번 ${escapeHtml(c.jibun_address)} · ` : ""}우편번호 ${escapeHtml(c.postal_code)}${c.building_name ? ` · ${escapeHtml(c.building_name)}` : ""}
+              </div>
+            </div>
+            <span class="btn sm ${selectedCand === ci ? "primary" : ""}">${selectedCand === ci ? "선택됨" : "이 후보로 확정"}</span>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    $("undoOverrideBtn")?.addEventListener("click", () => {
+      state.overrides.delete(curIdx);
+      refreshBatchUi();
+    });
+
+    detailEl.querySelectorAll("[data-pick]").forEach((el) => {
+      el.addEventListener("click", () => pickCandidate(curIdx, Number(el.dataset.pick)));
+    });
+  }
+
+  function pickCandidate(rowIdx, candIdx) {
+    state.overrides.set(rowIdx, candIdx);
+    const queue = reviewQueueIndices();
+    const pos = queue.indexOf(rowIdx);
+    const nextPending = queue.slice(pos + 1).find((i) => !state.overrides.has(i))
+      ?? queue.find((i) => !state.overrides.has(i));
+    if (nextPending !== undefined) state.reviewRowIndex = nextPending;
+    refreshBatchUi();
+    showToast(`#${rowIdx + 1} 후보 ${candIdx + 1}번으로 수동 확정했습니다`);
+  }
+
+  // Keyboard shortcuts inside Review tab
+  document.addEventListener("keydown", (e) => {
+    if (!$("view-review").classList.contains("active")) return;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    const queue = reviewQueueIndices();
+    if (queue.length === 0 || state.reviewRowIndex === null) return;
+    const pos = queue.indexOf(state.reviewRowIndex);
+    if (e.key === "ArrowDown" && pos + 1 < queue.length) {
+      e.preventDefault();
+      state.reviewRowIndex = queue[pos + 1];
+      renderReviewView();
+    } else if (e.key === "ArrowUp" && pos > 0) {
+      e.preventDefault();
+      state.reviewRowIndex = queue[pos - 1];
+      renderReviewView();
+    } else if (/^[1-9]$/.test(e.key)) {
+      const ci = Number(e.key) - 1;
+      const row = state.batchRows[state.reviewRowIndex];
+      if (row && row.candidates && row.candidates[ci]) {
+        e.preventDefault();
+        pickCandidate(state.reviewRowIndex, ci);
+      }
+    }
+  });
+
+  // Exports (with manual overrides applied)
+  function sanitizeTsv(s) {
+    return String(s ?? "").replace(/[\t\r\n]/g, " ");
+  }
+
+  function downloadBlob(content, filename, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportTsv() {
+    if (state.batchRows.length === 0) return;
+    const lines = [
+      "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason\tconfidence\treview_state",
+    ];
+    state.batchRows.forEach((row, idx) => {
+      const eff = effectiveRow(row, idx);
+      const isManual = eff.category === "manual";
+      const statusOut = isManual ? "수동확정" : row.status;
+      const reviewState = eff.category === "auto"
+        ? "auto_approved"
+        : eff.category === "manual"
+          ? "manual_confirmed"
+          : eff.category === "review"
+            ? "needs_review"
+            : "not_found";
+      lines.push([
+        sanitizeTsv(row.input),
+        statusOut,
+        row.code,
+        sanitizeTsv(eff.road),
+        sanitizeTsv(eff.jibun),
+        sanitizeTsv(eff.postal),
+        sanitizeTsv(row.detail),
+        row.total,
+        sanitizeTsv(row.reason || ""),
+        typeof row.confidence === "number" ? row.confidence.toFixed(4) : "",
+        reviewState,
+      ].join("\t"));
+    });
+    // UTF-8 BOM 포함으로 엑셀에서 바로 열어도 한글이 깨지지 않는다.
+    downloadBlob("\uFEFF" + lines.join("\n") + "\n", "kaddr-cleansed.tsv", "text/tab-separated-values;charset=utf-8");
+    showToast("kaddr-cleansed.tsv 파일을 저장했습니다");
+  }
+
+  function exportJsonl() {
+    if (state.batchRows.length === 0) return;
+    const lines = state.batchRows.map((row, idx) => {
+      const eff = effectiveRow(row, idx);
+      return JSON.stringify({
+        input: row.input,
+        status: eff.category === "manual" ? "수동확정" : row.status,
+        code: row.code,
+        normalized: eff.road || null,
+        jibun: eff.jibun || null,
+        postal_code: eff.postal || null,
+        detail: row.detail,
+        total: row.total,
+        reason: row.reason,
+        confidence: row.confidence,
+        review_state: eff.category,
+      });
+    });
+    downloadBlob(lines.join("\n") + "\n", "kaddr-cleansed.jsonl", "application/x-ndjson;charset=utf-8");
+    showToast("kaddr-cleansed.jsonl 파일을 저장했습니다");
+  }
+
+  $("exportTsvBtn").addEventListener("click", exportTsv);
+  $("previewExportBtn").addEventListener("click", exportTsv);
+  $("reviewExportBtn").addEventListener("click", exportTsv);
+  $("exportJsonlBtn").addEventListener("click", exportJsonl);
+  $("goReviewBtn").addEventListener("click", () => switchTab("review"));
+  $("copyCurlBtn").addEventListener("click", () => copyText($("apiCurlBlock").textContent, "API 예시를 복사했습니다"));
+
+  loadInfo().catch(() => {
+    $("dbStatusText").textContent = "서버 연결 실패";
+    showToast("로컬 서버와 통신하지 못했습니다");
+  });
+})();
+</script>
+</body>
+</html>

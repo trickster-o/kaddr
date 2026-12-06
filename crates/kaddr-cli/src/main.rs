@@ -10,6 +10,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use kaddr_core::parse::decode;
 use kaddr_core::{AddressDb, MatchResult, RoadQuery, Status, check_dir, parse_building_number};
 
+mod ui;
+
 #[derive(Parser)]
 #[command(
     name = "kaddr",
@@ -90,6 +92,20 @@ enum Command {
         #[arg(long)]
         sigungu: Option<String>,
     },
+    /// 로컬 리퀴드 글래스 웹 GUI와 경량 HTTP JSON API 서버를 실행합니다.
+    Ui {
+        /// 주소DB 파일(.txt)이 들어 있는 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 바인딩할 주소 (기본: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// 포트 번호 (0이면 빈 포트를 자동 선택)
+        #[arg(short, long, default_value_t = 7878)]
+        port: u16,
+        /// 시작할 때 기본 브라우저를 자동으로 열지 않습니다
+        #[arg(long)]
+        no_open: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -112,7 +128,40 @@ fn main() -> Result<()> {
             sido,
             sigungu,
         } => lookup(db, &road, &number, sido.as_deref(), sigungu.as_deref()),
+        Command::Ui {
+            db,
+            host,
+            port,
+            no_open,
+        } => run_ui(db, host, port, !no_open),
     }
+}
+
+fn run_ui(db_path: PathBuf, host: String, port: u16, open_browser: bool) -> Result<()> {
+    let started = Instant::now();
+    let (db, from_cache) = load(&db_path, false)?;
+    if !from_cache {
+        let idx_started = Instant::now();
+        db.build_index();
+        eprintln!("색인: {:.2}초", idx_started.elapsed().as_secs_f64());
+    }
+    let load_ms = started.elapsed().as_millis() as u64;
+    let source_label = db_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| db_path.display().to_string());
+    ui::serve(
+        db,
+        ui::UiConfig {
+            host,
+            port,
+            open_browser,
+            source_label,
+            from_cache,
+            load_ms,
+        },
+    )
 }
 
 fn load(path: &Path, quiet: bool) -> Result<(AddressDb, bool)> {
@@ -463,7 +512,7 @@ fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) ->
     )
 }
 
-fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
+pub(crate) fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
     out.write_all(b"\"")?;
     for c in s.chars() {
         match c {
@@ -479,7 +528,7 @@ fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
     out.write_all(b"\"")
 }
 
-fn write_json_opt_str(out: &mut impl Write, v: Option<&str>) -> io::Result<()> {
+pub(crate) fn write_json_opt_str(out: &mut impl Write, v: Option<&str>) -> io::Result<()> {
     match v {
         Some(s) => write_json_str(out, s),
         None => out.write_all(b"null"),

@@ -1,0 +1,989 @@
+//! 로컬 리퀴드 글래스 웹 GUI와 경량 HTTP JSON API 서버 (`kaddr ui`).
+//!
+//! 추가 외부 크레이트 없이 표준 라이브러리 `TcpListener`와 고정 스레드 풀로 동작한다.
+//! 주소 파싱·매칭은 모두 `kaddr-core`에 위임하고, 이 모듈은 정적 HTML 서빙과
+//! JSON 직렬화, UTF-8/CP949 일괄 파일 디코딩·열 추출만 담당한다.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::Command;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use kaddr_core::parse::decode;
+use kaddr_core::{AddressDb, MatchResult, Stats, Status};
+
+use crate::{write_json_opt_str, write_json_str};
+
+const INDEX_HTML: &str = include_str!("ui_assets/index.html");
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BATCH_ROWS: usize = 50_000;
+const WORKER_COUNT: usize = 8;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 서버 실행 설정.
+pub struct UiConfig {
+    pub host: String,
+    pub port: u16,
+    pub open_browser: bool,
+    pub source_label: String,
+    pub from_cache: bool,
+    pub load_ms: u64,
+}
+
+struct AppState {
+    db: AddressDb,
+    stats: Stats,
+    source_label: String,
+    from_cache: bool,
+    load_ms: u64,
+    is_sample: bool,
+}
+
+/// 로컬 HTTP 서버를 띄우고 요청을 처리한다.
+pub fn serve(db: AddressDb, config: UiConfig) -> Result<()> {
+    let stats = db.stats();
+    let is_sample = stats.road_addresses <= 50;
+    let state = Arc::new(AppState {
+        db,
+        stats,
+        source_label: config.source_label,
+        from_cache: config.from_cache,
+        load_ms: config.load_ms,
+        is_sample,
+    });
+
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&bind_addr)
+        .with_context(|| format!("로컬 서버를 열지 못했습니다: {bind_addr}"))?;
+    let local_addr = listener.local_addr()?;
+    let url = display_url(local_addr);
+
+    eprintln!("kaddr GUI 실행 중: {url}");
+    eprintln!(
+        "DB: 도로명주소 {}건 ({}, {:.2}초) — 끝내려면 Ctrl+C를 누르세요.",
+        state.stats.road_addresses,
+        if state.from_cache { "캐시" } else { "폴더" },
+        state.load_ms as f64 / 1000.0
+    );
+
+    if config.open_browser {
+        open_in_browser(&url);
+    }
+
+    serve_listener(listener, state)
+}
+
+fn serve_listener(listener: TcpListener, state: Arc<AppState>) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let rx = Arc::new(Mutex::new(rx));
+
+    for _ in 0..WORKER_COUNT {
+        let rx = Arc::clone(&rx);
+        let state = Arc::clone(&state);
+        thread::spawn(move || {
+            loop {
+                let stream = {
+                    let guard = match rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    match guard.recv() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    }
+                };
+                let _ = handle_connection(stream, &state);
+            }
+        });
+    }
+
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn display_url(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            format!("http://127.0.0.1:{}", v4.port())
+        }
+        SocketAddr::V4(v4) => format!("http://{}:{}", v4.ip(), v4.port()),
+        SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
+    }
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    reason: &'static str,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn html(body: &[u8]) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "text/html; charset=utf-8",
+            body: body.to_vec(),
+        }
+    }
+
+    fn json(status: u16, reason: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: "application/json; charset=utf-8",
+            body,
+        }
+    }
+
+    fn error(status: u16, reason: &'static str, message: &str) -> Self {
+        let mut out = Vec::with_capacity(message.len() + 32);
+        let _ = out.write_all(b"{\"error\":");
+        let _ = write_json_str(&mut out, message);
+        let _ = out.write_all(b"}");
+        Self::json(status, reason, out)
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+
+    let response = match read_request(&mut stream) {
+        Ok(Some(req)) => dispatch(&req, state),
+        Ok(None) => return Ok(()),
+        Err(ReadError::TooLarge) => {
+            Response::error(413, "Payload Too Large", "요청 크기가 16MB를 넘습니다")
+        }
+        Err(ReadError::BadRequest(msg)) => Response::error(400, "Bad Request", msg),
+        Err(ReadError::Io(err)) => return Err(err),
+    };
+
+    write_response(&mut stream, &response)
+}
+
+enum ReadError {
+    TooLarge,
+    BadRequest(&'static str),
+    Io(io::Error),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> std::result::Result<Option<Request>, ReadError> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if request_line.len() > MAX_HEADER_BYTES {
+        return Err(ReadError::BadRequest("요청 줄이 너무 깁니다"));
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or(ReadError::BadRequest("HTTP 메서드가 없습니다"))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or(ReadError::BadRequest("요청 경로가 없습니다"))?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+
+    let mut content_length: usize = 0;
+    let mut total_header_bytes = request_line.len();
+    let mut expect_continue = false;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        total_header_bytes += read;
+        if total_header_bytes > MAX_HEADER_BYTES {
+            return Err(ReadError::BadRequest("HTTP 헤더가 너무 큽니다"));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value
+                    .parse::<usize>()
+                    .map_err(|_| ReadError::BadRequest("Content-Length 값이 잘못되었습니다"))?;
+                if content_length > MAX_BODY_BYTES {
+                    return Err(ReadError::TooLarge);
+                }
+            } else if name.eq_ignore_ascii_case("expect")
+                && value.eq_ignore_ascii_case("100-continue")
+            {
+                expect_continue = true;
+            }
+        }
+    }
+
+    if expect_continue {
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        reader.get_mut().flush()?;
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+
+    Ok(Some(Request {
+        method,
+        path,
+        query,
+        body,
+    }))
+}
+
+fn write_response(stream: &mut TcpStream, resp: &Response) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.reason,
+        resp.content_type,
+        resp.body.len()
+    )?;
+    stream.write_all(&resp.body)?;
+    stream.flush()
+}
+
+fn dispatch(req: &Request, state: &AppState) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => Response::html(INDEX_HTML.as_bytes()),
+        ("GET", "/api/info") => api_info(state),
+        ("GET", "/api/search") => {
+            let q = query_param(&req.query, "q").unwrap_or_default();
+            api_search(&q, state)
+        }
+        ("POST", "/api/search") => {
+            let text = decode(&req.body);
+            let q = extract_search_query(text.trim());
+            api_search(&q, state)
+        }
+        ("POST", "/api/decode") => api_decode(&req.body, &req.query),
+        ("POST", "/api/batch") => api_batch(&req.body, &req.query, state),
+        (_, "/api/info" | "/api/search" | "/api/decode" | "/api/batch" | "/") => {
+            Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다")
+        }
+        _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
+    }
+}
+
+fn api_info(state: &AppState) -> Response {
+    let mut out = Vec::with_capacity(256);
+    let _ = out.write_all(b"{\"version\":");
+    let _ = write_json_str(&mut out, env!("CARGO_PKG_VERSION"));
+    let _ = out.write_all(b",\"source\":");
+    let _ = write_json_str(&mut out, &state.source_label);
+    let _ = write!(
+        out,
+        ",\"from_cache\":{},\"load_ms\":{},\"is_sample\":{},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
+        state.from_cache,
+        state.load_ms,
+        state.is_sample,
+        state.stats.road_codes,
+        state.stats.road_addresses,
+        state.stats.jibuns,
+        state.stats.extra_infos,
+        state.stats.orphan_addresses
+    );
+    Response::json(200, "OK", out)
+}
+
+fn api_search(raw: &str, state: &AppState) -> Response {
+    let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let started = Instant::now();
+    let result = state.db.search(query);
+    let elapsed_us = started.elapsed().as_micros();
+
+    let mut out = Vec::with_capacity(1024);
+    let _ = write_rich_result_json(&mut out, query, &result, Some(elapsed_us));
+    Response::json(200, "OK", out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelimMode {
+    Lines,
+    Tsv,
+    Csv,
+}
+
+impl DelimMode {
+    fn from_param(s: Option<&str>) -> Self {
+        match s {
+            Some("tsv") => Self::Tsv,
+            Some("csv") => Self::Csv,
+            _ => Self::Lines,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lines => "lines",
+            Self::Tsv => "tsv",
+            Self::Csv => "csv",
+        }
+    }
+}
+
+/// 업로드된 바이트를 UTF-8/CP949로 자동 디코딩하고, 미리보기(최대 8행)와 열 목록을 돌려준다.
+fn api_decode(body: &[u8], query: &str) -> Response {
+    let encoding = detect_encoding(body);
+    let text = decode(body);
+    let requested_mode = query_param(query, "mode");
+    let mode = match requested_mode.as_deref() {
+        Some("lines" | "tsv" | "csv") => DelimMode::from_param(requested_mode.as_deref()),
+        _ => guess_delim_mode(&text),
+    };
+
+    let mut total_rows = 0usize;
+    let mut preview: Vec<Vec<String>> = Vec::new();
+    let mut max_cols = 0usize;
+
+    for row_cells in parse_table_rows(&text, mode) {
+        if row_cells.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        total_rows += 1;
+        if row_cells.len() > max_cols {
+            max_cols = row_cells.len();
+        }
+        if preview.len() < 8 {
+            preview.push(row_cells);
+        }
+    }
+
+    let mut out = Vec::with_capacity(1024);
+    let _ = out.write_all(b"{\"encoding\":");
+    let _ = write_json_str(&mut out, encoding);
+    let _ = out.write_all(b",\"mode\":");
+    let _ = write_json_str(&mut out, mode.as_str());
+    let _ = write!(
+        out,
+        ",\"total_rows\":{total_rows},\"columns\":{max_cols},\"preview\":["
+    );
+    for (ri, row) in preview.iter().enumerate() {
+        if ri > 0 {
+            let _ = out.write_all(b",");
+        }
+        let _ = out.write_all(b"[");
+        for (ci, cell) in row.iter().enumerate() {
+            if ci > 0 {
+                let _ = out.write_all(b",");
+            }
+            let _ = write_json_str(&mut out, cell);
+        }
+        let _ = out.write_all(b"]");
+    }
+    let _ = out.write_all(b"]}");
+    Response::json(200, "OK", out)
+}
+
+fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
+    let encoding = detect_encoding(body);
+    let text = decode(body);
+    let mode = DelimMode::from_param(query_param(query, "mode").as_deref());
+    let col = query_param(query, "col")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let has_header = matches!(
+        query_param(query, "header").as_deref(),
+        Some("1" | "true" | "yes")
+    );
+    let threshold = query_param(query, "threshold")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(0.99);
+
+    let started = Instant::now();
+    let mut rows_json = Vec::with_capacity(body.len().min(512 * 1024));
+    let mut total = 0usize;
+    let mut confirmed = 0usize;
+    let mut auto_approved = 0usize;
+    let mut ambiguous = 0usize;
+    let mut not_found = 0usize;
+    let mut truncated = false;
+    let mut skipped_header = false;
+
+    for cells in parse_table_rows(&text, mode) {
+        if cells.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        if has_header && !skipped_header {
+            skipped_header = true;
+            continue;
+        }
+        if total >= MAX_BATCH_ROWS {
+            truncated = true;
+            break;
+        }
+        let input = cells
+            .get(col)
+            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+            .unwrap_or("");
+        if input.is_empty() {
+            continue;
+        }
+
+        let result = state.db.search(input);
+        match result.status {
+            Status::Confirmed => {
+                confirmed += 1;
+                if result.confidence.is_some_and(|p| p >= threshold) {
+                    auto_approved += 1;
+                }
+            }
+            Status::Ambiguous => ambiguous += 1,
+            Status::NotFound => not_found += 1,
+        }
+
+        if total > 0 {
+            let _ = rows_json.write_all(b",");
+        }
+        let _ = write_rich_result_json(&mut rows_json, input, &result, None);
+        total += 1;
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut out = Vec::with_capacity(rows_json.len() + 256);
+    let _ = out.write_all(b"{\"encoding\":");
+    let _ = write_json_str(&mut out, encoding);
+    let _ = write!(
+        out,
+        ",\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"truncated\":{truncated},\"rows\":["
+    );
+    let _ = out.write_all(&rows_json);
+    let _ = out.write_all(b"]}");
+    Response::json(200, "OK", out)
+}
+
+fn status_key(status: Status) -> &'static str {
+    match status {
+        Status::Confirmed => "confirmed",
+        Status::Ambiguous => "ambiguous",
+        Status::NotFound => "not_found",
+    }
+}
+
+fn write_rich_result_json(
+    out: &mut impl Write,
+    input: &str,
+    result: &MatchResult<'_>,
+    elapsed_us: Option<u128>,
+) -> io::Result<()> {
+    let confirmed = (result.status == Status::Confirmed)
+        .then(|| result.best())
+        .flatten();
+    let detail = result.detail.text();
+    let normalized = confirmed.map(|e| e.road_address_with_detail(&detail));
+    let jibun = confirmed.and_then(|e| e.jibun_address());
+    let postal = confirmed.map(|e| e.postal_code());
+
+    out.write_all(b"{\"input\":")?;
+    write_json_str(out, input)?;
+    out.write_all(b",\"status\":")?;
+    write_json_str(out, result.status.label())?;
+    out.write_all(b",\"status_key\":")?;
+    write_json_str(out, status_key(result.status))?;
+    out.write_all(b",\"code\":")?;
+    write_json_str(out, result.code.code())?;
+    out.write_all(b",\"code_label\":")?;
+    write_json_str(out, result.code.label())?;
+    out.write_all(b",\"confidence\":")?;
+    match result.confidence {
+        Some(p) => write!(out, "{p:.4}")?,
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b",\"normalized\":")?;
+    write_json_opt_str(out, normalized.as_deref())?;
+    out.write_all(b",\"jibun\":")?;
+    write_json_opt_str(out, jibun.as_deref())?;
+    out.write_all(b",\"postal_code\":")?;
+    write_json_opt_str(out, postal)?;
+    out.write_all(b",\"detail\":")?;
+    write_json_str(out, &detail)?;
+    write!(out, ",\"total\":{}", result.total)?;
+    out.write_all(b",\"reason\":")?;
+    write_json_opt_str(out, result.reason.as_deref())?;
+    if let Some(us) = elapsed_us {
+        write!(out, ",\"elapsed_us\":{us}")?;
+    }
+    out.write_all(b",\"explanation\":[")?;
+    for (i, line) in result.explanation.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        write_json_str(out, line)?;
+    }
+    out.write_all(b"],\"candidates\":[")?;
+    for (i, entry) in result.candidates.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        let road = entry.road_address_with_detail(&detail);
+        let j = entry.jibun_address();
+        let mgmt = entry.mgmt_no();
+        let bldg = if !entry.building_name().is_empty() {
+            entry.building_name()
+        } else {
+            entry.building_name_registry()
+        };
+        out.write_all(b"{\"road_address\":")?;
+        write_json_str(out, &road)?;
+        out.write_all(b",\"jibun_address\":")?;
+        write_json_opt_str(out, j.as_deref())?;
+        out.write_all(b",\"postal_code\":")?;
+        write_json_str(out, entry.postal_code())?;
+        out.write_all(b",\"mgmt_no\":")?;
+        write_json_str(out, &mgmt)?;
+        out.write_all(b",\"sido\":")?;
+        write_json_str(out, entry.sido())?;
+        out.write_all(b",\"sigungu\":")?;
+        write_json_str(out, entry.sigungu())?;
+        out.write_all(b",\"emd_name\":")?;
+        write_json_str(out, entry.emd_name())?;
+        out.write_all(b",\"admin_dong\":")?;
+        write_json_str(out, entry.admin_dong_name())?;
+        out.write_all(b",\"building_name\":")?;
+        write_json_str(out, bldg)?;
+        write!(out, ",\"is_apartment\":{}}}", entry.is_apartment())?;
+    }
+    out.write_all(b"]}")
+}
+
+fn detect_encoding(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        "UTF-8 (BOM)"
+    } else if std::str::from_utf8(bytes).is_ok() {
+        "UTF-8"
+    } else {
+        "CP949"
+    }
+}
+
+fn guess_delim_mode(text: &str) -> DelimMode {
+    let mut non_empty = 0usize;
+    let mut tab_lines = 0usize;
+    let mut comma_cols = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if trimmed.contains('\t') {
+            tab_lines += 1;
+        }
+        comma_cols.push(parse_csv_line(trimmed).len());
+        if non_empty >= 10 {
+            break;
+        }
+    }
+    if non_empty == 0 {
+        return DelimMode::Lines;
+    }
+    if tab_lines * 2 >= non_empty {
+        return DelimMode::Tsv;
+    }
+    if let Some(&first) = comma_cols.first() {
+        if first >= 2 && comma_cols.iter().all(|&c| c == first) {
+            return DelimMode::Csv;
+        }
+    }
+    DelimMode::Lines
+}
+
+fn parse_table_rows(text: &str, mode: DelimMode) -> Vec<Vec<String>> {
+    match mode {
+        DelimMode::Lines => text
+            .lines()
+            .map(|line| {
+                vec![
+                    line.trim_end_matches('\r')
+                        .trim_start_matches('\u{feff}')
+                        .to_string(),
+                ]
+            })
+            .collect(),
+        DelimMode::Tsv => text
+            .lines()
+            .map(|line| {
+                line.trim_end_matches('\r')
+                    .trim_start_matches('\u{feff}')
+                    .split('\t')
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect(),
+        DelimMode::Csv => parse_csv_rows(text),
+    }
+}
+
+/// RFC 4180 스타일 CSV 파서. 따옴표 안의 쉼표(`"세종대로 209, 3층"`)와 줄바꿈을 보존한다.
+fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                _ => field.push(c),
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+fn parse_csv_line(line: &str) -> Vec<String> {
+    parse_csv_rows(line).into_iter().next().unwrap_or_default()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (k, v) = match pair.split_once('=') {
+            Some(kv) => kv,
+            None => (pair, ""),
+        };
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `POST /api/search` 본문이 JSON `{"query":"..."}`이면 값을 꺼내고, 아니면 원문 그대로 쓴다.
+fn extract_search_query(body: &str) -> String {
+    if !body.starts_with('{') {
+        return body.to_string();
+    }
+    for key in ["\"query\"", "\"q\"", "\"address\""] {
+        if let Some(pos) = body.find(key) {
+            let after_key = &body[pos + key.len()..];
+            if let Some(colon) = after_key.find(':') {
+                let after_colon = after_key[colon + 1..].trim_start();
+                if let Some(decoded) = parse_json_string(after_colon) {
+                    return decoded;
+                }
+            }
+        }
+    }
+    body.to_string()
+}
+
+fn parse_json_string(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn sample_state() -> AppState {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
+        let db = AddressDb::load_dir(dir).expect("sample loads");
+        db.build_index();
+        let stats = db.stats();
+        AppState {
+            db,
+            stats,
+            source_label: "sample".to_string(),
+            from_cache: false,
+            load_ms: 1,
+            is_sample: true,
+        }
+    }
+
+    #[test]
+    fn percent_decodes_korean_and_spaces() {
+        assert_eq!(
+            percent_decode("%EC%84%9C%EC%9A%B8+%EC%A2%85%EB%A1%9C%EA%B5%AC%20209"),
+            "서울 종로구 209"
+        );
+        assert_eq!(
+            query_param("foo=1&q=%EA%B0%80%EB%82%98%EB%8B%A4%EB%A1%9C%2012", "q").as_deref(),
+            Some("가나다로 12")
+        );
+    }
+
+    #[test]
+    fn csv_parser_keeps_commas_inside_quotes() {
+        let csv = "id,address,memo\n1,\"서울특별시 가상구 가나다로 15-3, 101동\",메모\n2,\"가나다로 12\",ok\n";
+        let rows = parse_csv_rows(csv);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1][1], "서울특별시 가상구 가나다로 15-3, 101동");
+        assert_eq!(rows[1][2], "메모");
+        assert_eq!(guess_delim_mode(csv), DelimMode::Csv);
+    }
+
+    #[test]
+    fn extracts_json_or_plain_search_query() {
+        assert_eq!(
+            extract_search_query(r#"{"query":"가나다로 15-3, 3층"}"#),
+            "가나다로 15-3, 3층"
+        );
+        assert_eq!(extract_search_query("가나다로 12"), "가나다로 12");
+    }
+
+    #[test]
+    fn api_endpoints_return_expected_json() {
+        let state = sample_state();
+
+        let root = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/".into(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(root.status, 200);
+        assert!(String::from_utf8_lossy(&root.body).contains("kaddr"));
+
+        let info = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/info".into(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(info.status, 200);
+        let info_str = String::from_utf8(info.body).unwrap();
+        assert!(info_str.contains("\"source\":\"sample\""), "{info_str}");
+        assert!(info_str.contains("\"is_sample\":true"), "{info_str}");
+
+        let search = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/search".into(),
+                query: String::new(),
+                body: r#"{"query":"가나다로 15-3, 101동 1203호"}"#.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(search.status, 200);
+        let s_str = String::from_utf8(search.body).unwrap();
+        assert!(s_str.contains("\"status_key\":\"confirmed\""), "{s_str}");
+        assert!(s_str.contains("\"code\":\"road\""), "{s_str}");
+        assert!(s_str.contains("\"detail\":\"101동 1203호\""), "{s_str}");
+        assert!(s_str.contains("\"postal_code\":\"09902\""), "{s_str}");
+
+        // CP949 업로드 바이트 ("가나다로 12\n") 자동 디코딩 및 일괄 처리
+        let cp949 = b"\xb0\xa1\xb3\xaa\xb4\xd9\xb7\xce 12\n".to_vec();
+        let batch = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines&threshold=0.95".into(),
+                body: cp949,
+            },
+            &state,
+        );
+        assert_eq!(batch.status, 200);
+        let b_str = String::from_utf8(batch.body).unwrap();
+        assert!(b_str.contains("\"encoding\":\"CP949\""), "{b_str}");
+        assert!(b_str.contains("\"total\":1"), "{b_str}");
+        assert!(b_str.contains("\"confirmed\":1"), "{b_str}");
+
+        // CSV 특정 열 선택 + 헤더 건너뛰기
+        let csv_body = "이름,주소\n홍길동,\"서울특별시 가상구 가나다로 15-3, 3층\"\n"
+            .as_bytes()
+            .to_vec();
+        let csv_batch = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=csv&col=1&header=1&threshold=0.99".into(),
+                body: csv_body,
+            },
+            &state,
+        );
+        assert_eq!(csv_batch.status, 200);
+        let c_str = String::from_utf8(csv_batch.body).unwrap();
+        assert!(c_str.contains("\"total\":1"), "{c_str}");
+        assert!(c_str.contains("\"confirmed\":1"), "{c_str}");
+        assert!(c_str.contains("\"detail\":\"3층\""), "{c_str}");
+    }
+
+    #[test]
+    fn live_tcp_http_round_trip() {
+        let state = Arc::new(sample_state());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, &state).unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /api/search?q=%EA%B0%80%EB%82%98%EB%8B%A4%EB%A1%9C%2012 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        handle.join().unwrap();
+
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+        assert!(raw.contains("\"status_key\":\"confirmed\""), "{raw}");
+        assert!(raw.contains("서울특별시 가상구 가나다로 12"), "{raw}");
+    }
+}
