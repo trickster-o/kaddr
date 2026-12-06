@@ -62,6 +62,8 @@ pub enum Kind {
     TypoMissing,
     /// 도로명에서 끝 글자가 아닌 한글 한 글자가 겹침 (세종대대로 209)
     TypoExtra,
+    /// 도로명의 한 글자에서 자모 둘이 틀림 (세전대로 209)
+    TypoTwoJamo,
     /// 대표지번 주소로 입력
     Jibun,
     /// 대표지번의 법정동 자리에 행정동을 씀 (역삼1동 …-…). 행정동과 법정동이 다르고 법정리가 없는 지번만
@@ -90,7 +92,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 37] = [
+    pub const ALL: [Kind; 38] = [
         Kind::Standard,
         Kind::NoReference,
         Kind::NoSido,
@@ -116,6 +118,7 @@ impl Kind {
         Kind::TypoGlued,
         Kind::TypoMissing,
         Kind::TypoExtra,
+        Kind::TypoTwoJamo,
         Kind::Jibun,
         Kind::AdminJibun,
         Kind::NoSigunguName,
@@ -158,6 +161,7 @@ impl Kind {
             Kind::TypoGlued => "typo_glued",
             Kind::TypoMissing => "typo_missing",
             Kind::TypoExtra => "typo_extra",
+            Kind::TypoTwoJamo => "typo_two_jamo",
             Kind::Jibun => "jibun",
             Kind::AdminJibun => "admin_jibun",
             Kind::NoSigunguName => "no_sigungu_name",
@@ -205,6 +209,7 @@ impl Kind {
             Kind::TypoGlued => "도로명 오타 + 번호 붙여 쓰기",
             Kind::TypoMissing => "도로명 한 글자 빠짐",
             Kind::TypoExtra => "도로명 한 글자 겹침",
+            Kind::TypoTwoJamo => "도로명 한 글자 자모 둘 오타",
             Kind::Jibun => "지번주소 입력",
             Kind::AdminJibun => "행정동 + 지번",
             Kind::NoSigunguName => "시군구 생략 + 건물명",
@@ -248,6 +253,7 @@ impl Kind {
             Kind::TypoGlued => "서울특별시 종로구 세종대러209",
             Kind::TypoMissing => "서울특별시 종로구 세대로 209",
             Kind::TypoExtra => "서울특별시 종로구 세종대대로 209",
+            Kind::TypoTwoJamo => "서울특별시 종로구 세전대로 209",
             Kind::Jibun => "서울특별시 종로구 세종로 77-6",
             Kind::AdminJibun => "서울특별시 강남구 역삼1동 …-… (법정동 자리에 행정동)",
             Kind::NoSigunguName => "서울특별시 세종대로 209 정부서울청사",
@@ -727,7 +733,49 @@ fn variant_list(e: &AddressEntry<'_>, rng: &mut Rng) -> Vec<(Kind, String, Optio
         let input = p.body(Some(p.sido), Some(&extra), false);
         out.push((Kind::TypoExtra, input, None));
     }
+    // 한 글자 자모 둘 오타도 난수를 쓰지 않고 맨 뒤에 둔다.
+    if let Some(two) = two_jamo_typo(p.road_name, e.main_no(), e.sub_no()) {
+        let input = p.body(Some(p.sido), Some(&two), false);
+        out.push((Kind::TypoTwoJamo, input, None));
+    }
     out
+}
+
+/// 세 글자 이상 도로명의 한글 한 글자에서 초성·중성·종성 가운데 둘을 바꾼 이름.
+/// 바꿀 위치와 자모는 건물번호로 결정적으로 고른다.
+pub fn two_jamo_typo(road: &str, main_no: u32, sub_no: u32) -> Option<String> {
+    const BASE: u32 = 0xAC00;
+    const CHO: u32 = 19;
+    const JUNG: u32 = 21;
+    const JONG: u32 = 28;
+    let chars: Vec<char> = road.chars().collect();
+    if chars.len() <= 2 {
+        return None;
+    }
+    let hangul: Vec<usize> = (0..chars.len())
+        .filter(|&i| ('가'..='힣').contains(&chars[i]))
+        .collect();
+    if hangul.is_empty() {
+        return None;
+    }
+    let h = (main_no as usize)
+        .wrapping_mul(31)
+        .wrapping_add(sub_no as usize);
+    let at = hangul[h % hangul.len()];
+    let code = chars[at] as u32 - BASE;
+    let (cho, jung, jong) = (code / (JUNG * JONG), (code / JONG) % JUNG, code % JONG);
+    let step_cho = 1 + (main_no.wrapping_add(3) % (CHO - 1));
+    let step_jung = 1 + (main_no.wrapping_add(sub_no).wrapping_add(5) % (JUNG - 1));
+    let step_jong = 1 + (main_no.wrapping_add(sub_no).wrapping_add(7) % (JONG - 1));
+    let (ncho, njung, njong) = match (h / hangul.len()) % 3 {
+        0 => (cho, (jung + step_jung) % JUNG, (jong + step_jong) % JONG),
+        1 => ((cho + step_cho) % CHO, (jung + step_jung) % JUNG, jong),
+        _ => ((cho + step_cho) % CHO, jung, (jong + step_jong) % JONG),
+    };
+    let replaced = char::from_u32(BASE + (ncho * JUNG + njung) * JONG + njong)?;
+    let mut out = chars;
+    out[at] = replaced;
+    Some(out.into_iter().collect())
 }
 
 /// 도로명에서 끝 글자가 아닌 한글 음절 하나를 뺀 이름. 뺀 뒤에도 한글이 2음절 이상 남을 때만 만든다.
@@ -862,6 +910,27 @@ mod tests {
         assert_eq!(extra_syllable("중로", 0).as_deref(), Some("중중로"));
         assert_eq!(extra_syllable("세종대로", 2).as_deref(), Some("세종대대로"));
         assert_eq!(extra_syllable("1길", 0), None);
+    }
+
+    #[test]
+    fn two_jamo_typo_changes_exactly_two_jamo_of_one_syllable() {
+        for main_no in 1..=30 {
+            let wrong = two_jamo_typo("세종대로23길", main_no, main_no % 5).unwrap();
+            assert_eq!(wrong.chars().count(), "세종대로23길".chars().count());
+            assert_eq!(jamo_diff("세종대로23길", &wrong), 1, "{wrong}");
+            assert!(wrong.contains("23"), "{wrong}");
+            for (x, y) in "세종대로23길".chars().zip(wrong.chars()) {
+                if x != y {
+                    let (x, y) = (x as u32 - 0xAC00, y as u32 - 0xAC00);
+                    let diff = usize::from(x / 588 != y / 588)
+                        + usize::from((x / 28) % 21 != (y / 28) % 21)
+                        + usize::from(x % 28 != y % 28);
+                    assert_eq!(diff, 2, "{x} vs {y} ({wrong})");
+                }
+            }
+        }
+        assert_eq!(two_jamo_typo("중로", 1, 0), None);
+        assert_eq!(two_jamo_typo("123", 1, 0), None);
     }
 
     #[test]

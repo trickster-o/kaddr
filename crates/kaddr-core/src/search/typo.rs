@@ -6,13 +6,15 @@
 //! 1. 한 글자에서 초성·중성·종성 가운데 하나만 다름 (`세종대러` → `세종대로`, `백율로` → `백률로`),
 //!    또는 숫자 뒤의 `번길`과 `길` (`사직로8번길` → `사직로8길`)
 //! 2. 끝 글자가 아닌 한글 음절 하나가 빠지거나 더 들어감 (`세대로` → `세종대로`, `세종대대로` → `세종대로`)
+//! 3. 세 글자 이상 도로명의 한 글자에서 자모 둘이 다름 (`세전대로` → `세종대로`). 시군구 이상의 지역이
+//!    적혀 있을 때만 고쳐 읽는다.
 //!
 //! 숫자·영문은 고치지 않는다(`1길`과 `11길`은 다른 도로다). 적은 지역에 그 건물번호가 있는 도로명만 후보로
 //! 남긴다. 법정동·법정리·행정동 이름과도 그만큼 가깝고(`남산뢔` → `남산로`·`남산리`) 그 이름으로 읽은 지번이
 //! 적은 지역에 있으면 지번주소를 잘못 적었을 수도 있어 고치지 않는다.
 
 use crate::db::AddressDb;
-use crate::index::{ADMIN, PLACE, ROAD};
+use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
 
 use super::road::numbered_after;
 use super::tokenize::{is_road_piece, is_road_suffix};
@@ -26,6 +28,8 @@ pub(super) enum TypoKind {
     MissingSyllable,
     /// 한글 한 음절 겹침 (`세종대대로` → `세종대로`)
     ExtraSyllable,
+    /// 한 글자 안 자모 둘 차이 (`세전대로` → `세종대로`)
+    TwoJamo,
 }
 
 impl TypoKind {
@@ -35,6 +39,7 @@ impl TypoKind {
             TypoKind::OneJamo => "",
             TypoKind::MissingSyllable => " (한 글자 빠짐)",
             TypoKind::ExtraSyllable => " (한 글자 겹침)",
+            TypoKind::TwoJamo => " (자모 둘 차이)",
         }
     }
 }
@@ -94,6 +99,37 @@ impl AddressDb {
             return None;
         }
         let roads = self.filter_matching_roads(syllable_edit.roads, tokens, at, references);
+        if !roads.is_empty() {
+            return Some(TypoRoads { at, roads });
+        }
+        // 3단계: 한 글자 안 자모 둘 차이. 세 글자 이상이고 시군구 이상 지역이 적혀 있을 때만 본다.
+        if written.chars().count() <= 2 {
+            return None;
+        }
+        let region = self.read_region(
+            &tokens[..at],
+            |t| self.has_name(t, EUP_MYEON),
+            |t| self.has_name(t, PLACE | ADMIN),
+        );
+        let has_sigungu = region.sigungu.is_some() || region.emd.is_some();
+        if !has_sigungu && region.areas.is_none() {
+            return None;
+        }
+        let two_jamo = self.similar_two_jamo(written);
+        if self.has_jibun_reading(&two_jamo.places, tokens, at, references) {
+            return None;
+        }
+        let roads: Vec<(&'a str, TypoKind)> = two_jamo
+            .roads
+            .into_iter()
+            .filter(|&(road, _)| {
+                self.road_part_at(tokens, at, road).is_some_and(|part| {
+                    let draft = self.search_road(&part, tokens, references, Vec::new());
+                    !draft.found.is_empty()
+                        && (has_sigungu || draft.found.iter().all(|e| e.sigungu().is_empty()))
+                })
+            })
+            .collect();
         (!roads.is_empty()).then_some(TypoRoads { at, roads })
     }
 
@@ -207,6 +243,27 @@ impl AddressDb {
         }
         similar
     }
+
+    /// 한 글자 안에서 자모 둘이 다른 도로명·동·리 이름. 두 글자 이하 이름은 제외한다.
+    fn similar_two_jamo(&self, written: &str) -> Similar<'_> {
+        let index = self.index();
+        let mut similar = Similar::default();
+        for sym in self.typo_index().one_syllable_apart(written) {
+            let name = self.names.get(sym);
+            if !two_jamo_apart(written, name) {
+                continue;
+            }
+            let kinds = index.kinds_of(sym);
+            if kinds & ROAD != 0 {
+                if !similar.roads.iter().any(|&(r, _)| r == name) {
+                    similar.roads.push((name, TypoKind::TwoJamo));
+                }
+            } else if kinds & (PLACE | ADMIN) != 0 && !similar.places.contains(&name) {
+                similar.places.push(name);
+            }
+        }
+        similar
+    }
 }
 
 fn is_spaced_road_piece(tokens: &[&str], at: usize) -> bool {
@@ -252,6 +309,15 @@ fn one_hangul_deleted(shorter: &str, longer: &str) -> bool {
 
 /// 한 글자에서만 다르고, 그 글자는 둘 다 한글 음절이며 초성·중성·종성 가운데 하나만 다른지.
 fn one_jamo_apart(a: &str, b: &str) -> bool {
+    jamo_apart(a, b, 1)
+}
+
+/// 한 글자에서만 다르고, 그 글자는 둘 다 한글 음절이며 초성·중성·종성 가운데 둘만 다른지.
+fn two_jamo_apart(a: &str, b: &str) -> bool {
+    jamo_apart(a, b, 2)
+}
+
+fn jamo_apart(a: &str, b: &str, diff: usize) -> bool {
     let mut b_chars = b.chars();
     let mut differ = 0;
     for x in a.chars() {
@@ -262,11 +328,11 @@ fn one_jamo_apart(a: &str, b: &str) -> bool {
             continue;
         }
         differ += 1;
-        let one = match (syllable(x), syllable(y)) {
-            (Some(x), Some(y)) => x.iter().zip(&y).filter(|(p, q)| p != q).count() == 1,
+        let matched = match (syllable(x), syllable(y)) {
+            (Some(x), Some(y)) => x.iter().zip(&y).filter(|(p, q)| p != q).count() == diff,
             _ => false,
         };
-        if differ > 1 || !one {
+        if differ > 1 || !matched {
             return false;
         }
     }
@@ -307,6 +373,21 @@ mod tests {
         assert!(!one_jamo_apart("가나A로", "가나B로"));
         assert!(!one_jamo_apart("세종로", "세종대로"));
         assert!(!one_jamo_apart("세종대로", "세종대로"));
+    }
+
+    #[test]
+    fn two_jamo_apart_checks_exactly_two_jamo_in_one_syllable() {
+        // 중성·종성 둘 다름 (`전` ↔ `종`), 초성·중성 둘 다름 (`간` ↔ `존` 아님, `산` ↔ `손` 1, `산` ↔ `종` 3)
+        assert!(two_jamo_apart("세전대로", "세종대로"));
+        assert!(two_jamo_apart("세도대로", "세종대로")); // 초성·종성 (`도` vs `종`: ㄷ↔ㅈ, ∅↔ㅇ)
+        assert!(!two_jamo_apart("세너대로", "세종대로")); // 초·중·종 셋 다름
+        assert!(!two_jamo_apart("세단대로", "세종대로")); // 셋 다름
+        assert!(two_jamo_apart("세당대로", "세종대로")); // 초성·중성 (`당` vs `종`: ㄷ↔ㅈ, ㅏ↔ㅗ, ㅇ=ㅇ)
+        // 한 자모 차이, 두 음절 차이, 숫자 차이는 제외한다.
+        assert!(!two_jamo_apart("세종대러", "세종대로"));
+        assert!(!two_jamo_apart("새종대러", "세종대로"));
+        assert!(!two_jamo_apart("가나로1길", "가나로2길"));
+        assert!(!two_jamo_apart("세종대로", "세종대로"));
     }
 
     #[test]

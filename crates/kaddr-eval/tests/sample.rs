@@ -30,6 +30,7 @@ fn generates_each_applicable_variant() {
     assert_eq!(count("typo_glued"), 6);
     assert_eq!(count("typo_missing"), 6);
     assert_eq!(count("typo_extra"), 6);
+    assert_eq!(count("typo_two_jamo"), 6);
     // 시도 약칭은 세 시도 모두 있다. 옛 시도명은 강원·전북에만 있어서 0건이다.
     assert_eq!(count("sido_short"), 6);
     assert_eq!(count("old_sido"), 0);
@@ -130,8 +131,14 @@ fn baseline_scores() {
         let t = tally(kind);
         assert_eq!(t.confirmed_correct, t.n, "{kind}");
     }
-    // 도로명의 한 자모 오타와 한 글자 빠짐·겹침은 고쳐 읽는다 (붙여 쓴 입력 포함).
-    for kind in ["typo", "typo_glued", "typo_missing", "typo_extra"] {
+    // 도로명의 한 자모 오타, 한 글자 빠짐·겹침, 자모 둘 오타는 고쳐 읽는다 (붙여 쓴 입력 포함).
+    for kind in [
+        "typo",
+        "typo_glued",
+        "typo_missing",
+        "typo_extra",
+        "typo_two_jamo",
+    ] {
         let t = tally(kind);
         assert_eq!((t.n, t.confirmed_correct), (6, 6), "{kind}");
     }

@@ -2407,6 +2407,117 @@ fn missing_and_extra_syllable_typos_keep_guards() {
     );
 }
 
+#[test]
+fn two_jamo_in_one_syllable_typo_is_corrected() {
+    let db = typo_roads();
+    for (input, fixed, mgmt) in [
+        (
+            "누리시 새터면 들폭로 7",
+            "도로명 오타로 보고 고쳐 읽음: 들폭로 → 들판로 (자모 둘 차이)",
+            "4599031021000300000000011",
+        ),
+        (
+            "누리시 가방로 9",
+            "도로명 오타로 보고 고쳐 읽음: 가방로 → 가람로 (자모 둘 차이)",
+            "4599010100000220000000011",
+        ),
+        (
+            "누리시 새터면 들폭로7",
+            "도로명 오타로 보고 고쳐 읽음: 들폭로 → 들판로 (자모 둘 차이)",
+            "4599031021000300000000011",
+        ),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(result.status, Status::Confirmed, "{input}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+        assert!(
+            has_line(&result, fixed),
+            "{input}: {:?}",
+            result.explanation
+        );
+    }
+
+    // 단층제 시도(시군구가 비어 있는 세종특별자치시)는 시도만으로 확정된다.
+    let sample_db = sample();
+    let result = sample_db.search("세종특별자치시 하납대로 50");
+    assert_eq!(result.code, Code::CorrectedRoad, "{result:?}");
+    assert_eq!(result.status, Status::Confirmed);
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "3699010100100010000000001"
+    );
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 하납대로 → 하늘대로 (자모 둘 차이)"
+    ));
+}
+
+#[test]
+fn two_jamo_typo_requires_region_and_keeps_guards() {
+    let db = typo_roads();
+    // 지역이 없거나 시도·동만 있고 시군구·읍면이 없으면 확정하지 않는다.
+    for input in [
+        "들폭로 7",
+        "가방로 9",
+        "가상도 들폭로 7",
+        "가상도 새터동 가방로 9",
+    ] {
+        let result = db.search(input);
+        assert_ne!(result.status, Status::Confirmed, "{input}: {result:?}");
+        assert_eq!(result.code, Code::UnknownRoad, "{input}");
+    }
+
+    // 후보가 둘이면 모호로 둔다 (`링`은 `람`·`름` 모두와 자모 둘 차이).
+    let result = db.search("누리시 가링로 5");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 2);
+
+    // `들판락 12`는 도로명 `들판로 12`와 법정리 `들판리 12` 모두와 자모 둘 차이라 고치지 않는다.
+    assert_eq!(db.search("누리시 새터면 들판락 12").code, Code::UnknownRoad);
+    // `들판리 7`은 없으므로 도로명 `들판로 7`로 확정한다.
+    assert_eq!(
+        db.search("누리시 새터면 들판락 7").code,
+        Code::CorrectedRoad
+    );
+
+    // 두 글자 도로명은 고치지 않고, 2단계(빠짐) 후보가 있으면 3단계(자모 둘)를 섞지 않는다.
+    let mut guarded_db = AddressDb::new();
+    guarded_db
+        .add_text(
+            "\
+119909100001|중로|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||
+119909100002|가나대로|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||
+119909100003|가당로|A|01|가상특별시|A|가상구|A|가람동|A|1|101|0||||
+",
+            "road_code.txt",
+        )
+        .unwrap();
+    guarded_db
+        .add_text(
+            "\
+1199091100100100000000001|119909100001|01|0|10|0|09991||||0
+1199091100100090000000001|119909100002|01|0|9|0|09991||||0
+1199091100100110000000001|119909100003|01|0|9|0|09991||||0
+",
+            "address.txt",
+        )
+        .unwrap();
+    // 두 글자 도로명 `중로`의 자모 둘 오타 `잔로`는 고치지 않는다.
+    assert_eq!(guarded_db.search("가상구 잔로 10").code, Code::UnknownRoad);
+    // `가대로 9`는 `가나대로`(빠짐)와 `가당로`(자모 둘)에 모두 가깝지만 2단계(빠짐)만 쓴다.
+    let result = guarded_db.search("가상구 가대로 9");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(
+        result.best().unwrap().mgmt_no(),
+        "1199091100100090000000001"
+    );
+    assert!(has_line(
+        &result,
+        "도로명 오타로 보고 고쳐 읽음: 가대로 → 가나대로 (한 글자 빠짐)"
+    ));
+}
+
 /// 띄어 쓴 도로명 시험용 데이터. 가상도 누리시 새터동의 별빛로, 별빛로8길, 별빛로12번길.
 fn branch_roads() -> AddressDb {
     let mut db = AddressDb::new();
