@@ -8,7 +8,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use kaddr_core::parse::decode;
-use kaddr_core::{AddressDb, MatchResult, RoadQuery, Status, check_dir, parse_building_number};
+use kaddr_core::{
+    AddressDb, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
+};
 
 mod ui;
 
@@ -74,6 +76,9 @@ enum Command {
         /// 불러오기·색인 시간 등 진행 로그(stderr) 숨기기
         #[arg(short, long)]
         quiet: bool,
+        /// 1층 엄격 조회가 `없음`일 때 2층 유연 추천 후보를 함께 보여줍니다
+        #[arg(long)]
+        suggest: bool,
     },
     /// 도로명과 건물번호로 주소를 찾습니다.
     Lookup {
@@ -120,7 +125,16 @@ fn main() -> Result<()> {
             output,
             format,
             quiet,
-        } => search(db, &address.join(" "), input, output, format, quiet),
+            suggest,
+        } => search(
+            db,
+            &address.join(" "),
+            input,
+            output,
+            format,
+            quiet,
+            suggest,
+        ),
         Command::Lookup {
             db,
             road,
@@ -292,6 +306,7 @@ fn search(
     output: Option<PathBuf>,
     format: OutputFormat,
     quiet: bool,
+    with_suggest: bool,
 ) -> Result<()> {
     let has_address = !address.trim().is_empty();
     if has_address && input.is_some() {
@@ -315,10 +330,15 @@ fn search(
     if has_address {
         let query = address.trim();
         let result = db.search(query);
+        let sugs = if with_suggest && result.status == Status::NotFound {
+            db.suggest(query, 5)
+        } else {
+            Vec::new()
+        };
         if format == OutputFormat::Tsv {
             write_tsv_header(&mut out)?;
         }
-        write_formatted(&mut out, query, &result, format, false)?;
+        write_formatted(&mut out, query, &result, &sugs, format, false)?;
         out.flush()?;
         return Ok(());
     }
@@ -334,7 +354,15 @@ fn search(
     if let Some(in_path) = input {
         let file = File::open(&in_path)
             .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
-        search_lines(&db, BufReader::new(file), &mut out, false, false, format)?;
+        search_lines(
+            &db,
+            BufReader::new(file),
+            &mut out,
+            false,
+            false,
+            format,
+            with_suggest,
+        )?;
     } else {
         let stdin = io::stdin();
         let interactive_in = stdin.is_terminal();
@@ -345,7 +373,15 @@ fn search(
         if interactive_in && !quiet {
             eprintln!("찾을 주소를 입력하세요. 끝내려면 q를 입력하거나 Ctrl+C를 누르세요.");
         }
-        search_lines(&db, stdin.lock(), &mut out, interactive_in, prompt, format)?;
+        search_lines(
+            &db,
+            stdin.lock(),
+            &mut out,
+            interactive_in,
+            prompt,
+            format,
+            with_suggest,
+        )?;
     }
     out.flush()?;
     Ok(())
@@ -361,6 +397,7 @@ fn search_lines(
     accept_quit: bool,
     prompt: bool,
     format: OutputFormat,
+    with_suggest: bool,
 ) -> Result<()> {
     if format == OutputFormat::Tsv {
         write_tsv_header(out)?;
@@ -386,8 +423,13 @@ fn search_lines(
         }
         let started = Instant::now();
         let result = db.search(address);
+        let sugs = if with_suggest && result.status == Status::NotFound {
+            db.suggest(address, 5)
+        } else {
+            Vec::new()
+        };
         let elapsed = started.elapsed();
-        write_formatted(out, address, &result, format, !prompt)?;
+        write_formatted(out, address, &result, &sugs, format, !prompt)?;
         if prompt {
             writeln!(out, "({:.2}ms)", elapsed.as_secs_f64() * 1000.0)?;
         }
@@ -402,6 +444,7 @@ fn write_formatted(
     out: &mut impl Write,
     input: &str,
     result: &MatchResult<'_>,
+    suggestions: &[Suggestion<'_>],
     format: OutputFormat,
     show_input: bool,
 ) -> io::Result<()> {
@@ -411,14 +454,18 @@ fn write_formatted(
                 writeln!(out)?;
                 writeln!(out, "입력        {input}")?;
             }
-            write_result(out, result)
+            write_result(out, result, suggestions)
         }
         OutputFormat::Tsv => write_tsv_row(out, input, result),
-        OutputFormat::Jsonl => write_jsonl_row(out, input, result),
+        OutputFormat::Jsonl => write_jsonl_row(out, input, result, suggestions),
     }
 }
 
-fn write_result(out: &mut impl Write, result: &MatchResult<'_>) -> io::Result<()> {
+fn write_result(
+    out: &mut impl Write,
+    result: &MatchResult<'_>,
+    suggestions: &[Suggestion<'_>],
+) -> io::Result<()> {
     writeln!(out, "상태        {}", result.status.label())?;
     if let Some(p) = result.confidence {
         writeln!(out, "신뢰도      {p:.4}")?;
@@ -458,6 +505,20 @@ fn write_result(out: &mut impl Write, result: &MatchResult<'_>) -> io::Result<()
             result.total,
             result.candidates.len()
         )?;
+    }
+    if !suggestions.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "유연 추천 후보 (참고용):")?;
+        for (i, sug) in suggestions.iter().enumerate() {
+            writeln!(
+                out,
+                "  {}. {} (적합도 {:.0}% · {})",
+                i + 1,
+                sug.entry.road_address(),
+                sug.score * 100.0,
+                sug.reasons.join(", ")
+            )?;
+        }
     }
     Ok(())
 }
@@ -535,7 +596,12 @@ pub(crate) fn write_json_opt_str(out: &mut impl Write, v: Option<&str>) -> io::R
     }
 }
 
-fn write_jsonl_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) -> io::Result<()> {
+fn write_jsonl_row(
+    out: &mut impl Write,
+    input: &str,
+    result: &MatchResult<'_>,
+    suggestions: &[Suggestion<'_>],
+) -> io::Result<()> {
     // 확정일 때만 대표 주소 필드를 채우고, 모호일 때는 candidates 배열로 후보를 모두 넘긴다.
     let confirmed = (result.status == Status::Confirmed)
         .then(|| result.best())
@@ -584,6 +650,33 @@ fn write_jsonl_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) 
         out.write_all(b",\"mgmt_no\":")?;
         write_json_str(out, &mgmt)?;
         out.write_all(b"}")?;
+    }
+    if !suggestions.is_empty() {
+        out.write_all(b"],\"suggestions\":[")?;
+        for (i, sug) in suggestions.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            let road = sug.entry.road_address();
+            let j = sug.entry.jibun_address();
+            let mgmt = sug.entry.mgmt_no();
+            out.write_all(b"{\"road_address\":")?;
+            write_json_str(out, &road)?;
+            out.write_all(b",\"jibun_address\":")?;
+            write_json_opt_str(out, j.as_deref())?;
+            out.write_all(b",\"postal_code\":")?;
+            write_json_str(out, sug.entry.postal_code())?;
+            out.write_all(b",\"mgmt_no\":")?;
+            write_json_str(out, &mgmt)?;
+            write!(out, ",\"score\":{:.4},\"reasons\":[", sug.score)?;
+            for (ri, r) in sug.reasons.iter().enumerate() {
+                if ri > 0 {
+                    out.write_all(b",")?;
+                }
+                write_json_str(out, r)?;
+            }
+            out.write_all(b"]}")?;
+        }
     }
     out.write_all(b"]}\n")
 }
@@ -643,6 +736,7 @@ mod tests {
             accept_quit,
             prompt,
             format,
+            false,
         )
         .unwrap();
         String::from_utf8(out).unwrap()
@@ -719,6 +813,7 @@ mod tests {
             false,
             false,
             OutputFormat::Text,
+            false,
         )
         .unwrap();
         let out = String::from_utf8(out).unwrap();
@@ -740,6 +835,7 @@ mod tests {
             false,
             false,
             OutputFormat::Text,
+            false,
         )
         .unwrap();
         let out = String::from_utf8(out).unwrap();
@@ -827,6 +923,7 @@ mod tests {
             false,
             false,
             OutputFormat::Tsv,
+            false,
         )
         .unwrap();
         let tsv = String::from_utf8(tsv).unwrap();
@@ -849,6 +946,7 @@ mod tests {
             false,
             false,
             OutputFormat::Jsonl,
+            false,
         )
         .unwrap();
         let jsonl = String::from_utf8(jsonl).unwrap();

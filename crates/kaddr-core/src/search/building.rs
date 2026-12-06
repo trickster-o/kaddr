@@ -45,6 +45,10 @@ impl AddressDb {
         base_explanation: &[String],
         base_signals: SearchSignals,
     ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
+        // `*`로 마스킹된 주소(`창경궁로 ***`, `본리로 ***, ***동`)는 건물명만으로 추정하지 않는다.
+        if tokens.iter().any(|t| is_masked_token(t)) {
+            return None;
+        }
         // 앞에 적힌 도로명(건물번호가 없어 도로명으로는 찾지 못했다)은 무시하지 않고 후보 조건으로 쓴다.
         // 지역 이름이기도 하면(`세종로`: 도로명이자 법정동) 지금처럼 지역으로 읽는다.
         let (roads, before): (Vec<&str>, Vec<&str>) = tokens[..at]
@@ -188,6 +192,9 @@ impl AddressDb {
             end += 1;
         }
         let query_tokens = &tokens[at..end];
+        if tokens.iter().any(|t| is_masked_token(t)) {
+            return None;
+        }
         let query_key = name_key(&query_tokens.concat());
         if !query_key.chars().any(char::is_alphabetic) {
             return None;
@@ -339,6 +346,17 @@ impl AddressDb {
         draft.signals = signals;
         Some(draft.finish_with_key())
     }
+}
+
+/// 개인정보 비식별 처리로 번호·이름이 `*`로 가려진 토큰인지 (`***`, `**-**`, `남부순환로***길`, `*층`).
+fn is_masked_token(token: &str) -> bool {
+    if !token.contains('*') {
+        return false;
+    }
+    token == "*"
+        || token.contains("**")
+        || token.chars().all(|c| c == '*' || c == '-')
+        || token.ends_with(['길', '로', '동', '가', '리', '층', '호'])
 }
 
 /// 건물명 부분·축약 일치:

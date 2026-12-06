@@ -756,6 +756,48 @@
     font-size: 12.5px;
     color: var(--text-muted);
   }
+  .suggest-box {
+    margin-top: 16px;
+    padding: 14px 16px;
+    border-radius: 16px;
+    background: var(--glass-pill);
+    border: 1px solid var(--accent-border);
+  }
+  .suggest-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .suggest-reasons {
+    margin-top: 5px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .reason-chip {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--glass-card);
+    border: 1px solid var(--glass-border);
+    color: var(--text-secondary);
+  }
+  .score-pill {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 
   /* Lower Preview / Data Table */
   .card-header {
@@ -1504,7 +1546,10 @@ curl "${origin}/api/info"
 # 2. 단건 조회 (GET / POST)
 curl -G "${origin}/api/search" --data-urlencode "q=${sampleQ}"
 
-# 3. 일괄 정제 (UTF-8 / CP949 파일 그대로 전송)
+# 3. 2층 유연 추천 (1층 미매칭 불완전·심한 오타 입력)
+curl -G "${origin}/api/suggest" --data-urlencode "q=강남구 테헤란 152"
+
+# 4. 일괄 정제 (UTF-8 / CP949 파일 그대로 전송)
 curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주소목록.txt`;
 
     renderSampleChips(info.is_sample);
@@ -1528,9 +1573,11 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     }
     return [
       "서울 종로구 세종대러209, 3층",
-      "서울특별시종로구세대로209",
-      "서울특별시 종로구 세종로 77-6",
-      "부산광역시 세종대로 209",
+      "[배송지] (03171) 서울 종로구 세종대로 209 3층 / 02-1234-5678 부재시 경비실",
+      "서울 종로구 정부청사 3층",
+      "일산 정발산로 24",
+      "강남구 태해란노 152",
+      "강남구 테헤란로 151",
     ];
   }
 
@@ -1540,16 +1587,17 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         "서울특별시 가상구 가나다로 15-3, 101동 1203호",
         "가상구 가나다러 12",
         "서울특별시 가상구 가상동 130",
-        "부산광역시 가나다로 12",
+        "가상구 나가다러 12",
       ];
     }
     return [
       "서울 종로구 세종대로 209",
       "서울 종로구 세종대러209, 3층",
-      "서울특별시종로구세대로209",
+      "[배송지] (03171) 서울 종로구 세종대로 209 3층 / 02-1234-5678",
+      "서울 종로구 정부청사",
       "서울특별시 종로구 세종로 77-6",
       "경기도 광명로 354",
-      "부산광역시 세종대로 209",
+      "강남구 태해란노 152",
     ];
   }
 
@@ -1649,9 +1697,38 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         <div class="candidates-grid">${candHtml}</div>
       `;
     } else {
+      const sugs = r.suggestions || [];
+      const sugHtml = sugs.length > 0 ? `
+        <div class="suggest-box">
+          <div class="suggest-header">
+            <span>혹시 이 주소인가요? (2층 유연 추천 · 참고용)</span>
+            <span style="font-size:11.5px; color:var(--text-muted); font-weight:600;">자동 확정되지 않습니다</span>
+          </div>
+          <div class="candidates-grid" style="margin-top:0;">
+            ${sugs.map((s, idx) => `
+              <div class="cand-item">
+                <span class="cand-num">${idx + 1}</span>
+                <div class="cand-body">
+                  <div class="cand-road">${escapeHtml(s.road_address)}</div>
+                  <div class="cand-sub">
+                    ${s.jibun_address ? `지번 ${escapeHtml(s.jibun_address)} · ` : ""}우편번호 ${escapeHtml(s.postal_code)}${s.building_name ? ` · ${escapeHtml(s.building_name)}` : ""}
+                  </div>
+                  <div class="suggest-reasons">
+                    ${(s.reasons || []).map((rs) => `<span class="reason-chip">${escapeHtml(rs)}</span>`).join("")}
+                  </div>
+                </div>
+                <span class="score-pill">${Math.round((s.score || 0) * 100)}%</span>
+                <button type="button" class="btn sm" data-adopt="${escapeHtml(s.road_address)}">정제</button>
+                <button type="button" class="btn sm" data-copy="${escapeHtml(s.road_address)}">복사</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : "";
       mainBlock = `
         <div class="result-address" style="font-size:21px; color:var(--text-secondary);">일치하는 주소를 찾지 못했습니다</div>
         ${r.reason ? `<div class="reason-banner">${escapeHtml(r.reason)}</div>` : ""}
+        ${sugHtml}
       `;
     }
 
@@ -1683,6 +1760,12 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     card.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", () => copyText(btn.dataset.copy, "후보 주소를 복사했습니다"));
     });
+    card.querySelectorAll("[data-adopt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("searchInput").value = btn.dataset.adopt;
+        runSingleSearch(btn.dataset.adopt, true);
+      });
+    });
   }
 
   // Batch helpers
@@ -1698,6 +1781,17 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         jibun: c.jibun_address || "",
         postal: c.postal_code || "",
         confText: "수동",
+      };
+    }
+    if (ov && typeof ov === "object" && ov.road_address) {
+      return {
+        category: "manual",
+        badgeClass: "manual",
+        badgeText: "추천 채택",
+        road: ov.road_address,
+        jibun: ov.jibun_address || "",
+        postal: ov.postal_code || "",
+        confText: "추천",
       };
     }
     if (row.status_key === "confirmed") {
@@ -2071,7 +2165,7 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       tbody.innerHTML = slice.map((idx) => {
         const row = state.batchRows[idx];
         const eff = effectiveRow(row, idx);
-        const canReview = row.status_key === "ambiguous" || eff.category === "review" || eff.category === "manual";
+        const canReview = row.status_key === "ambiguous" || row.status_key === "not_found" || eff.category === "review" || eff.category === "manual";
         return `
           <tr ${canReview ? `style="cursor:pointer;" data-review-idx="${idx}"` : ""}>
             <td class="mono-num" style="color:var(--text-muted);">${idx + 1}</td>
@@ -2104,13 +2198,13 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     $("nextPageBtn")?.addEventListener("click", () => { state.page++; renderBatchTable(); });
   }
 
-  // Review Queue
+  // Review Queue (모호·저신뢰·없음 행 모두 검토 가능)
   function reviewQueueIndices() {
     const out = [];
     for (let i = 0; i < state.batchRows.length; i++) {
       const row = state.batchRows[i];
       const eff = effectiveRow(row, i);
-      if (eff.category === "review" || eff.category === "manual") {
+      if (eff.category === "review" || eff.category === "manual" || eff.category === "not_found") {
         out.push(i);
       }
     }
@@ -2161,17 +2255,80 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
 
     const curIdx = state.reviewRowIndex;
     const row = state.batchRows[curIdx];
-    const selectedCand = state.overrides.get(curIdx);
+    const selectedOv = state.overrides.get(curIdx);
+    const hasOverride = selectedOv !== undefined;
     const cands = row.candidates || [];
+    const isNotFound = row.status_key === "not_found";
+
+    if (isNotFound && !row._sugsLoaded) {
+      row._sugsLoaded = true;
+      fetch(`/api/suggest?q=${encodeURIComponent(row.input)}&limit=5`)
+        .then((r) => r.json())
+        .then((d) => {
+          row.suggestions = d.suggestions || [];
+          if (state.reviewRowIndex === curIdx) renderReviewView();
+        })
+        .catch(() => {});
+    }
+
+    const sugs = row.suggestions || [];
+    const itemsHtml = isNotFound
+      ? (sugs.length > 0
+          ? `
+            <div style="margin-top:18px; font-size:13px; font-weight:700; color:var(--accent);">
+              2층 유연 추천 후보 (클릭해 수동 채택)
+            </div>
+            <div class="candidates-grid">
+              ${sugs.map((s, si) => {
+                const isSel = selectedOv && typeof selectedOv === "object" && selectedOv.mgmt_no === s.mgmt_no;
+                return `
+                  <div class="cand-item clickable ${isSel ? "selected" : ""}" data-pick-sug="${si}">
+                    <span class="cand-num">${si + 1}</span>
+                    <div class="cand-body">
+                      <div class="cand-road">${escapeHtml(s.road_address)}</div>
+                      <div class="cand-sub">
+                        ${s.jibun_address ? `지번 ${escapeHtml(s.jibun_address)} · ` : ""}우편번호 ${escapeHtml(s.postal_code)}${s.building_name ? ` · ${escapeHtml(s.building_name)}` : ""}
+                      </div>
+                      <div class="suggest-reasons">
+                        ${(s.reasons || []).map((rs) => `<span class="reason-chip">${escapeHtml(rs)}</span>`).join("")}
+                      </div>
+                    </div>
+                    <span class="score-pill">${Math.round((s.score || 0) * 100)}%</span>
+                    <span class="btn sm ${isSel ? "primary" : ""}">${isSel ? "채택됨" : "이 추천 채택"}</span>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          `
+          : `<div class="empty-state" style="padding:20px;">${row._sugsLoaded ? "추천 가능한 유사 주소가 없습니다." : "2층 유연 추천을 찾는 중…"}</div>`)
+      : `
+        <div style="margin-top:18px; font-size:13px; font-weight:700; color:var(--text-secondary);">
+          후보를 클릭하거나 숫자 키(1–${Math.min(9, cands.length)})를 눌러 수동 확정하세요
+        </div>
+        <div class="candidates-grid">
+          ${cands.map((c, ci) => `
+            <div class="cand-item clickable ${selectedOv === ci ? "selected" : ""}" data-pick="${ci}">
+              <span class="cand-num">${ci + 1}</span>
+              <div class="cand-body">
+                <div class="cand-road">${escapeHtml(c.road_address)}</div>
+                <div class="cand-sub">
+                  ${c.jibun_address ? `지번 ${escapeHtml(c.jibun_address)} · ` : ""}우편번호 ${escapeHtml(c.postal_code)}${c.building_name ? ` · ${escapeHtml(c.building_name)}` : ""}
+                </div>
+              </div>
+              <span class="btn sm ${selectedOv === ci ? "primary" : ""}">${selectedOv === ci ? "선택됨" : "이 후보로 확정"}</span>
+            </div>
+          `).join("")}
+        </div>
+      `;
 
     detailEl.innerHTML = `
       <div class="result-top">
-        <span class="pill ${typeof selectedCand === "number" ? "manual" : row.status_key}">
-          ${typeof selectedCand === "number" ? "수동 확정됨" : escapeHtml(row.status)}
+        <span class="pill ${hasOverride ? "manual" : row.status_key}">
+          ${hasOverride ? "수동 확정됨" : escapeHtml(row.status)}
         </span>
         <span class="pill code">${escapeHtml(row.code)}</span>
         <div class="result-top-right">
-          ${typeof selectedCand === "number"
+          ${hasOverride
             ? `<button type="button" class="btn sm" id="undoOverrideBtn">확정 취소</button>`
             : ""}
           <span class="pill confidence ${confClass(row.confidence)}">신뢰도 ${fmtConf(row.confidence)}</span>
@@ -2183,23 +2340,7 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       <div class="explain-row">
         ${(row.explanation || []).map((e) => `<span class="explain-tag">${escapeHtml(e)}</span>`).join("")}
       </div>
-      <div style="margin-top:18px; font-size:13px; font-weight:700; color:var(--text-secondary);">
-        후보를 클릭하거나 숫자 키(1–${Math.min(9, cands.length)})를 눌러 수동 확정하세요
-      </div>
-      <div class="candidates-grid">
-        ${cands.map((c, ci) => `
-          <div class="cand-item clickable ${selectedCand === ci ? "selected" : ""}" data-pick="${ci}">
-            <span class="cand-num">${ci + 1}</span>
-            <div class="cand-body">
-              <div class="cand-road">${escapeHtml(c.road_address)}</div>
-              <div class="cand-sub">
-                ${c.jibun_address ? `지번 ${escapeHtml(c.jibun_address)} · ` : ""}우편번호 ${escapeHtml(c.postal_code)}${c.building_name ? ` · ${escapeHtml(c.building_name)}` : ""}
-              </div>
-            </div>
-            <span class="btn sm ${selectedCand === ci ? "primary" : ""}">${selectedCand === ci ? "선택됨" : "이 후보로 확정"}</span>
-          </div>
-        `).join("")}
-      </div>
+      ${itemsHtml}
     `;
 
     $("undoOverrideBtn")?.addEventListener("click", () => {
@@ -2210,6 +2351,23 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     detailEl.querySelectorAll("[data-pick]").forEach((el) => {
       el.addEventListener("click", () => pickCandidate(curIdx, Number(el.dataset.pick)));
     });
+    detailEl.querySelectorAll("[data-pick-sug]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const sug = sugs[Number(el.dataset.pickSug)];
+        if (sug) pickSuggestion(curIdx, sug);
+      });
+    });
+  }
+
+  function pickSuggestion(rowIdx, sug) {
+    state.overrides.set(rowIdx, sug);
+    const queue = reviewQueueIndices();
+    const pos = queue.indexOf(rowIdx);
+    const nextPending = queue.slice(pos + 1).find((i) => !state.overrides.has(i))
+      ?? queue.find((i) => !state.overrides.has(i));
+    if (nextPending !== undefined) state.reviewRowIndex = nextPending;
+    refreshBatchUi();
+    showToast(`#${rowIdx + 1} 2층 추천 주소를 채택했습니다`);
   }
 
   function pickCandidate(rowIdx, candIdx) {

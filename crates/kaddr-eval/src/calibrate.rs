@@ -36,7 +36,8 @@ const PROB_MAX: f64 = 0.9999;
 
 /// 처리 코드 최상위 버킷을 주 데이터만으로 보정하기 위한 최소 표본 수.
 /// 이보다 적고 보조 데이터(합성)가 있으면 보조 데이터로 채우고 상한을 둔다.
-const MIN_PRIMARY_ROOT: u32 = 5;
+/// (하위 오타 유형 등이 충분히 모이지 않은 10여 건 표본으로 보조 사다리를 덮어쓰지 않도록 15건으로 둔다.)
+const MIN_PRIMARY_ROOT: u32 = 15;
 
 const ALL_OUTCOMES: [OutcomeCode; 6] = [
     OutcomeCode::Road,

@@ -3249,3 +3249,135 @@ fn region_scoped_building_typo_and_partial_match_work_with_guards() {
     assert_eq!(db.search("정부서율청사").status, Status::NotFound);
     assert_eq!(db.search("가상구 주공").status, Status::NotFound);
 }
+
+#[test]
+fn non_address_noise_and_masked_inputs_are_handled_safely() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "119908000001|가상대로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||\n",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|119908000001|01|0|209|0|09981||||0
+1199080100100020000000001|119908000001|01|0|50|0|09981||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|1|1199080100|가상특별시|가상구|새빛동||0|77|6|1
+1199080100100020000000001|1|1199080100|가상특별시|가상구|새빛동||0|10|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|1199080100|새빛동||09981||정부서울청사|정부서울청사|0
+1199080100100020000000001|1199080100|새빛동||09981||경비실|경비실|0
+",
+        "extra.txt",
+    )
+    .unwrap();
+
+    // 대괄호 태그, 우편번호 접두, 라벨, 전화번호, 배송 메모를 정리하고 상세주소(`3층`)만 남긴다.
+    for input in [
+        "[09981]가상특별시 가상구 가상대로 209 3층",
+        "[배송지] 우)09981 가상특별시 가상구 가상대로 209, 3층 / TEL 02-1234-5678 / 택배함 보관",
+        "주소:가상특별시 가상구 가상대로 209 3층 010-1234-5678 문앞에 놔주세요",
+        "09981 가상특별시 가상구 가상대로 209 3층 1588-0000 부재시 경비실",
+    ] {
+        let res = db.search(input);
+        assert_eq!(res.status, Status::Confirmed, "{input}: {res:?}");
+        assert_eq!(res.best().unwrap().mgmt_no(), "1199080100100010000000001");
+        assert_eq!(res.detail.text(), "3층", "{input}: {:?}", res.detail);
+        assert!(res.detail.other.is_empty(), "{input}: {:?}", res.detail);
+    }
+
+    // `부재시 경비실`은 배송 메모로 제거되어 `경비실` 건물명으로 잘못 확정되지 않는다.
+    let memo_only = db.search("가상특별시 가상구 부재시 경비실");
+    assert_eq!(memo_only.status, Status::NotFound, "{memo_only:?}");
+    assert_eq!(memo_only.code, Code::RegionOnly);
+
+    // `*` 마스킹 주소는 건물명만으로 잘못 확정하지 않는다.
+    let masked = db.search("가상특별시 가상구 가상대로 ***, 정부서울청사 *층");
+    assert_eq!(masked.status, Status::NotFound, "{masked:?}");
+
+    // 도로명·건물번호가 정상이고 뒤의 호수만 마스킹된 경우는 그대로 찾는다.
+    let partial_mask = db.search("가상특별시 가상구 가상대로 209, ***호");
+    assert_eq!(partial_mask.status, Status::Confirmed, "{partial_mask:?}");
+    assert_eq!(
+        partial_mask.best().unwrap().mgmt_no(),
+        "1199080100100010000000001"
+    );
+}
+
+#[test]
+fn tier2_suggest_rescues_swapped_omitted_suffix_and_heavy_typos() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119908000001|별빛로|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+119908000002|별빛로12번길|A|01|가상특별시|A|가상구|A|새빛동|A|1|101|0||||
+269908000001|별빛로|A|01|나상광역시|A|나상구|A|바다동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|119908000001|01|0|152|0|09981||||0
+1199080100100020000000001|119908000002|01|0|54|7|09981||||0
+2699080100100010000000001|269908000001|01|0|152|0|49981||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100010000000001|1|1199080100|가상특별시|가상구|새빛동||0|1|0|1
+1199080100100020000000001|1|1199080100|가상특별시|가상구|새빛동||0|2|0|1
+2699080100100010000000001|1|2699080100|나상광역시|나상구|바다동||0|1|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "1199080100100010000000001|1199080100|새빛동||09981||새빛파이낸스센터|새빛파이낸스센터|0\n",
+        "extra.txt",
+    )
+    .unwrap();
+
+    // 1. 순서 뒤바뀜 (`도로명 번호 시도 시군구`)
+    let swapped = db.suggest("별빛로 152 가상특별시 가상구", 5);
+    assert!(!swapped.is_empty());
+    assert_eq!(swapped[0].entry.mgmt_no(), "1199080100100010000000001");
+
+    // 2. 도로명 접미사(`로`) 생략
+    let no_suf = db.suggest("가상구 별빛 152", 5);
+    assert!(!no_suf.is_empty());
+    assert_eq!(no_suf[0].entry.mgmt_no(), "1199080100100010000000001");
+
+    // 3. 음절 자리 바꿈 + 모음 오타 동시 발생 (`별빛로12번길` → `빛밸로12번길`)
+    let heavy = db.suggest("가상구 빛밸로12번길 54-7", 5);
+    assert!(!heavy.is_empty(), "{heavy:?}");
+    assert_eq!(heavy[0].entry.mgmt_no(), "1199080100100020000000001");
+
+    // 4. 건물번호 누락 + 도로명 + 부분 건물명
+    let bldg = db.suggest("가상구 별빛로 파이낸스센터", 5);
+    assert!(!bldg.is_empty(), "{bldg:?}");
+    assert_eq!(bldg[0].entry.mgmt_no(), "1199080100100010000000001");
+
+    // 5. 주소 단서가 없거나 마스킹된 입력에는 빈 목록을 돌려준다.
+    for noise in [
+        "안녕하세요",
+        "010-1234-5678",
+        "가상특별시 가상구",
+        "가상특별시 가상구 별빛로 ***",
+    ] {
+        assert!(db.suggest(noise, 5).is_empty(), "{noise}");
+    }
+}

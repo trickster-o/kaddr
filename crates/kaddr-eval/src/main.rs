@@ -66,6 +66,19 @@ enum Command {
         #[arg(long)]
         folds: Option<usize>,
     },
+    /// 2층 유연 추천 엔진(`AddressDb::suggest`)의 Hit@1·Hit@3·Hit@5와 구제율을 잽니다.
+    Suggest {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 테스트셋 파일
+        set: PathBuf,
+        /// 추천 후보 최대 수
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        /// 변형마다 보여 줄 실패 예의 수
+        #[arg(long, default_value_t = 0)]
+        examples: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -89,6 +102,12 @@ fn main() -> Result<()> {
             out,
             folds,
         } => calibrate_cmd(db, sets, fallback, out, folds),
+        Command::Suggest {
+            db,
+            set,
+            limit,
+            examples,
+        } => suggest_cmd(db, set, limit, examples),
     }
 }
 
@@ -267,6 +286,154 @@ fn calibrate_cmd(
         file.write_all(render_table_rs(&entries).as_bytes())?;
         file.flush()?;
         println!("보정 표 저장: {}", path.display());
+    }
+    Ok(())
+}
+
+fn suggest_cmd(dir: PathBuf, set: PathBuf, limit: usize, examples: usize) -> Result<()> {
+    let file = File::open(&set)
+        .with_context(|| format!("테스트셋을 열지 못했습니다: {}", set.display()))?;
+    let numbered = read_cases_with_lines(BufReader::new(file))?;
+    let (db, load_secs) = load(&dir)?;
+    db.build_index();
+
+    #[derive(Default)]
+    struct Bucket {
+        total: usize,
+        hit1: usize,
+        hit3: usize,
+        hit_k: usize,
+        empty: usize,
+        t1_not_found: usize,
+        t1_rescued_k: usize,
+        misses: Vec<String>,
+    }
+
+    let mut by_kind: std::collections::BTreeMap<String, Bucket> = std::collections::BTreeMap::new();
+    let mut neg_total = 0usize;
+    let mut neg_empty = 0usize;
+    let started = Instant::now();
+
+    for (_, case) in &numbered {
+        let sugs = db.suggest(&case.input, limit);
+        if case.expected.is_empty() || case.expected == "-" {
+            neg_total += 1;
+            if sugs.is_empty() {
+                neg_empty += 1;
+            }
+            continue;
+        }
+        let expected = case.expected.as_str();
+        let b = by_kind.entry(case.kind.clone()).or_default();
+        b.total += 1;
+        if sugs.is_empty() {
+            b.empty += 1;
+        }
+        let pos = sugs.iter().position(|s| s.entry.mgmt_no() == expected);
+        if pos == Some(0) {
+            b.hit1 += 1;
+        }
+        if pos.is_some_and(|p| p < 3) {
+            b.hit3 += 1;
+        }
+        if pos.is_some() {
+            b.hit_k += 1;
+        } else if b.misses.len() < examples {
+            let top = sugs.first().map_or_else(
+                || "없음".to_owned(),
+                |s| {
+                    format!(
+                        "{} ({:.2}, {})",
+                        s.entry.road_address(),
+                        s.score,
+                        s.reasons.join(", ")
+                    )
+                },
+            );
+            b.misses.push(format!("  {}  →  {}", case.input, top));
+        }
+
+        let t1 = db.search(&case.input);
+        if t1.status == kaddr_core::Status::NotFound {
+            b.t1_not_found += 1;
+            if pos.is_some() {
+                b.t1_rescued_k += 1;
+            }
+        }
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let pct = |a: usize, b: usize| {
+        if b == 0 {
+            "-".to_owned()
+        } else {
+            format!("{:.1}%", a as f64 * 100.0 / b as f64)
+        }
+    };
+    println!(
+        "DB: 도로명주소 {}건 (적재 {load_secs:.2}초)",
+        db.stats().road_addresses
+    );
+    println!(
+        "추천: {}건, {elapsed:.2}초 ({:.2}ms/건)",
+        numbered.len(),
+        elapsed * 1000.0 / numbered.len().max(1) as f64
+    );
+    println!();
+    println!("| 변형 | 건수 | Hit@1 | Hit@3 | Hit@{limit} | 추천없음 | 1층 없음→구제 |");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
+    let mut sum = Bucket::default();
+    for (kind, b) in &by_kind {
+        println!(
+            "| {kind} | {} | {} | {} | {} | {} | {}/{} ({}) |",
+            b.total,
+            pct(b.hit1, b.total),
+            pct(b.hit3, b.total),
+            pct(b.hit_k, b.total),
+            pct(b.empty, b.total),
+            b.t1_rescued_k,
+            b.t1_not_found,
+            pct(b.t1_rescued_k, b.t1_not_found)
+        );
+        sum.total += b.total;
+        sum.hit1 += b.hit1;
+        sum.hit3 += b.hit3;
+        sum.hit_k += b.hit_k;
+        sum.empty += b.empty;
+        sum.t1_not_found += b.t1_not_found;
+        sum.t1_rescued_k += b.t1_rescued_k;
+    }
+    if sum.total > 0 {
+        println!(
+            "| **전체** | {} | {} | {} | {} | {} | {}/{} ({}) |",
+            sum.total,
+            pct(sum.hit1, sum.total),
+            pct(sum.hit3, sum.total),
+            pct(sum.hit_k, sum.total),
+            pct(sum.empty, sum.total),
+            sum.t1_rescued_k,
+            sum.t1_not_found,
+            pct(sum.t1_rescued_k, sum.t1_not_found)
+        );
+    }
+    if neg_total > 0 {
+        println!();
+        println!(
+            "부정 입력 빈 추천율: {neg_empty}/{neg_total} ({})",
+            pct(neg_empty, neg_total)
+        );
+    }
+    if examples > 0 {
+        println!();
+        println!("추천 실패 예");
+        for (kind, b) in &by_kind {
+            if !b.misses.is_empty() {
+                println!("[{kind}]");
+                for m in &b.misses {
+                    println!("{m}");
+                }
+            }
+        }
     }
     Ok(())
 }

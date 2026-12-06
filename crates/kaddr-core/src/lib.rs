@@ -41,4 +41,4 @@ pub use detail::Detail;
 pub use error::{Error, Result};
 pub use model::{BuildingLevel, ChangeCode, EmdKind, ExtraInfo, Jibun, RoadAddress, RoadCode};
 pub use parse::FileKind;
-pub use search::{Code, MAX_CANDIDATES, MatchResult, Status, parse_building_number};
+pub use search::{Code, MAX_CANDIDATES, MatchResult, Status, Suggestion, parse_building_number};

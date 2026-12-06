@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kaddr_core::parse::decode;
-use kaddr_core::{AddressDb, MatchResult, Stats, Status};
+use kaddr_core::{AddressDb, MatchResult, Stats, Status, Suggestion};
 
 use crate::{write_json_opt_str, write_json_str};
 
@@ -311,9 +311,26 @@ fn dispatch(req: &Request, state: &AppState) -> Response {
             let q = extract_search_query(text.trim());
             api_search(&q, state)
         }
+        ("GET", "/api/suggest") => {
+            let q = query_param(&req.query, "q").unwrap_or_default();
+            let limit = query_param(&req.query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 10))
+                .unwrap_or(5);
+            api_suggest(&q, limit, state)
+        }
+        ("POST", "/api/suggest") => {
+            let text = decode(&req.body);
+            let q = extract_search_query(text.trim());
+            let limit = query_param(&req.query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 10))
+                .unwrap_or(5);
+            api_suggest(&q, limit, state)
+        }
         ("POST", "/api/decode") => api_decode(&req.body, &req.query),
         ("POST", "/api/batch") => api_batch(&req.body, &req.query, state),
-        (_, "/api/info" | "/api/search" | "/api/decode" | "/api/batch" | "/") => {
+        (_, "/api/info" | "/api/search" | "/api/suggest" | "/api/decode" | "/api/batch" | "/") => {
             Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다")
         }
         _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
@@ -345,10 +362,30 @@ fn api_search(raw: &str, state: &AppState) -> Response {
     let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let started = Instant::now();
     let result = state.db.search(query);
+    let suggestions = if result.status == Status::NotFound && !query.is_empty() {
+        state.db.suggest(query, 5)
+    } else {
+        Vec::new()
+    };
     let elapsed_us = started.elapsed().as_micros();
 
     let mut out = Vec::with_capacity(1024);
-    let _ = write_rich_result_json(&mut out, query, &result, Some(elapsed_us));
+    let _ = write_rich_result_json(&mut out, query, &result, &suggestions, Some(elapsed_us));
+    Response::json(200, "OK", out)
+}
+
+fn api_suggest(raw: &str, limit: usize, state: &AppState) -> Response {
+    let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let started = Instant::now();
+    let suggestions = state.db.suggest(query, limit);
+    let elapsed_us = started.elapsed().as_micros();
+
+    let mut out = Vec::with_capacity(1024);
+    let _ = out.write_all(b"{\"query\":");
+    let _ = write_json_str(&mut out, query);
+    let _ = write!(out, ",\"elapsed_us\":{elapsed_us},\"suggestions\":[");
+    let _ = write_suggestions_json(&mut out, &suggestions);
+    let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
 }
 
@@ -492,7 +529,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         if total > 0 {
             let _ = rows_json.write_all(b",");
         }
-        let _ = write_rich_result_json(&mut rows_json, input, &result, None);
+        let _ = write_rich_result_json(&mut rows_json, input, &result, &[], None);
         total += 1;
     }
 
@@ -521,6 +558,7 @@ fn write_rich_result_json(
     out: &mut impl Write,
     input: &str,
     result: &MatchResult<'_>,
+    suggestions: &[Suggestion<'_>],
     elapsed_us: Option<u128>,
 ) -> io::Result<()> {
     let confirmed = (result.status == Status::Confirmed)
@@ -600,7 +638,44 @@ fn write_rich_result_json(
         write_json_str(out, bldg)?;
         write!(out, ",\"is_apartment\":{}}}", entry.is_apartment())?;
     }
+    out.write_all(b"],\"suggestions\":[")?;
+    write_suggestions_json(out, suggestions)?;
     out.write_all(b"]}")
+}
+
+fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) -> io::Result<()> {
+    for (i, sug) in suggestions.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        let road = sug.entry.road_address();
+        let j = sug.entry.jibun_address();
+        let mgmt = sug.entry.mgmt_no();
+        let bldg = if !sug.entry.building_name().is_empty() {
+            sug.entry.building_name()
+        } else {
+            sug.entry.building_name_registry()
+        };
+        out.write_all(b"{\"road_address\":")?;
+        write_json_str(out, &road)?;
+        out.write_all(b",\"jibun_address\":")?;
+        write_json_opt_str(out, j.as_deref())?;
+        out.write_all(b",\"postal_code\":")?;
+        write_json_str(out, sug.entry.postal_code())?;
+        out.write_all(b",\"mgmt_no\":")?;
+        write_json_str(out, &mgmt)?;
+        out.write_all(b",\"building_name\":")?;
+        write_json_str(out, bldg)?;
+        write!(out, ",\"score\":{:.4},\"reasons\":[", sug.score)?;
+        for (ri, r) in sug.reasons.iter().enumerate() {
+            if ri > 0 {
+                out.write_all(b",")?;
+            }
+            write_json_str(out, r)?;
+        }
+        out.write_all(b"]}")?;
+    }
+    Ok(())
 }
 
 fn detect_encoding(bytes: &[u8]) -> &'static str {
@@ -961,6 +1036,36 @@ mod tests {
         assert!(c_str.contains("\"total\":1"), "{c_str}");
         assert!(c_str.contains("\"confirmed\":1"), "{c_str}");
         assert!(c_str.contains("\"detail\":\"3층\""), "{c_str}");
+
+        // 1층 미매칭 입력(`/api/search` 및 `/api/suggest`)에 2층 유연 추천 반환 확인
+        // (`나가다러`는 음절 자리바꿈 + 모음 오타가 겹쳐 1층 엄격 조회는 `없음`을 반환한다)
+        let nf_search = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/search".into(),
+                query: String::new(),
+                body: r#"{"query":"가상구 나가다러 12"}"#.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(nf_search.status, 200);
+        let nf_str = String::from_utf8(nf_search.body).unwrap();
+        assert!(nf_str.contains("\"status_key\":\"not_found\""), "{nf_str}");
+        assert!(nf_str.contains("\"suggestions\":[{"), "{nf_str}");
+        assert!(nf_str.contains("가나다로 12"), "{nf_str}");
+
+        let sug_res = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/suggest".into(),
+                query: "q=%EA%B0%80%EC%83%81%EA%B5%AC%20%EA%B0%80%EB%82%98%EB%8B%A4%2015-3".into(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(sug_res.status, 200);
+        let sug_str = String::from_utf8(sug_res.body).unwrap();
+        assert!(sug_str.contains("가나다로 15-3"), "{sug_str}");
     }
 
     #[test]

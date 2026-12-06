@@ -27,8 +27,10 @@ mod building;
 pub mod confidence;
 mod confidence_table;
 mod jibun;
+mod noise;
 mod region;
 mod road;
+mod suggest;
 mod tokenize;
 mod typo;
 
@@ -39,6 +41,7 @@ use crate::detail::{Detail, KnownNames};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD, SIDO, SIGUNGU};
 use crate::model::{BuildingLevel, EmdKind};
 
+pub use suggest::Suggestion;
 pub use tokenize::parse_building_number;
 pub(crate) use tokenize::strip_parentheses;
 
@@ -235,7 +238,9 @@ impl AddressDb {
     #[doc(hidden)]
     pub fn search_with_signals(&self, input: &str) -> (MatchResult<'_>, Option<ConfidenceKey>) {
         let mut explanation = Vec::new();
-        let (text, references) = strip_parentheses(input);
+        let cleaned = noise::clean_input(input, &mut explanation);
+        let source = cleaned.as_deref().unwrap_or(input);
+        let (text, references) = strip_parentheses(source);
         for reference in references.iter().filter(|r| !r.is_empty()) {
             explanation.push(format!("괄호 안 무시: ({reference})"));
         }
