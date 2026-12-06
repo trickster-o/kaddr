@@ -36,7 +36,10 @@ use crate::model::EmdKind;
 pub use tokenize::parse_building_number;
 pub(crate) use tokenize::strip_parentheses;
 
-use tokenize::{glued_parts, strip_beonji, tokenize};
+use tokenize::{
+    glued_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list, split_jibun_tail,
+    strip_beonji, tokenize,
+};
 
 /// 결과에 담는 후보의 최대 수. 전체 후보 수는 [`MatchResult::total`]에 있다.
 pub const MAX_CANDIDATES: usize = 10;
@@ -209,6 +212,12 @@ impl AddressDb {
         for reference in references.iter().filter(|r| !r.is_empty()) {
             explanation.push(format!("괄호 안 무시: ({reference})"));
         }
+        // 괄호 안의 한자는 같은 읍면에 이름이 같은 법정리를 가를 때만 쓴다(`평사리(坪沙)`).
+        let hanja: Vec<&str> = references
+            .iter()
+            .map(String::as_str)
+            .filter(|r| is_hanja_text(r))
+            .collect();
         // 괄호 안은 주소를 찾는 데 쓰지 않고, 후보가 여럿일 때 건물명으로만 본다.
         let references: Vec<&str> = references.iter().flat_map(|r| tokenize(r)).collect();
         let is_road = |road: &str| self.has_name(road, ROAD);
@@ -221,6 +230,11 @@ impl AddressDb {
                 // 주소DB에 있는 이름은 나누지 않는다.
                 tokens.push(token);
                 before_road &= kinds & ROAD == 0;
+                continue;
+            }
+            if let Some((number, tail)) = self.split_tail(token, tokens.last().copied()) {
+                explanation.push(format!("붙여 쓴 부분 나눔: {token} → {number} {tail}"));
+                tokens.extend([number, tail]);
                 continue;
             }
             let parts = glued_parts(token, is_road).or_else(|| {
@@ -236,6 +250,11 @@ impl AddressDb {
                 }
                 None => tokens.push(token),
             }
+        }
+
+        self.read_admin_ri(&mut tokens, &mut explanation);
+        if !hanja.is_empty() {
+            self.pick_hanja_places(&mut tokens, &hanja, &mut explanation);
         }
 
         let base_len = explanation.len();
@@ -280,6 +299,82 @@ impl AddressDb {
         match self.search_jibun(&tokens, &references, &mut jibun_explanation) {
             Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun.finish(),
             _ => by_road.finish(),
+        }
+    }
+
+    /// 장소(법정동·법정리) 이름이면 주소DB에 저장된 그 이름.
+    fn place_name(&self, name: &str) -> Option<&str> {
+        let sym = self.names.lookup(name)?;
+        (self.index().kinds_of(sym) & PLACE != 0).then(|| self.names.get(sym))
+    }
+
+    /// 지번 뒤에 붙여 쓴 꼬리말(`1562외3필지`, `48-좌측`)을 떼어 낸다. 앞 토큰(`prev`)이 동·리
+    /// 이름이나 `산`일 때만.
+    fn split_tail<'t>(&self, token: &'t str, prev: Option<&str>) -> Option<(&'t str, &'t str)> {
+        let parts = split_jibun_tail(token)?;
+        let prev = prev?;
+        let after_place =
+            prev == "산" || self.has_name(prev, PLACE | ADMIN) || self.legal_ri(prev).is_some();
+        after_place.then_some(parts)
+    }
+
+    /// 주소DB에 없는 행정리(`광령1리`) 바로 뒤에 지번이 오면 숫자를 뺀 법정리(`광령리`)로 읽는다.
+    /// 건물명의 일부(`가곡2리 마을회관`)일 수 있어 지번이 뒤따를 때만 바꾼다.
+    fn read_admin_ri<'a>(&'a self, tokens: &mut [&'a str], explanation: &mut Vec<String>) {
+        for i in 0..tokens.len().saturating_sub(1) {
+            if !tokens[i].ends_with('리') {
+                continue;
+            }
+            let next = tokens[i + 1];
+            let numbered = next == "산" || is_number(next) || parse_jibun_list(next).is_some();
+            if let Some(ri) = self.legal_ri(tokens[i]).filter(|_| numbered) {
+                explanation.push(format!("행정리로 보고 법정리로 읽음: {} → {ri}", tokens[i]));
+                tokens[i] = ri;
+            }
+        }
+    }
+
+    /// 주소DB에 없는 행정리(`광령1리`)를 법정리 이름(`광령리`)으로. 그런 법정리가 있을 때만.
+    fn legal_ri(&self, token: &str) -> Option<&str> {
+        let ri = legal_ri_of(token)?;
+        if self.name_kinds(token) != 0 {
+            return None;
+        }
+        self.place_name(&ri)
+    }
+
+    /// 같은 읍면에 이름이 같은 법정리가 있어 이름 뒤에 한자를 붙여 구별한 경우(`평사리(坪沙)`,
+    /// `평사리(平沙)`), 입력의 괄호 안 한자(`坪`, `坪沙`)로 하나가 정해지면 토큰을 그 이름으로 바꾼다.
+    fn pick_hanja_places<'a>(
+        &'a self,
+        tokens: &mut [&'a str],
+        hanja: &[&str],
+        explanation: &mut Vec<String>,
+    ) {
+        // (괄호 앞 이름, 괄호 안 한자, 전체 이름). 전국에 몇 개뿐이라 그때그때 훑는다.
+        let mut named: Vec<(&str, &str, &str)> = Vec::new();
+        for place in &self.jibun_places {
+            let name = self.names.get(place.name());
+            let Some((key, rest)) = name.split_once('(') else {
+                continue;
+            };
+            let inner = rest.trim_end_matches(')');
+            if !named.iter().any(|&(_, _, n)| n == name) {
+                named.push((key, inner, name));
+            }
+        }
+        for token in tokens.iter_mut() {
+            let picked: Vec<&str> = named
+                .iter()
+                .filter(|&&(key, inner, _)| {
+                    key == *token && hanja.iter().any(|h| h.chars().all(|c| inner.contains(c)))
+                })
+                .map(|&(_, _, name)| name)
+                .collect();
+            if let [name] = picked[..] {
+                explanation.push(format!("괄호 안 한자로 법정리를 고름: {token} → {name}"));
+                *token = name;
+            }
         }
     }
 

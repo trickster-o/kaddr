@@ -5,7 +5,7 @@ use crate::index::{ADMIN, PLACE};
 
 use super::building::{NameGuard, narrow_by_building_name};
 use super::region::Region;
-use super::tokenize::{ho_number, parse_building_number, strip_beonji};
+use super::tokenize::{ho_number, parse_building_number, parse_jibun_list, strip_beonji};
 use super::{Code, Draft, region_order};
 
 /// 지번 장소와 번호의 위치.
@@ -19,6 +19,8 @@ pub(super) struct JibunPart<'t> {
     next: usize,
     /// `77번지 6호`처럼 부번 없는 번지 바로 뒤에 숫자만 있는 호가 오면 그 수. 부번으로도 호수로도 읽을 수 있다.
     ho: Option<u32>,
+    /// 지번 여러 개를 한 토큰에 적었으면 그 표기(`217-2.3`). 본번·부번은 그 첫 지번이다.
+    list: Option<&'t str>,
 }
 
 /// 지번으로 찾은 후보.
@@ -33,9 +35,19 @@ struct Found<'a> {
 impl JibunPart<'_> {
     /// `세종로 77-6`, `가상리 산 7` 같은 표기.
     pub fn text(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl std::fmt::Display for JibunPart<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mountain = if self.mountain { "산 " } else { "" };
-        let number = crate::format::building_number(self.main_no, self.sub_no);
-        format!("{} {mountain}{number}", self.place)
+        write!(f, "{} {mountain}", self.place)?;
+        match (self.list, self.sub_no) {
+            (Some(list), _) => f.write_str(list),
+            (None, 0) => write!(f, "{}", self.main_no),
+            (None, sub_no) => write!(f, "{}-{sub_no}", self.main_no),
+        }
     }
 }
 
@@ -81,13 +93,49 @@ impl AddressDb {
             admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
             (legal, admin)
         };
+        // 지번 여러 개(`217-2.3`, `71~73`)는 하나씩 찾아 합친다. 모두 한 건물을 가리킬 때만 확정된다.
+        let listed: Vec<JibunPart<'_>> = written
+            .list
+            .and_then(parse_jibun_list)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(main_no, sub_no)| JibunPart {
+                main_no,
+                sub_no,
+                ..written
+            })
+            .collect();
+        let parts = if listed.is_empty() {
+            std::slice::from_ref(&written)
+        } else {
+            &listed[..]
+        };
+        let read_all = |parts: &[JibunPart<'_>], region: &Region<'_>| {
+            let (mut legal, mut admin) = read(&parts[0], region);
+            for part in &parts[1..] {
+                let (more_legal, more_admin) = read(part, region);
+                for (e, j) in more_legal.into_iter().chain(more_admin) {
+                    let seen = |list: &[(AddressEntry<'_>, JibunRef<'_>)]| {
+                        list.iter().any(|(l, _)| l.cmp_mgmt_no(&e).is_eq())
+                    };
+                    if !seen(&legal) && !seen(&admin) {
+                        if j.place() == written.place {
+                            legal.push((e, j));
+                        } else {
+                            admin.push((e, j));
+                        }
+                    }
+                }
+            }
+            (legal, admin)
+        };
         let as_sub = written.ho.map(|ho| JibunPart {
             sub_no: ho,
             next: written.next + 1,
             ho: None,
             ..written
         });
-        let (mut legal, mut admin) = read(&written, &region);
+        let (mut legal, mut admin) = read_all(parts, &region);
         let mut jibun = written;
         // `Some(true)`: 호를 부번으로도 호수로도 읽었다. `Some(false)`: 부번으로만 읽었다.
         let mut ho_reading = None;
@@ -116,10 +164,17 @@ impl AddressDb {
         }
         let number = crate::format::building_number(jibun.main_no, jibun.sub_no);
         let mountain = if jibun.mountain { "산 " } else { "" };
-        explanation.push(format!(
-            "도로명주소로 찾지 못해 지번으로 찾음: {} {mountain}{number}",
-            jibun.place
-        ));
+        explanation.push(format!("도로명주소로 찾지 못해 지번으로 찾음: {jibun}"));
+        if parts.len() > 1 {
+            let numbers: Vec<String> = parts
+                .iter()
+                .map(|p| crate::format::building_number(p.main_no, p.sub_no))
+                .collect();
+            explanation.push(format!(
+                "지번 여러 개로 읽음: {mountain}{}",
+                numbers.join(", ")
+            ));
+        }
         let ho_text = || format!("{mountain}{}번지 {}호", jibun.main_no, jibun.sub_no);
         match ho_reading {
             Some(false) => {
@@ -180,7 +235,7 @@ impl AddressDb {
             || {
                 // 지역 조건 없이 다시 찾아 그 지번이 어딘가에 있는지 본다.
                 let anywhere = Region::default();
-                let exists = std::iter::once(written).chain(as_sub).any(|part| {
+                let exists = parts.iter().copied().chain(as_sub).any(|part| {
                     let (legal, admin) = read(&part, &anywhere);
                     !legal.is_empty() || !admin.is_empty()
                 });
@@ -193,7 +248,9 @@ impl AddressDb {
                 }
             },
             |n| {
-                if ho_reading == Some(true) {
+                if parts.len() > 1 {
+                    format!("적은 지번들에 건물이 {n}개 있습니다")
+                } else if ho_reading == Some(true) {
                     format!("호를 부번으로 읽은 건물과 호수로 읽은 건물이 모두 있습니다 ({n}곳)")
                 } else if both {
                     format!("법정동으로 읽은 건물과 행정동으로 읽은 건물이 모두 있습니다 ({n}곳)")
@@ -264,14 +321,20 @@ impl AddressDb {
                 (false, next, at + 2)
             };
             let (number, glued) = strip_beonji(number);
-            let (main_no, sub_no) = parse_building_number(number)?;
+            let (main_no, sub_no, list) = match parse_building_number(number) {
+                Some((main_no, sub_no)) => (main_no, sub_no, None),
+                None => {
+                    let (main_no, sub_no) = *parse_jibun_list(number)?.first()?;
+                    (main_no, sub_no, Some(number))
+                }
+            };
             // 이름 조회는 뒤에 번호가 올 때만 한다. 대부분의 토큰은 번호 앞이 아니다.
             if !self.has_name(place, PLACE | ADMIN) {
                 return None;
             }
             let spaced = !glued && tokens.get(next_at) == Some(&"번지");
             let next_at = next_at + usize::from(spaced);
-            let ho = (glued || spaced) && !number.contains('-');
+            let ho = (glued || spaced) && !number.contains('-') && list.is_none();
             Some(JibunPart {
                 at,
                 place,
@@ -283,6 +346,7 @@ impl AddressDb {
                     .get(next_at)
                     .filter(|_| ho)
                     .and_then(|t| ho_number(t)),
+                list,
             })
         })
     }

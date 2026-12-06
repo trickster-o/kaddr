@@ -55,21 +55,38 @@ pub(super) fn parse_level(token: &str) -> Option<BuildingLevel> {
 }
 
 /// 괄호와 그 안의 내용을 떼어 낸다. 떼어 낸 내용을 함께 돌려준다.
+///
+/// 괄호 자리는 공백으로 둔다. 다만 한글 사이에 한자만 든 괄호(`평사(坪)리`)는 이름 중간에 한자를
+/// 덧붙인 것이라 공백 없이 앞뒤를 이어 붙인다(`평사리`).
 pub(crate) fn strip_parentheses(input: &str) -> (String, Vec<String>) {
+    if !input.contains('(') {
+        return (input.to_owned(), Vec::new());
+    }
     let mut kept = String::with_capacity(input.len());
     let mut removed = Vec::new();
     let mut depth = 0usize;
     let mut current = String::new();
-    for c in input.chars() {
+    for (at, c) in input.char_indices() {
         match c {
             '(' => {
                 depth += 1;
-                kept.push(' ');
+                if depth == 1 {
+                    kept.push(' ');
+                }
             }
             ')' if depth > 0 => {
                 depth -= 1;
                 if depth == 0 {
-                    removed.push(std::mem::take(&mut current).trim().to_owned());
+                    let inner = std::mem::take(&mut current).trim().to_owned();
+                    let between_hangul = kept[..kept.len() - 1]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_hangul)
+                        && input[at + 1..].chars().next().is_some_and(is_hangul);
+                    if between_hangul && is_hanja_text(&inner) {
+                        kept.pop();
+                    }
+                    removed.push(inner);
                 }
             }
             _ if depth > 0 => current.push(c),
@@ -81,6 +98,116 @@ pub(crate) fn strip_parentheses(input: &str) -> (String, Vec<String>) {
         kept.push_str(&current);
     }
     (kept, removed)
+}
+
+fn is_hangul(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+/// 한자로만 된 글자열인지 (CJK 통합 한자, 확장 A, 호환 한자).
+pub(super) fn is_hanja_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                || ('\u{3400}'..='\u{4DBF}').contains(&c)
+                || ('\u{F900}'..='\u{FAFF}').contains(&c)
+        })
+}
+
+/// 행정리 이름(`광령1리`)의 법정리 이름 후보(`광령리`). 끝이 `<숫자>리`가 아니면 `None`.
+pub(super) fn legal_ri_of(token: &str) -> Option<String> {
+    let head = token.strip_suffix('리')?;
+    let stem = head.trim_end_matches(|c: char| c.is_ascii_digit());
+    if stem.len() == head.len() || stem.is_empty() {
+        return None;
+    }
+    Some(format!("{stem}리"))
+}
+
+/// 지번 뒤에 붙여 쓴 꼬리말을 떼어 낸다: `1562외3필지` → (`1562`, `외3필지`),
+/// `116-외1` → (`116`, `외1`), `48-좌측` → (`48`, `좌측`). 앞부분이 지번 번호가 아니면 `None`.
+pub(super) fn split_jibun_tail(token: &str) -> Option<(&str, &str)> {
+    token.char_indices().find_map(|(i, c)| {
+        let (number, tail) = token.split_at(i);
+        // `-` 뒤에 한글이 오거나, 번호 바로 뒤에 `외`가 오는 자리
+        let (number, tail) = if c == '-' {
+            let tail = &tail[1..];
+            tail.chars()
+                .next()
+                .is_some_and(is_hangul)
+                .then_some((number, tail))?
+        } else if c == '외' {
+            (number, tail)
+        } else {
+            return None;
+        };
+        is_number(number).then_some((number, tail))
+    })
+}
+
+/// 지번 여러 개를 한 토큰에 적은 표기를 지번 목록으로 읽는다.
+///
+/// - `.`과 `/`로 나열: `217-2.3` → 217-2, 217-3 (부번이 있으면 뒤의 숫자는 같은 본번의 부번),
+///   `12/14` → 12, 14
+/// - `~`로 범위: `71~73` → 71, 72, 73, `647-2~4` → 647-2, 647-3, 647-4. 범위는 10개까지만 편다.
+///
+/// 이런 표기가 아니거나 읽을 수 없으면 `None`.
+pub(super) fn parse_jibun_list(text: &str) -> Option<Vec<(u32, u32)>> {
+    const MAX_RANGE: u32 = 10;
+    const MAX_LIST: usize = 20;
+    if !text.contains(['.', '~', '/']) {
+        return None;
+    }
+    let digits = |s: &str| -> Option<u32> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
+    };
+    let mut list: Vec<(u32, u32)> = Vec::new();
+    // 앞 항목에 부번이 있었으면 그 본번
+    let mut main_of_sub: Option<u32> = None;
+    for item in text.split(['.', '/']) {
+        let (from, to) = match item.split_once('~') {
+            Some((from, to)) => (from, Some(to)),
+            None => (item, None),
+        };
+        let (main, sub, has_sub) = match (parse_building_number(from), main_of_sub) {
+            (Some((main, sub)), _) if from.contains('-') => (main, sub, true),
+            (_, Some(main)) => (main, digits(from)?, true),
+            (Some((main, _)), None) => (main, 0, false),
+            (None, None) => return None,
+        };
+        let end = match to {
+            None => {
+                if has_sub {
+                    sub
+                } else {
+                    main
+                }
+            }
+            Some(to) if to.contains('-') => {
+                let (to_main, to_sub) = parse_building_number(to)?;
+                if to_main != main || !has_sub {
+                    return None;
+                }
+                to_sub
+            }
+            Some(to) => digits(to)?,
+        };
+        let start = if has_sub { sub } else { main };
+        if end < start || end - start >= MAX_RANGE {
+            return None;
+        }
+        for n in start..=end {
+            let jibun = if has_sub { (main, n) } else { (n, 0) };
+            if jibun.0 == 0 {
+                return None;
+            }
+            if !list.contains(&jibun) {
+                list.push(jibun);
+            }
+        }
+        main_of_sub = has_sub.then_some(main);
+    }
+    (2..=MAX_LIST).contains(&list.len()).then_some(list)
 }
 
 /// 공백과 쉼표로 토큰을 나눈다.
@@ -209,6 +336,65 @@ mod tests {
         assert_eq!(parse_building_number("00"), None);
         assert_eq!(parse_building_number("0-5"), None);
         assert_eq!(parse_building_number("27-0"), Some((27, 0)));
+    }
+
+    #[test]
+    fn reads_jibun_lists() {
+        assert_eq!(parse_jibun_list("217-2.3"), Some(vec![(217, 2), (217, 3)]));
+        assert_eq!(
+            parse_jibun_list("230-1.2.11"),
+            Some(vec![(230, 1), (230, 2), (230, 11)])
+        );
+        assert_eq!(parse_jibun_list("12/14"), Some(vec![(12, 0), (14, 0)]));
+        assert_eq!(
+            parse_jibun_list("71~73"),
+            Some(vec![(71, 0), (72, 0), (73, 0)])
+        );
+        assert_eq!(
+            parse_jibun_list("647-2~647-4"),
+            Some(vec![(647, 2), (647, 3), (647, 4)])
+        );
+        assert_eq!(parse_jibun_list("5-1.6-2"), Some(vec![(5, 1), (6, 2)]));
+        for text in [
+            "217-2", "1~100", "73~71", "217-2.", "8.0", "0.1", "2.3층", "1-2~3-4",
+        ] {
+            assert_eq!(parse_jibun_list(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn splits_jibun_tails() {
+        assert_eq!(split_jibun_tail("1562외3필지"), Some(("1562", "외3필지")));
+        assert_eq!(split_jibun_tail("280-6외3필"), Some(("280-6", "외3필")));
+        assert_eq!(split_jibun_tail("116-외1"), Some(("116", "외1")));
+        assert_eq!(split_jibun_tail("48-좌측"), Some(("48", "좌측")));
+        assert_eq!(split_jibun_tail("산7외2필지"), Some(("산7", "외2필지")));
+        for token in ["101동", "15-3", "외3필지", "3층", "가-1"] {
+            assert_eq!(split_jibun_tail(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn administrative_ri_to_legal_ri() {
+        assert_eq!(legal_ri_of("광령1리").as_deref(), Some("광령리"));
+        assert_eq!(legal_ri_of("창선12리").as_deref(), Some("창선리"));
+        assert_eq!(legal_ri_of("광령리"), None);
+        assert_eq!(legal_ri_of("1리"), None);
+    }
+
+    #[test]
+    fn hanja_inside_a_name_is_joined() {
+        let (kept, removed) = strip_parentheses("진량읍 평사(坪)리 30-2");
+        assert_eq!(kept, "진량읍 평사리 30-2");
+        assert_eq!(removed, ["坪"]);
+        let (kept, _) = strip_parentheses("평사리(坪沙) 30-2");
+        assert_eq!(kept, "평사리  30-2");
+        // 한자가 아니거나 한글 사이가 아니면 공백으로 둔다.
+        assert_eq!(
+            strip_parentheses("세종대로 209(세종로)3층").0,
+            "세종대로 209 3층"
+        );
+        assert_eq!(strip_parentheses("가나(다)라").0, "가나 라");
     }
 
     #[test]

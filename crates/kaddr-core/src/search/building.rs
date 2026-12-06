@@ -161,6 +161,16 @@ impl AddressDb {
     }
 }
 
+/// `groups`의 어느 묶음에 이름(`name`)이 그대로 적혀 있는지. 띄어 쓴 이름은 이어지는 토큰으로 맞춘다.
+pub(super) fn mentions_name(groups: &[&[&str]], name: &str) -> bool {
+    groups.iter().any(|words| {
+        (0..words.len()).any(|at| {
+            (1..=(words.len() - at).min(MAX_NAME_TOKENS))
+                .any(|len| same_name(&words[at..at + len], name))
+        })
+    })
+}
+
 /// 건물명이 맞지 않아도 건물명만으로는 뺄 수 없는 후보를 가리는 조건.
 pub(super) struct NameGuard<'f, T> {
     /// 적은 지번이 그 건물의 대표지번인지. 도로명으로 찾을 때는 언제나 `false`.

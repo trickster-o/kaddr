@@ -2,10 +2,10 @@
 
 use crate::db::{AddressDb, AddressEntry};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
-use crate::model::BuildingLevel;
+use crate::model::{BuildingLevel, EmdKind};
 
-use super::building::{NameGuard, narrow_by_building_name};
-use super::region::narrow_by_dong;
+use super::building::{NameGuard, mentions_name, narrow_by_building_name};
+use super::region::{Region, narrow_by_dong};
 use super::tokenize::{parse_building_number, parse_level, strip_beonji};
 use super::{Code, Draft, region_order};
 
@@ -61,6 +61,25 @@ impl AddressDb {
         })
     }
 
+    /// 적은 지역에서 도로명·건물번호·건물 위치가 맞는 건물. `emd`는 읍면 조건을 맞춰 보는 방법이다.
+    fn numbered_on_road(
+        &self,
+        road: &RoadPart<'_>,
+        level: BuildingLevel,
+        region: &Region<'_>,
+        emd: impl Fn(&AddressEntry<'_>) -> bool,
+    ) -> Vec<AddressEntry<'_>> {
+        self.on_road(road.road)
+            .filter(|e| {
+                e.main_no() == road.main_no
+                    && e.sub_no() == road.sub_no
+                    && e.level() == level
+                    && region.matches(e.sido(), e.sigungu())
+                    && emd(e)
+            })
+            .collect()
+    }
+
     pub(super) fn search_road<'a, 'r>(
         &'a self,
         road: &RoadPart<'_>,
@@ -84,16 +103,48 @@ impl AddressDb {
             |t| self.has_name(t, EUP_MYEON),
             |t| self.has_name(t, PLACE | ADMIN),
         );
-        let mut found: Vec<AddressEntry<'_>> = self
-            .on_road(road.road)
-            .filter(|e| {
-                e.main_no() == road.main_no
-                    && e.sub_no() == road.sub_no
-                    && e.level() == road.level
-                    && region.matches(e.sido(), e.sigungu())
-                    && region.emd_matches(e.emd_name(), e.sigungu())
-            })
-            .collect();
+        let written_emd = |e: &AddressEntry<'_>| region.emd_matches(e.emd_name(), e.sigungu());
+        let mut level = road.level;
+        let mut found = self.numbered_on_road(road, level, &region, written_emd);
+        // 지하층 가게를 `지하 229`처럼 적은 입력. 그 번호의 지하 건물이 없을 때만 지상 건물로 찾는다.
+        // 적은 건물명이 같은 도로의 다른 건물 이름이면 그 번호가 다른 건물을 가리킬 수 있어 찾지 않는다.
+        let words = [&tokens[road.next..], references];
+        if found.is_empty() && level == BuildingLevel::Underground {
+            let ground = self.numbered_on_road(road, BuildingLevel::Ground, &region, written_emd);
+            let named_elsewhere = || {
+                self.on_road(road.road).any(|e| {
+                    region.matches(e.sido(), e.sigungu())
+                        && !ground.iter().any(|g| g.cmp_mgmt_no(&e).is_eq())
+                        && e.building_names().any(|n| mentions_name(&words, n))
+                })
+            };
+            if !ground.is_empty() && !named_elsewhere() {
+                explanation.push("지하 건물번호가 없어 지상 건물로 찾음".to_owned());
+                level = BuildingLevel::Ground;
+                found = ground;
+            }
+        }
+        // 읍면 일부가 동으로 나뉜 지역(`평택시 고덕면` → `고덕동`). 시군구를 적었고, 적은 읍면 이름의
+        // `읍`·`면`을 `동`으로 바꾼 동에 있을 때만 그 동의 건물로 찾는다.
+        if let (true, Some(written), Some(_)) = (found.is_empty(), region.emd, &region.sigungu) {
+            let dong = written
+                .strip_suffix('읍')
+                .or_else(|| written.strip_suffix('면'))
+                .filter(|stem| !stem.is_empty())
+                .map(|stem| format!("{stem}동"))
+                .filter(|dong| self.has_name(dong, PLACE));
+            if let Some(dong) = dong {
+                let split_off =
+                    |e: &AddressEntry<'_>| e.emd_kind() == EmdKind::Dong && e.emd_name() == dong;
+                let moved = self.numbered_on_road(road, level, &region, split_off);
+                if !moved.is_empty() {
+                    explanation.push(format!(
+                        "읍면 '{written}'에 없어 같은 시군구의 '{dong}'에서 찾음 (읍면 일부가 동으로 바뀐 지역)"
+                    ));
+                    found = moved;
+                }
+            }
+        }
         region.explain(
             "읍면",
             |name| found.iter().any(|e| e.sigungu() == name),
@@ -107,13 +158,7 @@ impl AddressDb {
             representative: &|_| false,
             in_region: &|_| true,
         };
-        narrow_by_building_name(
-            &mut found,
-            |e| *e,
-            &[&tokens[road.next..], references],
-            &guard,
-            &mut explanation,
-        );
+        narrow_by_building_name(&mut found, |e| *e, &words, &guard, &mut explanation);
         found.sort_by(region_order);
         region.explain_old_sigungu(&found, &mut explanation);
         Draft::new(

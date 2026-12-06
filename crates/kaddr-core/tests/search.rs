@@ -1820,3 +1820,174 @@ fn jibun_and_road_are_compared_before_truncation() {
         Some("도로명주소와 지번이 서로 다른 건물을 가리킵니다 (14곳)")
     );
 }
+
+/// 면 지역과, 면 일부가 동으로 나뉜 지역이 함께 있는 가상 DB.
+/// 새터면에는 법정리 들판리와, 이름이 같아 한자로 구별한 가람리(加藍)·가람리(佳覽)가 있다.
+/// 새터로·별내로는 새터면에서 나뉜 새터동에 있다.
+fn countryside() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+459903000001|들판길|A|01|가상도|A|누리시|A|새터면|A|0|310|0||||
+459903000002|새터로|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+459903000003|별내로|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4599031021000120000000001|459903000001|01|0|1|0|09981||||0
+4599031021000300002000001|459903000001|01|0|3|0|09981||||0
+4599031021000300003000001|459903000001|01|0|5|0|09981||||0
+4599031021000310000000001|459903000001|01|0|7|0|09981||||0
+4599031021000400000000001|459903000001|01|0|9|0|09981||||0
+4599031022000050000000001|459903000001|01|0|11|0|09981||||0
+4599031023000050000000001|459903000001|01|0|13|0|09981||||0
+4599010100000100000000001|459903000002|01|0|10|0|09982||||0
+4599010100000500000000001|459903000003|01|0|5|0|09982||||0
+4599010100000510000000001|459903000003|01|0|7|0|09982||||0
+4599010100000520000000001|459903000003|01|0|9|0|09982||||0
+4599010100000530000000001|459903000003|01|1|9|0|09982||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4599031021000120000000001|1|4599031021|가상도|누리시|새터면|들판리|0|12|0|1
+4599031021000300002000001|1|4599031021|가상도|누리시|새터면|들판리|0|30|2|1
+4599031021000300003000001|1|4599031021|가상도|누리시|새터면|들판리|0|30|3|1
+4599031021000310000000001|1|4599031021|가상도|누리시|새터면|들판리|0|31|0|1
+4599031021000400000000001|1|4599031021|가상도|누리시|새터면|들판리|0|40|0|1
+4599031022000050000000001|1|4599031022|가상도|누리시|새터면|가람리(加藍)|0|5|0|1
+4599031023000050000000001|1|4599031023|가상도|누리시|새터면|가람리(佳覽)|0|5|0|1
+4599010100000100000000001|1|4599010100|가상도|누리시|새터동||0|10|0|1
+4599010100000500000000001|1|4599010100|가상도|누리시|새터동||0|50|0|1
+4599010100000510000000001|1|4599010100|가상도|누리시|새터동||0|51|0|1
+4599010100000520000000001|1|4599010100|가상도|누리시|새터동||0|52|0|1
+4599010100000530000000001|1|4599010100|가상도|누리시|새터동||0|53|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+4599031021000400000000001|4599031000|새터면|09981||||들판2리마을회관|0
+4599010100000510000000001|4599010100|새터동|09982||||별내빌딩|0
+",
+        "extra.txt",
+    )
+    .unwrap();
+    db
+}
+
+const FIELD_12: &str = "4599031021000120000000001";
+const FIELD_31: &str = "4599031021000310000000001";
+const VILLAGE_HALL: &str = "4599031021000400000000001";
+const GARAM_ADD: &str = "4599031022000050000000001";
+const GARAM_FINE: &str = "4599031023000050000000001";
+const SAETEO_10: &str = "4599010100000100000000001";
+const BYEOLNAE_5: &str = "4599010100000500000000001";
+const BYEOLNAE_UNDER_9: &str = "4599010100000530000000001";
+
+#[test]
+fn underground_number_falls_back_to_the_ground_building() {
+    let db = countryside();
+    let result = db.search("누리시 별내로 지하 5");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), BYEOLNAE_5);
+    assert!(has_line(&result, "지하 건물번호가 없어 지상 건물로 찾음"));
+    // 그 번호의 지하 건물이 있으면 지하 건물이다.
+    assert_eq!(
+        confirmed_mgmt_no(&db, "누리시 별내로 지하 9"),
+        BYEOLNAE_UNDER_9
+    );
+    // 같은 도로의 다른 건물 이름을 적었으면 지상 건물로 바꿔 읽지 않는다.
+    let result = db.search("누리시 별내로 지하 5 별내빌딩");
+    assert_eq!(result.status, Status::NotFound, "{result:?}");
+    assert_eq!(result.code, Code::NoSuchNumber);
+}
+
+#[test]
+fn eup_myeon_split_into_a_dong() {
+    let db = countryside();
+    let result = db.search("가상도 누리시 새터면 새터로 10");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), SAETEO_10);
+    assert!(has_line(
+        &result,
+        "읍면 '새터면'에 없어 같은 시군구의 '새터동'에서 찾음 (읍면 일부가 동으로 바뀐 지역)"
+    ));
+    // 시군구를 적지 않으면 옮겨 찾지 않는다.
+    assert_eq!(db.search("새터면 새터로 10").status, Status::NotFound);
+}
+
+#[test]
+fn jibun_lists_and_glued_tails() {
+    let db = countryside();
+    let result = db.search("누리시 새터면 들판리 12.13");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), FIELD_12);
+    assert!(has_line(&result, "지번 여러 개로 읽음: 12, 13"));
+    assert_eq!(
+        confirmed_mgmt_no(&db, "누리시 새터면 들판리 31~33"),
+        FIELD_31
+    );
+    let result = db.search("누리시 새터면 들판리 30-2.3");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("적은 지번들에 건물이 2개 있습니다")
+    );
+
+    let result = db.search("누리시 새터면 들판리 12외3필지");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), FIELD_12);
+    assert!(has_line(
+        &result,
+        "붙여 쓴 부분 나눔: 12외3필지 → 12 외3필지"
+    ));
+    assert_eq!(
+        confirmed_mgmt_no(&db, "누리시 새터면 들판리 31-좌측"),
+        FIELD_31
+    );
+}
+
+#[test]
+fn administrative_ri_is_read_as_the_legal_ri() {
+    let db = countryside();
+    let result = db.search("누리시 새터면 들판2리 12");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), FIELD_12);
+    assert!(has_line(
+        &result,
+        "행정리로 보고 법정리로 읽음: 들판2리 → 들판리"
+    ));
+    assert_eq!(
+        confirmed_mgmt_no(&db, "누리시 새터면 들판2리 12외2필지"),
+        FIELD_12
+    );
+    // 뒤에 지번이 없으면 건물명의 일부로 둔다.
+    assert_eq!(
+        confirmed_mgmt_no(&db, "누리시 새터면 들판2리 마을회관"),
+        VILLAGE_HALL
+    );
+}
+
+#[test]
+fn hanja_tells_same_named_ri_apart() {
+    let db = countryside();
+    let result = db.search("누리시 새터면 가람리(加藍) 5");
+    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.best().unwrap().mgmt_no(), GARAM_ADD);
+    assert!(has_line(
+        &result,
+        "괄호 안 한자로 법정리를 고름: 가람리 → 가람리(加藍)"
+    ));
+    // 이름 중간에 한자를 넣은 표기
+    assert_eq!(
+        confirmed_mgmt_no(&db, "누리시 새터면 가람(佳)리 5"),
+        GARAM_FINE
+    );
+}
