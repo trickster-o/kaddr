@@ -16,11 +16,11 @@ use crate::db::{AddrRec, AddressDb, ExtraRec, JibunPlace, JibunRec, Registry, Ro
 use crate::error::{Error, Result};
 use crate::index::{Index, NONE};
 use crate::model::{BuildingLevel, EmdKind};
-use crate::pool::{StrPool, Sym};
+use crate::pool::{EMPTY, StrPool, Sym};
 
 const MAGIC: &[u8; 8] = b"KADDRIDX";
 const FOOTER: &[u8; 8] = b"KADDREND";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const BUF_CAP: usize = 4 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -123,16 +123,16 @@ impl AddressDb {
             return Err(r.corrupt("kaddr 캐시 파일 형식이 아닙니다"));
         }
         let version = r.read_u32()?;
-        if version != VERSION {
+        if version != 1 && version != VERSION {
             return Err(r.corrupt(format!(
-                "지원하지 않는 캐시 버전입니다 (파일: v{version}, 지원: v{VERSION}). 캐시를 다시 생성해 주세요"
+                "지원하지 않는 캐시 버전입니다 (파일: v{version}, 지원: v1~v{VERSION}). 캐시를 다시 생성해 주세요"
             )));
         }
 
         // AddressDb 본체
         let names = r.read_pool()?;
         let n_names = names.len();
-        let roads = r.read_roads(n_names)?;
+        let roads = r.read_roads(n_names, version)?;
         let n_roads = roads.len();
         let road_key_pairs = r.read_u64_u32_vec()?;
         let mut road_by_key = HashMap::with_capacity(road_key_pairs.len());
@@ -469,11 +469,15 @@ impl<'p, W: Write> Writer<'p, W> {
     }
 
     fn write_roads(&mut self, items: &[RoadRec]) -> Result<()> {
-        self.write_chunked(items, 17, |r, buf| {
+        self.write_chunked(items, 33, |r, buf| {
             buf.extend_from_slice(&r.road_name.to_le_bytes());
             buf.extend_from_slice(&r.sido.to_le_bytes());
             buf.extend_from_slice(&r.sigungu.to_le_bytes());
             buf.extend_from_slice(&r.emd_name.to_le_bytes());
+            buf.extend_from_slice(&r.road_name_roman.to_le_bytes());
+            buf.extend_from_slice(&r.sido_roman.to_le_bytes());
+            buf.extend_from_slice(&r.sigungu_roman.to_le_bytes());
+            buf.extend_from_slice(&r.emd_name_roman.to_le_bytes());
             buf.push(encode_emd_kind(r.emd_kind));
         })
     }
@@ -660,16 +664,55 @@ impl<'p> Reader<'p> {
             .ok_or_else(|| self.corrupt("문자열 풀 구조가 손상되었습니다"))
     }
 
-    fn read_roads(&mut self, n_names: usize) -> Result<Vec<RoadRec>> {
-        self.read_chunked(17, |b| {
+    fn read_roads(&mut self, n_names: usize, version: u32) -> Result<Vec<RoadRec>> {
+        if version == 1 {
+            return self.read_chunked(17, |b| {
+                let road_name = u32::from_le_bytes(b[0..4].try_into().ok()?);
+                let sido = u32::from_le_bytes(b[4..8].try_into().ok()?);
+                let sigungu = u32::from_le_bytes(b[8..12].try_into().ok()?);
+                let emd_name = u32::from_le_bytes(b[12..16].try_into().ok()?);
+                let emd_kind = decode_emd_kind(b[16])?;
+                if [road_name, sido, sigungu, emd_name]
+                    .into_iter()
+                    .any(|s| s as usize >= n_names)
+                {
+                    return None;
+                }
+                Some(RoadRec {
+                    road_name,
+                    sido,
+                    sigungu,
+                    emd_name,
+                    road_name_roman: EMPTY,
+                    sido_roman: EMPTY,
+                    sigungu_roman: EMPTY,
+                    emd_name_roman: EMPTY,
+                    emd_kind,
+                })
+            });
+        }
+        self.read_chunked(33, |b| {
             let road_name = u32::from_le_bytes(b[0..4].try_into().ok()?);
             let sido = u32::from_le_bytes(b[4..8].try_into().ok()?);
             let sigungu = u32::from_le_bytes(b[8..12].try_into().ok()?);
             let emd_name = u32::from_le_bytes(b[12..16].try_into().ok()?);
-            let emd_kind = decode_emd_kind(b[16])?;
-            if [road_name, sido, sigungu, emd_name]
-                .into_iter()
-                .any(|s| s as usize >= n_names)
+            let road_name_roman = u32::from_le_bytes(b[16..20].try_into().ok()?);
+            let sido_roman = u32::from_le_bytes(b[20..24].try_into().ok()?);
+            let sigungu_roman = u32::from_le_bytes(b[24..28].try_into().ok()?);
+            let emd_name_roman = u32::from_le_bytes(b[28..32].try_into().ok()?);
+            let emd_kind = decode_emd_kind(b[32])?;
+            if [
+                road_name,
+                sido,
+                sigungu,
+                emd_name,
+                road_name_roman,
+                sido_roman,
+                sigungu_roman,
+                emd_name_roman,
+            ]
+            .into_iter()
+            .any(|s| s as usize >= n_names)
             {
                 return None;
             }
@@ -678,6 +721,10 @@ impl<'p> Reader<'p> {
                 sido,
                 sigungu,
                 emd_name,
+                road_name_roman,
+                sido_roman,
+                sigungu_roman,
+                emd_name_roman,
                 emd_kind,
             })
         })

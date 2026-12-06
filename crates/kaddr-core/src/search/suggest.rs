@@ -52,6 +52,335 @@ struct Clues<'t> {
 }
 
 impl AddressDb {
+    /// 실시간 자동완성용 경량 후보 목록을 최대 `limit`건 돌려준다.
+    ///
+    /// 입력 도중의 부분 도로명(`세종대`), 도로명 + 번호 접두(`세종대로 20`), 지역 + 부분 건물명(`종로 정부서울`),
+    /// 그리고 1층 매칭·오타 입력을 모두 아울러 빠르게 후보를 제안한다.
+    pub fn autocomplete(&self, input: &str, limit: usize) -> Vec<AddressEntry<'_>> {
+        let trimmed = input.trim();
+        let limit = limit.min(20);
+        if limit == 0 || trimmed.chars().count() < 2 {
+            return Vec::new();
+        }
+
+        let mut out: Vec<AddressEntry<'_>> = Vec::with_capacity(limit);
+        let mut seen: Vec<u128> = Vec::with_capacity(limit);
+        fn push_unique<'a>(
+            out: &mut Vec<AddressEntry<'a>>,
+            seen: &mut Vec<u128>,
+            entry: AddressEntry<'a>,
+        ) {
+            let key = entry.mgmt_key();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(entry);
+            }
+        }
+
+        // 1. 1층 정확 조회 결과가 있으면 먼저 넣는다.
+        let res = self.search(trimmed);
+        for entry in res.candidates {
+            if out.len() >= limit {
+                return out;
+            }
+            push_unique(&mut out, &mut seen, entry);
+        }
+
+        // 2. 부분 도로명·번호 접두·건물명 접두로 나머지 칸을 채운다.
+        let mut dummy_exp = Vec::new();
+        let cleaned = noise::clean_input(trimmed, &mut dummy_exp);
+        let source = cleaned.as_deref().unwrap_or(trimmed);
+        let (text, raw_refs) = strip_parentheses(source);
+        let references: Vec<&str> = raw_refs.iter().flat_map(|r| tokenize(r)).collect();
+        let is_road = |road: &str| self.has_name(road, ROAD);
+        let raw = tokenize(&text);
+        let mut tokens: Vec<&str> = Vec::with_capacity(raw.len() + 2);
+        let mut idx = 0;
+        while let Some(&tok) = raw.get(idx) {
+            idx += 1;
+            if let Some((road, len)) = self.spaced_road(&raw[idx - 1..]) {
+                tokens.push(road);
+                idx += len - 1;
+                continue;
+            }
+            if self.name_kinds(tok) != 0 {
+                tokens.push(tok);
+                continue;
+            }
+            if let Some(parts) =
+                super::tokenize::glued_parts(tok, is_road).or_else(|| self.split_glued_region(tok))
+            {
+                tokens.extend(parts);
+                continue;
+            }
+            tokens.push(tok);
+        }
+        if tokens.is_empty() {
+            return out;
+        }
+        let region_fixes = self.fix_region_tokens(&tokens);
+        for (at, fixed, _) in region_fixes {
+            tokens[at] = fixed;
+        }
+        let mut clues = self.extract_clues(&tokens, &references);
+        if clues.has_masked {
+            return out;
+        }
+
+        // 마지막 토큰이 시도/시군구 이름과 겹쳐 지역으로 소비된 경우(`종로 세종` → `종로` + 도로명 접두 `세종`)
+        // 앞쪽 토큰들만 지역으로 읽고 마지막 토큰을 도로명·건물명 접두어로 되살린다.
+        if clues.exact_roads.is_empty() && clues.text_tokens.is_empty() && tokens.len() >= 2 {
+            let last = tokens[tokens.len() - 1];
+            let mut prefix_clues = self.extract_clues(&tokens[..tokens.len() - 1], &references);
+            if !prefix_clues.areas.is_empty()
+                || prefix_clues.region.areas.is_some()
+                || prefix_clues.region.sigungu.is_some()
+                || !prefix_clues.region.sigungus.is_empty()
+            {
+                prefix_clues.text_tokens.push(last);
+                clues = prefix_clues;
+            }
+        }
+
+        // 마지막 토큰이 숫자(또는 `본번-부번` 접두)이면 건물번호 접두 필터로 사용한다.
+        let num_prefix: Option<&str> = tokens.last().copied().filter(|t| {
+            let s = t.strip_suffix('-').unwrap_or(t);
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        });
+        let matches_num_prefix = |entry: &AddressEntry<'_>| -> bool {
+            let Some(pref) = num_prefix else {
+                return true;
+            };
+            let bno = crate::format::building_number(entry.main_no(), entry.sub_no());
+            bno.starts_with(pref)
+        };
+
+        // 2a. 정확한 도로명이 이미 입력된 경우: 해당 도로의 건물번호 접두 후보를 채운다.
+        if !clues.exact_roads.is_empty() && out.len() < limit {
+            for &road in &clues.exact_roads {
+                let mut entries: Vec<AddressEntry<'_>> = self
+                    .on_road(road)
+                    .filter(|e| {
+                        clues.region.matches(e.sido(), e.sigungu()) && matches_num_prefix(e)
+                    })
+                    .collect();
+                entries.sort_by_key(|e| (e.main_no(), e.sub_no()));
+                for entry in entries {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    push_unique(&mut out, &mut seen, entry);
+                }
+            }
+        }
+
+        // 2b. 부분 도로명 접두/포함 검색 (지역이 있으면 해당 지역 도로만, 없으면 전체 도로명에서).
+        let text_query: String = clues
+            .text_tokens
+            .iter()
+            .copied()
+            .filter(|t| !t.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+            .collect::<Vec<_>>()
+            .join("");
+        if out.len() < limit && text_query.chars().count() >= 2 {
+            let index = self.index();
+            let mut matched_roads: Vec<(u8, usize, Sym)> = Vec::new();
+            if !clues.areas.is_empty() {
+                let typo = self.typo_index();
+                for &area in &clues.areas {
+                    for road_sym in typo.roads_in_area(area) {
+                        let name = self.names.get(road_sym);
+                        let rank = if name == text_query {
+                            0
+                        } else if name.starts_with(&text_query) {
+                            1
+                        } else if name.contains(&text_query) {
+                            2
+                        } else {
+                            continue;
+                        };
+                        matched_roads.push((rank, name.len(), road_sym));
+                    }
+                }
+            } else {
+                let mut prefix_hits = 0usize;
+                for sym in 1..crate::db::to_u32(self.names.len()) {
+                    if index.kinds_of(sym) & ROAD == 0 {
+                        continue;
+                    }
+                    let name = self.names.get(sym);
+                    let rank = if name == text_query {
+                        0
+                    } else if name.starts_with(&text_query) {
+                        prefix_hits += 1;
+                        1
+                    } else if prefix_hits < limit * 2 && name.contains(&text_query) {
+                        2
+                    } else {
+                        continue;
+                    };
+                    matched_roads.push((rank, name.len(), sym));
+                    if prefix_hits >= limit * 4 {
+                        break;
+                    }
+                }
+            }
+            matched_roads.sort_unstable();
+            matched_roads.dedup_by_key(|x| x.2);
+
+            let per_road = if num_prefix.is_some() { 3 } else { 1 };
+            for &(_, _, road_sym) in matched_roads.iter().take(limit * 3) {
+                if out.len() >= limit {
+                    break;
+                }
+                let mut cands: Vec<AddressEntry<'_>> = index
+                    .on_road(road_sym)
+                    .iter()
+                    .filter_map(|&i| self.entry_at(i))
+                    .filter(|e| {
+                        clues.region.matches(e.sido(), e.sigungu()) && matches_num_prefix(e)
+                    })
+                    .collect();
+                cands.sort_by_key(|e| (e.main_no(), e.sub_no()));
+                for entry in cands.into_iter().take(per_road) {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    push_unique(&mut out, &mut seen, entry);
+                }
+            }
+
+            // 2c. 부분 건물명 접두/포함 검색 (남은 칸이 있을 때).
+            let bkey = name_key(&text_query);
+            if out.len() < limit && bkey.chars().count() >= 2 && num_prefix.is_none() {
+                let mut b_hits: Vec<(u8, usize, Sym)> = Vec::new();
+                if !clues.areas.is_empty() {
+                    let typo = self.typo_index();
+                    for &area in &clues.areas {
+                        for bsym in typo.buildings_in_area(self, area) {
+                            let cand = index.building_keys.get(bsym);
+                            let rank = if cand == bkey {
+                                0
+                            } else if cand.starts_with(&bkey) {
+                                1
+                            } else if bkey.chars().count() >= 3 && cand.contains(&bkey) {
+                                2
+                            } else {
+                                continue;
+                            };
+                            b_hits.push((rank, cand.len(), bsym));
+                        }
+                    }
+                } else {
+                    for bsym in 1..crate::db::to_u32(index.building_keys.len()) {
+                        let cand = index.building_keys.get(bsym);
+                        let rank = if cand == bkey {
+                            0
+                        } else if cand.starts_with(&bkey) {
+                            1
+                        } else {
+                            continue;
+                        };
+                        b_hits.push((rank, cand.len(), bsym));
+                        if b_hits.len() >= limit * 4 {
+                            break;
+                        }
+                    }
+                }
+                b_hits.sort_unstable();
+                b_hits.dedup_by_key(|x| x.2);
+                for &(_, _, bsym) in b_hits.iter().take(limit * 2) {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    for &addr_i in index.buildings_by_sym(bsym) {
+                        let Some(entry) = self.entry_at(addr_i) else {
+                            continue;
+                        };
+                        if !clues.region.matches(entry.sido(), entry.sigungu()) {
+                            continue;
+                        }
+                        push_unique(&mut out, &mut seen, entry);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2d. 앞 토큰이 지역 약칭(`종로`)이면서 도로명과 겹치고, 마지막 토큰(`세종`)이 시도·지역과 겹쳐
+        //     2a~2c에서 후보가 비었을 때: 앞 토큰의 시군구/지역 안에서 마지막 토큰을 도로명 접두어로 찾는다.
+        if out.is_empty() && tokens.len() >= 2 {
+            let last = tokens[tokens.len() - 1];
+            if last.chars().count() >= 2 && !last.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                let index = self.index();
+                let prefix_clues = self.extract_clues(&tokens[..tokens.len() - 1], &references);
+                let mut areas = prefix_clues.areas;
+                for &tok in &tokens[..tokens.len() - 1] {
+                    for &sg in index.sigungus_named(tok) {
+                        if !areas.contains(&sg) {
+                            areas.push(sg);
+                        }
+                    }
+                }
+                if !areas.is_empty() {
+                    let typo = self.typo_index();
+                    let mut matched_roads: Vec<(u8, usize, Sym)> = Vec::new();
+                    for &area in &areas {
+                        for road_sym in typo.roads_in_area(area) {
+                            let name = self.names.get(road_sym);
+                            let rank = if name == last {
+                                0
+                            } else if name.starts_with(last) {
+                                1
+                            } else if name.contains(last) {
+                                2
+                            } else {
+                                continue;
+                            };
+                            matched_roads.push((rank, name.len(), road_sym));
+                        }
+                    }
+                    matched_roads.sort_unstable();
+                    matched_roads.dedup_by_key(|x| x.2);
+                    for &(_, _, road_sym) in matched_roads.iter().take(limit * 3) {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        let mut cands: Vec<AddressEntry<'_>> = index
+                            .on_road(road_sym)
+                            .iter()
+                            .filter_map(|&i| self.entry_at(i))
+                            .filter(|e| {
+                                let area_sym = if !e.sigungu().is_empty() {
+                                    self.names.lookup(e.sigungu())
+                                } else {
+                                    self.names.lookup(e.sido())
+                                };
+                                area_sym.is_some_and(|a| areas.contains(&a))
+                            })
+                            .collect();
+                        cands.sort_by_key(|e| (e.main_no(), e.sub_no()));
+                        if let Some(entry) = cands.into_iter().next() {
+                            push_unique(&mut out, &mut seen, entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 위 경로에서 아무것도 못 찾았으면 2층 유연 추천으로 오타·어순 뒤바뀜까지 보완한다.
+        if out.is_empty() {
+            for s in self.suggest(trimmed, limit) {
+                if out.len() >= limit {
+                    break;
+                }
+                push_unique(&mut out, &mut seen, s.entry);
+            }
+        }
+
+        out
+    }
+
     /// 1층 엄격 조회([`Self::search`])로 찾지 못한 불완전·역순·접미사 생략·심한 오타 입력에 대해
     /// 입력의 지역·도로명·지번·건물명·번호 단서를 점수화해 상위 `limit`개 추천 후보를 돌려준다.
     ///

@@ -3516,3 +3516,69 @@ fn tier2_suggest_rescues_swapped_omitted_suffix_and_heavy_typos() {
         assert!(db.suggest(noise, 5).is_empty(), "{noise}");
     }
 }
+
+#[test]
+fn english_road_address_official_codes_and_autocomplete_work() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119908000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+119908000002|별빛로12번길|Byeolbit-ro 12beon-gil|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100770006000001|119908000001|01|0|209|0|09981||||0
+1199080100100770007000001|119908000001|01|0|20|0|09981||||0
+1199080100100770008000001|119908000002|01|0|54|7|09981||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100770006000001|1|1199080100|가상특별시|가상구|새빛동||0|77|6|1
+1199080100100770007000001|1|1199080100|가상특별시|가상구|새빛동||0|77|7|1
+1199080100100770008000001|1|1199080100|가상특별시|가상구|새빛동||0|77|8|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "1199080100100770006000001|1199080100|새빛동||09981||가상정부청사|가상정부청사|0\n",
+        "extra.txt",
+    )
+    .unwrap();
+
+    let res = db.search("가상구 별빛대로 209");
+    let entry = res.best().unwrap();
+    assert_eq!(entry.road_code(), "119908000001");
+    assert_eq!(entry.emd_seq(), "01");
+    assert_eq!(entry.legal_dong_code(), "1199080100");
+    assert_eq!(entry.pnu(), "1199080100100770006");
+    assert_eq!(
+        entry.english_road_address(),
+        "209, Byeolbit-daero, Gasang-gu, Gasang"
+    );
+
+    // 자동완성: 부분 도로명, 도로명+번호 접두, 부분 건물명, 마스킹 차단
+    let ac_road = db.autocomplete("가상구 별빛", 5);
+    assert!(!ac_road.is_empty(), "{ac_road:?}");
+    assert!(ac_road.iter().any(|e| e.road_name() == "별빛대로"));
+
+    let ac_num = db.autocomplete("가상구 별빛대로 20", 5);
+    assert!(ac_num.iter().any(|e| e.main_no() == 20));
+    assert!(ac_num.iter().any(|e| e.main_no() == 209));
+
+    let ac_bldg = db.autocomplete("가상구 가상정부", 5);
+    assert_eq!(ac_bldg.len(), 1);
+    assert_eq!(ac_bldg[0].mgmt_no(), "1199080100100770006000001");
+
+    // 마지막 토큰이 시군구 약칭(`가상`)과 겹쳐도 도로명·건물명 접두어로 자동완성한다.
+    let ac_overlap = db.autocomplete("가상구 가상", 5);
+    assert!(!ac_overlap.is_empty(), "{ac_overlap:?}");
+
+    assert!(db.autocomplete("가상구 별빛대로 ***", 5).is_empty());
+}

@@ -4,6 +4,7 @@
 //! 주소 파싱·매칭은 모두 `kaddr-core`에 위임하고, 이 모듈은 정적 HTML 서빙과
 //! JSON 직렬화, UTF-8/CP949 일괄 파일 디코딩·열 추출만 담당한다.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
@@ -12,9 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use kaddr_core::format::building_number;
 use kaddr_core::parse::decode;
 use kaddr_core::{AddressDb, MatchResult, Stats, Status, Suggestion};
 
+use crate::excel;
 use crate::{write_json_opt_str, write_json_str};
 
 const INDEX_HTML: &str = include_str!("ui_assets/index.html");
@@ -150,6 +153,7 @@ struct Response {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
+    filename: Option<&'static str>,
     body: Vec<u8>,
 }
 
@@ -159,6 +163,7 @@ impl Response {
             status: 200,
             reason: "OK",
             content_type: "text/html; charset=utf-8",
+            filename: None,
             body: body.to_vec(),
         }
     }
@@ -168,6 +173,17 @@ impl Response {
             status,
             reason,
             content_type: "application/json; charset=utf-8",
+            filename: None,
+            body,
+        }
+    }
+
+    fn xlsx(filename: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename: Some(filename),
             body,
         }
     }
@@ -350,12 +366,19 @@ fn read_request(
 fn write_response(stream: &mut TcpStream, resp: &Response) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
         resp.body.len()
     )?;
+    if let Some(filename) = resp.filename {
+        write!(
+            stream,
+            "Content-Disposition: attachment; filename=\"{filename}\"\r\n"
+        )?;
+    }
+    stream.write_all(b"Connection: close\r\n\r\n")?;
     stream.write_all(&resp.body)?;
     stream.flush()
 }
@@ -372,6 +395,14 @@ fn dispatch(req: &Request, state: &AppState) -> Response {
             let text = decode(&req.body);
             let q = extract_search_query(text.trim());
             api_search(&q, state)
+        }
+        ("GET", "/api/autocomplete") => {
+            let q = query_param(&req.query, "q").unwrap_or_default();
+            let limit = query_param(&req.query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 20))
+                .unwrap_or(8);
+            api_autocomplete(&q, limit, state)
         }
         ("GET", "/api/suggest") => {
             let q = query_param(&req.query, "q").unwrap_or_default();
@@ -392,9 +423,13 @@ fn dispatch(req: &Request, state: &AppState) -> Response {
         }
         ("POST", "/api/decode") => api_decode(&req.body, &req.query),
         ("POST", "/api/batch") => api_batch(&req.body, &req.query, state),
-        (_, "/api/info" | "/api/search" | "/api/suggest" | "/api/decode" | "/api/batch" | "/") => {
-            Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다")
-        }
+        ("POST", "/api/export/xlsx") => api_export_xlsx(&req.body, &req.query),
+        ("GET", "/api/sample/xlsx") => api_sample_xlsx(),
+        (
+            _,
+            "/api/info" | "/api/search" | "/api/autocomplete" | "/api/suggest" | "/api/decode"
+            | "/api/batch" | "/api/export/xlsx" | "/api/sample/xlsx" | "/",
+        ) => Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다"),
         _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
     }
 }
@@ -432,7 +467,61 @@ fn api_search(raw: &str, state: &AppState) -> Response {
     let elapsed_us = started.elapsed().as_micros();
 
     let mut out = Vec::with_capacity(1024);
-    let _ = write_rich_result_json(&mut out, query, &result, &suggestions, Some(elapsed_us));
+    let _ = write_rich_result_json(
+        &mut out,
+        query,
+        &result,
+        &suggestions,
+        Some(elapsed_us),
+        None,
+    );
+    Response::json(200, "OK", out)
+}
+
+fn api_autocomplete(raw: &str, limit: usize, state: &AppState) -> Response {
+    let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let started = Instant::now();
+    let items = state.db.autocomplete(query, limit);
+    let elapsed_us = started.elapsed().as_micros();
+
+    let mut out = Vec::with_capacity(1024);
+    let _ = out.write_all(b"{\"query\":");
+    let _ = write_json_str(&mut out, query);
+    let _ = write!(out, ",\"elapsed_us\":{elapsed_us},\"items\":[");
+    for (i, entry) in items.iter().enumerate() {
+        if i > 0 {
+            let _ = out.write_all(b",");
+        }
+        let road = entry.road_address();
+        let jibun = entry.jibun_address();
+        let eng = entry.english_road_address();
+        let mgmt = entry.mgmt_no();
+        let bldg = if !entry.building_name().is_empty() {
+            entry.building_name()
+        } else {
+            entry.building_name_registry()
+        };
+        let _ = out.write_all(b"{\"road_address\":");
+        let _ = write_json_str(&mut out, &road);
+        let _ = out.write_all(b",\"jibun_address\":");
+        let _ = write_json_opt_str(&mut out, jibun.as_deref());
+        let _ = out.write_all(b",\"english_address\":");
+        let _ = write_json_str(&mut out, &eng);
+        let _ = out.write_all(b",\"postal_code\":");
+        let _ = write_json_str(&mut out, entry.postal_code());
+        let _ = out.write_all(b",\"building_name\":");
+        let _ = write_json_str(&mut out, bldg);
+        let _ = out.write_all(b",\"mgmt_no\":");
+        let _ = write_json_str(&mut out, &mgmt);
+        let _ = out.write_all(b",\"sido\":");
+        let _ = write_json_str(&mut out, entry.sido());
+        let _ = out.write_all(b",\"sigungu\":");
+        let _ = write_json_str(&mut out, entry.sigungu());
+        let _ = out.write_all(b",\"road_name\":");
+        let _ = write_json_str(&mut out, entry.road_name());
+        let _ = out.write_all(b"}");
+    }
+    let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
 }
 
@@ -476,42 +565,85 @@ impl DelimMode {
     }
 }
 
-/// 업로드된 바이트를 UTF-8/CP949로 자동 디코딩하고, 미리보기(최대 8행)와 열 목록을 돌려준다.
+/// 업로드된 바이트를 엑셀(`.xlsx`) 또는 UTF-8/CP949 텍스트로 자동 디코딩하고, 미리보기(최대 8행)와 열 목록을 돌려준다.
 fn api_decode(body: &[u8], query: &str) -> Response {
-    let encoding = detect_encoding(body);
-    let text = decode(body);
-    let requested_mode = query_param(query, "mode");
-    let mode = match requested_mode.as_deref() {
-        Some("lines" | "tsv" | "csv") => DelimMode::from_param(requested_mode.as_deref()),
-        _ => guess_delim_mode(&text),
-    };
+    if excel::is_legacy_xls_bytes(body) {
+        return Response::error(
+            400,
+            "Bad Request",
+            "구버전 엑셀(.xls) 파일입니다. 엑셀에서 .xlsx 형식으로 다시 저장한 뒤 올려 주세요",
+        );
+    }
 
-    let mut total_rows = 0usize;
-    let mut preview: Vec<Vec<String>> = Vec::new();
-    let mut max_cols = 0usize;
+    let mut sheets: Vec<String> = Vec::new();
+    let mut active_sheet = String::new();
+    let encoding: &'static str;
+    let mode_str: &'static str;
+    let total_rows: usize;
+    let max_cols: usize;
+    let preview: Vec<Vec<String>>;
 
-    visit_table_rows(&text, mode, |row_cells| {
-        if row_cells.iter().all(|c| c.trim().is_empty()) {
-            return true;
-        }
-        total_rows += 1;
-        if row_cells.len() > max_cols {
-            max_cols = row_cells.len();
-        }
-        if preview.len() < 8 {
-            preview.push(row_cells.iter().map(|s| (*s).to_owned()).collect());
-        }
-        true
-    });
+    if excel::is_xlsx_bytes(body) {
+        let req_sheet = query_param(query, "sheet");
+        let table = match excel::read_xlsx_rows(body, req_sheet.as_deref(), 8) {
+            Ok(t) => t,
+            Err(msg) => return Response::error(400, "Bad Request", &msg),
+        };
+        encoding = "Excel (.xlsx)";
+        mode_str = "xlsx";
+        sheets = table.sheet_names;
+        active_sheet = table.active_sheet;
+        total_rows = table.total_non_empty_rows;
+        max_cols = table.max_cols;
+        preview = table.rows;
+    } else {
+        encoding = detect_encoding(body);
+        let text = decode(body);
+        let requested_mode = query_param(query, "mode");
+        let mode = match requested_mode.as_deref() {
+            Some("lines" | "tsv" | "csv") => DelimMode::from_param(requested_mode.as_deref()),
+            _ => guess_delim_mode(&text),
+        };
+        mode_str = mode.as_str();
+
+        let mut tr = 0usize;
+        let mut mc = 0usize;
+        let mut pv: Vec<Vec<String>> = Vec::new();
+        visit_table_rows(&text, mode, |row_cells| {
+            if row_cells.iter().all(|c| c.trim().is_empty()) {
+                return true;
+            }
+            tr += 1;
+            if row_cells.len() > mc {
+                mc = row_cells.len();
+            }
+            if pv.len() < 8 {
+                pv.push(row_cells.iter().map(|s| (*s).to_owned()).collect());
+            }
+            true
+        });
+        total_rows = tr;
+        max_cols = mc;
+        preview = pv;
+    }
 
     let mut out = Vec::with_capacity(1024);
     let _ = out.write_all(b"{\"encoding\":");
     let _ = write_json_str(&mut out, encoding);
     let _ = out.write_all(b",\"mode\":");
-    let _ = write_json_str(&mut out, mode.as_str());
+    let _ = write_json_str(&mut out, mode_str);
+    let _ = out.write_all(b",\"active_sheet\":");
+    let _ = write_json_str(&mut out, &active_sheet);
+    let _ = out.write_all(b",\"sheets\":[");
+    for (si, s) in sheets.iter().enumerate() {
+        if si > 0 {
+            let _ = out.write_all(b",");
+        }
+        let _ = write_json_str(&mut out, s);
+    }
     let _ = write!(
         out,
-        ",\"total_rows\":{total_rows},\"columns\":{max_cols},\"preview\":["
+        "],\"total_rows\":{total_rows},\"columns\":{max_cols},\"preview\":["
     );
     for (ri, row) in preview.iter().enumerate() {
         if ri > 0 {
@@ -531,9 +663,14 @@ fn api_decode(body: &[u8], query: &str) -> Response {
 }
 
 fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
-    let encoding = detect_encoding(body);
-    let text = decode(body);
-    let mode = DelimMode::from_param(query_param(query, "mode").as_deref());
+    if excel::is_legacy_xls_bytes(body) {
+        return Response::error(
+            400,
+            "Bad Request",
+            "구버전 엑셀(.xls) 파일입니다. 엑셀에서 .xlsx 형식으로 다시 저장한 뒤 올려 주세요",
+        );
+    }
+
     let col = query_param(query, "col")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
@@ -547,25 +684,46 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         .map(|v| v.clamp(0.0, 1.0))
         .unwrap_or(0.99);
 
+    let is_xlsx = excel::is_xlsx_bytes(body);
+    let excel_table = if is_xlsx {
+        let req_sheet = query_param(query, "sheet");
+        match excel::read_xlsx_rows(body, req_sheet.as_deref(), MAX_BATCH_ROWS + 2) {
+            Ok(t) => Some(t),
+            Err(msg) => return Response::error(400, "Bad Request", &msg),
+        }
+    } else {
+        None
+    };
+
+    let encoding = if is_xlsx {
+        "Excel (.xlsx)"
+    } else {
+        detect_encoding(body)
+    };
+
     let started = Instant::now();
-    let mut out = Vec::with_capacity(body.len().min(512 * 1024) + 256);
+    let mut out = Vec::with_capacity(body.len().min(512 * 1024) + 512);
     let _ = out.write_all(b"{\"encoding\":");
     let _ = write_json_str(&mut out, encoding);
     let _ = out.write_all(b",\"rows\":[");
+
     let mut total = 0usize;
     let mut confirmed = 0usize;
     let mut auto_approved = 0usize;
     let mut ambiguous = 0usize;
     let mut not_found = 0usize;
-    let mut truncated = false;
+    let mut truncated = excel_table.as_ref().is_some_and(|t| t.truncated);
     let mut skipped_header = false;
+    let mut orig_headers: Vec<String> = Vec::new();
+    let mut dup_counts: HashMap<String, usize> = HashMap::new();
 
-    visit_table_rows(&text, mode, |cells| {
+    let mut process_row = |cells: &[&str]| -> bool {
         if cells.iter().all(|c| c.trim().is_empty()) {
             return true;
         }
         if has_header && !skipped_header {
             skipped_header = true;
+            orig_headers = cells.iter().map(|s| s.trim().to_owned()).collect();
             return true;
         }
         if total >= MAX_BATCH_ROWS {
@@ -587,6 +745,10 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                 if result.confidence.is_some_and(|p| p >= threshold) {
                     auto_approved += 1;
                 }
+                if let Some(best) = result.best() {
+                    let key = make_dup_key(&best.mgmt_no(), &result.detail.text());
+                    *dup_counts.entry(key).or_insert(0) += 1;
+                }
             }
             Status::Ambiguous => ambiguous += 1,
             Status::NotFound => not_found += 1,
@@ -595,17 +757,108 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         if total > 0 {
             let _ = out.write_all(b",");
         }
-        let _ = write_rich_result_json(&mut out, input, &result, &[], None);
+        let _ = write_rich_result_json(&mut out, input, &result, &[], None, Some(cells));
         total += 1;
         true
-    });
+    };
+
+    if let Some(table) = excel_table {
+        for row in &table.rows {
+            let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+            if !process_row(&refs) {
+                break;
+            }
+        }
+    } else {
+        let text = decode(body);
+        let mode = DelimMode::from_param(query_param(query, "mode").as_deref());
+        visit_table_rows(&text, mode, process_row);
+    }
+
+    let mut dup_groups = 0usize;
+    let mut dup_rows = 0usize;
+    let mut dup_pairs: Vec<(&str, usize)> = dup_counts
+        .iter()
+        .filter(|&(_, &c)| c >= 2)
+        .map(|(k, &c)| {
+            dup_groups += 1;
+            dup_rows += c;
+            (k.as_str(), c)
+        })
+        .collect();
+    dup_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let _ = write!(
         out,
-        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"truncated\":{truncated}}}"
+        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"truncated\":{truncated},\"orig_headers\":["
     );
+    for (i, h) in orig_headers.iter().enumerate() {
+        if i > 0 {
+            let _ = out.write_all(b",");
+        }
+        let _ = write_json_str(&mut out, h);
+    }
+    let _ = out.write_all(b"],\"duplicate_keys\":{");
+    for (i, &(k, c)) in dup_pairs.iter().enumerate() {
+        if i > 0 {
+            let _ = out.write_all(b",");
+        }
+        let _ = write_json_str(&mut out, k);
+        let _ = write!(out, ":{c}");
+    }
+    let _ = out.write_all(b"}}");
     Response::json(200, "OK", out)
+}
+
+/// TSV 본문(1행 헤더, 2행~ 데이터)을 받아 서식이 적용된 `.xlsx` 파일로 내려준다.
+fn api_export_xlsx(body: &[u8], query: &str) -> Response {
+    let text = decode(body);
+    let mut lines = text.lines();
+    let Some(header_line) = lines.next() else {
+        return Response::error(400, "Bad Request", "내보낼 데이터가 비어 있습니다");
+    };
+    let headers: Vec<String> = header_line
+        .trim_end_matches('\r')
+        .trim_start_matches('\u{feff}')
+        .split('\t')
+        .map(str::to_owned)
+        .collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        rows.push(trimmed.split('\t').map(str::to_owned).collect());
+    }
+    let sheet = query_param(query, "sheet").unwrap_or_else(|| "정제결과".to_owned());
+    match excel::write_xlsx_bytes(&sheet, &headers, &rows) {
+        Ok(bytes) => Response::xlsx("kaddr-result.xlsx", bytes),
+        Err(msg) => Response::error(500, "Internal Server Error", &msg),
+    }
+}
+
+fn api_sample_xlsx() -> Response {
+    match excel::sample_xlsx_bytes() {
+        Ok(bytes) => Response::xlsx("kaddr-sample.xlsx", bytes),
+        Err(msg) => Response::error(500, "Internal Server Error", &msg),
+    }
+}
+
+/// 같은 건물·같은 상세 동/층/호를 가리키는 중복 그룹 비교 키.
+fn make_dup_key(mgmt_no: &str, detail: &str) -> String {
+    let mut out = String::with_capacity(mgmt_no.len() + 1 + detail.len());
+    out.push_str(mgmt_no);
+    out.push('|');
+    for c in detail.chars() {
+        if !c.is_whitespace() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
 }
 
 fn status_key(status: Status) -> &'static str {
@@ -622,14 +875,30 @@ fn write_rich_result_json(
     result: &MatchResult<'_>,
     suggestions: &[Suggestion<'_>],
     elapsed_us: Option<u128>,
+    orig_cells: Option<&[&str]>,
 ) -> io::Result<()> {
     let confirmed = (result.status == Status::Confirmed)
         .then(|| result.best())
         .flatten();
     let detail = result.detail.text();
     let normalized = confirmed.map(|e| e.road_address_with_detail(&detail));
+    let english = confirmed.map(|e| e.english_road_address());
     let jibun = confirmed.and_then(|e| e.jibun_address());
     let postal = confirmed.map(|e| e.postal_code());
+    let mgmt = confirmed.map(|e| e.mgmt_no());
+    let road_code = confirmed.map(|e| e.road_code());
+    let emd_seq = confirmed.map(|e| e.emd_seq());
+    let legal_dong_code = confirmed.map(|e| e.legal_dong_code());
+    let pnu = confirmed.map(|e| e.pnu());
+    let bldg_confirmed = confirmed.map(|e| {
+        if !e.building_name().is_empty() {
+            e.building_name()
+        } else {
+            e.building_name_registry()
+        }
+    });
+    let admin_dong = confirmed.map(|e| e.admin_dong_name());
+    let dup_key = mgmt.as_deref().map(|m| make_dup_key(m, &detail));
 
     out.write_all(b"{\"input\":")?;
     write_json_str(out, input)?;
@@ -648,10 +917,28 @@ fn write_rich_result_json(
     }
     out.write_all(b",\"normalized\":")?;
     write_json_opt_str(out, normalized.as_deref())?;
+    out.write_all(b",\"english_address\":")?;
+    write_json_opt_str(out, english.as_deref().filter(|s| !s.is_empty()))?;
     out.write_all(b",\"jibun\":")?;
     write_json_opt_str(out, jibun.as_deref())?;
     out.write_all(b",\"postal_code\":")?;
     write_json_opt_str(out, postal)?;
+    out.write_all(b",\"mgmt_no\":")?;
+    write_json_opt_str(out, mgmt.as_deref())?;
+    out.write_all(b",\"road_code\":")?;
+    write_json_opt_str(out, road_code.as_deref())?;
+    out.write_all(b",\"emd_seq\":")?;
+    write_json_opt_str(out, emd_seq.as_deref())?;
+    out.write_all(b",\"legal_dong_code\":")?;
+    write_json_opt_str(out, legal_dong_code.as_deref().filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"pnu\":")?;
+    write_json_opt_str(out, pnu.as_deref().filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"building_name\":")?;
+    write_json_opt_str(out, bldg_confirmed.filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"admin_dong\":")?;
+    write_json_opt_str(out, admin_dong.filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"dup_key\":")?;
+    write_json_opt_str(out, dup_key.as_deref())?;
     out.write_all(b",\"detail\":")?;
     write_json_str(out, &detail)?;
     write!(out, ",\"total\":{}", result.total)?;
@@ -659,6 +946,16 @@ fn write_rich_result_json(
     write_json_opt_str(out, result.reason.as_deref())?;
     if let Some(us) = elapsed_us {
         write!(out, ",\"elapsed_us\":{us}")?;
+    }
+    if let Some(cells) = orig_cells {
+        out.write_all(b",\"orig\":[")?;
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            write_json_str(out, cell.trim())?;
+        }
+        out.write_all(b"]")?;
     }
     out.write_all(b",\"explanation\":[")?;
     for (i, line) in result.explanation.iter().enumerate() {
@@ -673,8 +970,14 @@ fn write_rich_result_json(
             out.write_all(b",")?;
         }
         let road = entry.road_address_with_detail(&detail);
+        let eng = entry.english_road_address();
         let j = entry.jibun_address();
         let mgmt = entry.mgmt_no();
+        let rc = entry.road_code();
+        let seq = entry.emd_seq();
+        let ldc = entry.legal_dong_code();
+        let pnu_str = entry.pnu();
+        let bno = building_number(entry.main_no(), entry.sub_no());
         let bldg = if !entry.building_name().is_empty() {
             entry.building_name()
         } else {
@@ -682,23 +985,52 @@ fn write_rich_result_json(
         };
         out.write_all(b"{\"road_address\":")?;
         write_json_str(out, &road)?;
+        out.write_all(b",\"english_address\":")?;
+        write_json_str(out, &eng)?;
         out.write_all(b",\"jibun_address\":")?;
         write_json_opt_str(out, j.as_deref())?;
         out.write_all(b",\"postal_code\":")?;
         write_json_str(out, entry.postal_code())?;
         out.write_all(b",\"mgmt_no\":")?;
         write_json_str(out, &mgmt)?;
+        out.write_all(b",\"road_code\":")?;
+        write_json_str(out, &rc)?;
+        out.write_all(b",\"emd_seq\":")?;
+        write_json_str(out, &seq)?;
+        out.write_all(b",\"legal_dong_code\":")?;
+        write_json_str(out, &ldc)?;
+        out.write_all(b",\"pnu\":")?;
+        write_json_str(out, &pnu_str)?;
         out.write_all(b",\"sido\":")?;
         write_json_str(out, entry.sido())?;
         out.write_all(b",\"sigungu\":")?;
         write_json_str(out, entry.sigungu())?;
         out.write_all(b",\"emd_name\":")?;
         write_json_str(out, entry.emd_name())?;
+        out.write_all(b",\"road_name\":")?;
+        write_json_str(out, entry.road_name())?;
+        out.write_all(b",\"building_no\":")?;
+        write_json_str(out, &bno)?;
+        out.write_all(b",\"level\":")?;
+        write_json_str(out, entry.level().label())?;
         out.write_all(b",\"admin_dong\":")?;
         write_json_str(out, entry.admin_dong_name())?;
         out.write_all(b",\"building_name\":")?;
         write_json_str(out, bldg)?;
-        write!(out, ",\"is_apartment\":{}}}", entry.is_apartment())?;
+        out.write_all(b",\"building_name_registry\":")?;
+        write_json_str(out, entry.building_name_registry())?;
+        write!(
+            out,
+            ",\"is_apartment\":{},\"jibuns\":[",
+            entry.is_apartment()
+        )?;
+        for (ji, jb) in entry.jibuns().take(8).enumerate() {
+            if ji > 0 {
+                out.write_all(b",")?;
+            }
+            write_json_str(out, &jb.address())?;
+        }
+        out.write_all(b"]}")?;
     }
     out.write_all(b"],\"suggestions\":[")?;
     write_suggestions_json(out, suggestions)?;
@@ -711,8 +1043,12 @@ fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) 
             out.write_all(b",")?;
         }
         let road = sug.entry.road_address();
+        let eng = sug.entry.english_road_address();
         let j = sug.entry.jibun_address();
         let mgmt = sug.entry.mgmt_no();
+        let rc = sug.entry.road_code();
+        let ldc = sug.entry.legal_dong_code();
+        let pnu_str = sug.entry.pnu();
         let bldg = if !sug.entry.building_name().is_empty() {
             sug.entry.building_name()
         } else {
@@ -720,12 +1056,22 @@ fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) 
         };
         out.write_all(b"{\"road_address\":")?;
         write_json_str(out, &road)?;
+        out.write_all(b",\"english_address\":")?;
+        write_json_str(out, &eng)?;
         out.write_all(b",\"jibun_address\":")?;
         write_json_opt_str(out, j.as_deref())?;
         out.write_all(b",\"postal_code\":")?;
         write_json_str(out, sug.entry.postal_code())?;
         out.write_all(b",\"mgmt_no\":")?;
         write_json_str(out, &mgmt)?;
+        out.write_all(b",\"road_code\":")?;
+        write_json_str(out, &rc)?;
+        out.write_all(b",\"legal_dong_code\":")?;
+        write_json_str(out, &ldc)?;
+        out.write_all(b",\"pnu\":")?;
+        write_json_str(out, &pnu_str)?;
+        out.write_all(b",\"admin_dong\":")?;
+        write_json_str(out, sug.entry.admin_dong_name())?;
         out.write_all(b",\"building_name\":")?;
         write_json_str(out, bldg)?;
         write!(out, ",\"score\":{:.4},\"reasons\":[", sug.score)?;
@@ -1252,5 +1598,105 @@ mod tests {
         // 특정 주소 바인딩: 그 주소와 루프백만 허용한다.
         assert!(is_allowed_host("192.168.0.10:7878", "192.168.0.10"));
         assert!(!is_allowed_host("192.168.0.11:7878", "192.168.0.10"));
+    }
+
+    #[test]
+    fn autocomplete_excel_decode_batch_duplicates_and_xlsx_export_work() {
+        let state = sample_state();
+
+        // 1. 실시간 자동완성 API
+        let ac = dispatch(
+            &Request {
+                method: "GET".to_owned(),
+                path: "/api/autocomplete".to_owned(),
+                query: "q=%EA%B0%80%EB%82%98&limit=5".to_owned(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(ac.status, 200);
+        let ac_str = String::from_utf8(ac.body).unwrap();
+        assert!(ac_str.contains("가나다로"), "{ac_str}");
+
+        // 2. 엑셀(.xlsx) 업로드 디코딩 + 일괄 정제(원본 열 보존 + 중복 주소 묶기)
+        let headers = vec!["주문번호".to_owned(), "주소".to_owned()];
+        let rows = vec![
+            vec![
+                "ORD-1".to_owned(),
+                "서울특별시 가상구 가나다로 15-3, 3층".to_owned(),
+            ],
+            vec!["ORD-2".to_owned(), "서울 가상구 가상동 130 3층".to_owned()],
+            vec!["ORD-3".to_owned(), "세종특별자치시 하늘대로 50".to_owned()],
+        ];
+        let xlsx_bytes = excel::write_xlsx_bytes("주문목록", &headers, &rows).unwrap();
+
+        let dec = dispatch(
+            &Request {
+                method: "POST".to_owned(),
+                path: "/api/decode".to_owned(),
+                query: String::new(),
+                body: xlsx_bytes.clone(),
+            },
+            &state,
+        );
+        assert_eq!(dec.status, 200);
+        let dec_str = String::from_utf8(dec.body).unwrap();
+        assert!(dec_str.contains("\"mode\":\"xlsx\""), "{dec_str}");
+        assert!(
+            dec_str.contains("\"active_sheet\":\"주문목록\""),
+            "{dec_str}"
+        );
+
+        let batch = dispatch(
+            &Request {
+                method: "POST".to_owned(),
+                path: "/api/batch".to_owned(),
+                query: "col=1&header=1&threshold=0.95".to_owned(),
+                body: xlsx_bytes,
+            },
+            &state,
+        );
+        assert_eq!(batch.status, 200);
+        let b_str = String::from_utf8(batch.body).unwrap();
+        assert!(b_str.contains("\"total\":3"), "{b_str}");
+        assert!(b_str.contains("\"confirmed\":3"), "{b_str}");
+        assert!(b_str.contains("\"duplicate_groups\":1"), "{b_str}");
+        assert!(b_str.contains("\"duplicate_rows\":2"), "{b_str}");
+        assert!(
+            b_str.contains("\"orig_headers\":[\"주문번호\",\"주소\"]"),
+            "{b_str}"
+        );
+        assert!(b_str.contains("\"orig\":[\"ORD-1\""), "{b_str}");
+
+        // 3. 엑셀(.xlsx) 내보내기 왕복
+        let tsv = "주문번호\t도로명주소\nORD-1\t서울특별시 가상구 가나다로 15-3, 3층 (가상동, 가상파크)\n";
+        let exp = dispatch(
+            &Request {
+                method: "POST".to_owned(),
+                path: "/api/export/xlsx".to_owned(),
+                query: "sheet=결과".to_owned(),
+                body: tsv.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(exp.status, 200);
+        assert!(excel::is_xlsx_bytes(&exp.body));
+        let parsed = excel::read_xlsx_rows(&exp.body, None, 10).unwrap();
+        assert_eq!(parsed.active_sheet, "결과");
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[1][0], "ORD-1");
+
+        // 4. 예제 엑셀(.xlsx) 다운로드
+        let sample = dispatch(
+            &Request {
+                method: "GET".to_owned(),
+                path: "/api/sample/xlsx".to_owned(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(sample.status, 200);
+        assert!(excel::is_xlsx_bytes(&sample.body));
     }
 }

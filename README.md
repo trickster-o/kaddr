@@ -88,7 +88,7 @@ $ kaddr search data/kaddr.idx --input 주소목록.txt --output 결과.tsv --for
 $ kaddr ui data/kaddr.idx
 ```
 
-`kaddr ui`는 로컬 브라우저에서 단건 조회·2층 유연 추천·CSV/TSV 일괄 정제(UTF-8/CP949 자동 판별)·`모호` 후보 수동 확정 및 미매칭 추천 채택·TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/suggest`, `/api/decode`, `/api/batch`)를 외부 네트워크 연결 없이 띄웁니다.
+`kaddr ui`는 로컬 브라우저에서 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 유지·출력 열 선택·중복 주소 자동 묶기·UTF-8/CP949 자동 판별)·`모호` 후보 수동 확정 및 미매칭 추천 채택·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`)를 외부 네트워크 연결 없이 띄웁니다.
 
 `--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`kaddr search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
 
@@ -117,8 +117,9 @@ $ kaddr ui data/kaddr.idx
   - 주소DB에 없는 도로명·지역·지번 오타 교정 — 한 자모·`번길`/`길` 혼동·가지도로 `번길`/`길` 생략(`세종대로 23 5`), 한 글자 빠짐·겹침, 한 글자 자모 둘, 시군구 범위 정준 자모 열 거리 1–2(받침 밀림·두 음절 분산·미완성 자모·음절 자리 바꿈·끝 글자 생략)와 지번 동·리 및 시군구·시도 오타를 가까운 차이 우선으로 교정
   - 처리 코드 13종 — 어떻게 찾았는지(`road`, `jibun`, `building_name`, `corrected_road`), 모호하면 지역이 겹치는지 한 지역 안에 여럿인지(`multiple_regions`, `multiple_buildings`), 없으면 무엇이 빠졌는지(`not_in_region`, `no_such_number`, `missing_number`, `region_only`, `not_address` 등) → [코드 목록](docs/design.md#9-처리-코드)
   - 신뢰도 점수(`confidence`, 0~1) — 음식점·통신판매업·상가정보 다중 도메인 Dev로 보정한 1순위 정답 확률 추정치(`확정`·`모호`에 제공, `모호` 상한 `0.85`, `없음`은 `None`) → [신뢰도 설계](docs/design.md#15-신뢰도-점수)
-- **2층 점수 기반 유연 추천 (`kaddr search --suggest`, `AddressDb::suggest`)**
-  - 1층 엄격 조회 결과를 바꾸지 않고, 어순 뒤바뀜·도로명 접미사 생략·심한 오타·번호 누락 입력에 대해 참고용 상위 후보와 적합도 점수·근거를 제안 → [2층 추천 설계](docs/design.md#17-2층-점수-기반-유연-추천-addressdbsuggest)
+  - **영문 도로명주소 및 정부 코드**: `209, Sejong-daero, Jongno-gu, Seoul` 공식 영문 도로명주소와 건물관리번호(25자리)·도로명코드(12자리)·법정동코드(10자리)·지번 PNU(19자리) 조회 지원
+  - **2층 점수 기반 유연 추천 및 실시간 자동완성 (`kaddr search --suggest`, `AddressDb::suggest`, `AddressDb::autocomplete`)**
+    - 1층 엄격 조회 결과를 바꾸지 않고, 어순 뒤바뀜·도로명 접미사 생략·심한 오타·번호 누락 입력에 대해 참고용 상위 후보와 적합도 점수·근거를 제안 → [2층 추천 설계](docs/design.md#17-2층-점수-기반-유연-추천-addressdbsuggest)
 
 ## 성능 및 정확도
 
@@ -147,9 +148,9 @@ $ kaddr ui data/kaddr.idx
 
 ## 향후 계획
 
-- 로컬 사용자 사전(수동 확정·추천 채택 이력 및 사내 별칭 재사용), 원본 열 유지·엑셀(`.xlsx`) 일괄 정제
+- 로컬 사용자 사전(수동 확정·추천 채택 이력 및 사내 별칭 재사용), 변경이력 보강
+- 선택적 내비게이션용 DB 오버레이(오프라인 위경도 지오코딩·복합건물 동 검증·옆 단지 역추적) 및 월 변동분 증분 반영(`kaddr update`)
 - Python(PyO3)·WASM 언어 바인딩 및 사내 서버용 Docker 이미지
-- 일/월 변동분 증분 반영(`kaddr update`), 영문 도로명주소 정규화 및 `kaddr-core` 공개 API 안정화
 
 ## 개발 및 검증
 

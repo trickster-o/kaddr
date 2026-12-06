@@ -17,6 +17,7 @@ encoding_rs = "0.8"
 thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 tempfile = "3"
 
 [workspace.lints.rust]

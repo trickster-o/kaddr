@@ -1065,7 +1065,266 @@
     transform: translateY(0);
   }
 
+  /* ── Autocomplete Dropdown ── */
+  .search-wrap {
+    position: relative;
+    z-index: 30;
+  }
+  .ac-dropdown {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 0;
+    right: 0;
+    display: none;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px;
+    border-radius: 18px;
+    background: var(--glass-card-strong);
+    backdrop-filter: blur(26px) saturate(190%);
+    -webkit-backdrop-filter: blur(26px) saturate(190%);
+    border: 1px solid var(--glass-border-outer);
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18), inset 0 1px 0 var(--glass-highlight);
+    max-height: 390px;
+    overflow-y: auto;
+  }
+  .ac-dropdown.open {
+    display: flex;
+  }
+  .ac-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 10px 6px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--divider);
+    margin-bottom: 2px;
+  }
+  .ac-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    cursor: pointer;
+    transition: background 120ms ease;
+    border: 1px solid transparent;
+  }
+  .ac-item:hover, .ac-item.active {
+    background: rgba(37, 99, 235, 0.10);
+    border-color: rgba(37, 99, 235, 0.24);
+  }
+  .ac-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    background: var(--pill-bg);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .ac-main {
+    flex: 1;
+    min-width: 0;
+  }
+  .ac-road {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.4;
+  }
+  .ac-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .ac-tag {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 6px;
+  }
+  .ac-tag.road { background: rgba(37, 99, 235, 0.14); color: var(--accent); }
+  .ac-tag.jibun { background: rgba(245, 158, 11, 0.16); color: #b45309; }
+  [data-theme="dark"] .ac-tag.jibun { color: #fbbf24; }
+  .ac-hl {
+    background: rgba(249, 115, 22, 0.18);
+    color: #ea580c;
+    border-radius: 4px;
+    padding: 0 2px;
+    font-weight: 800;
+  }
+  [data-theme="dark"] .ac-hl {
+    background: rgba(251, 146, 60, 0.24);
+    color: #fdba74;
+  }
+
+  /* ── English Address Bar & Structured Attribute Detail Table ── */
+  .eng-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+    padding: 10px 14px;
+    border-radius: 13px;
+    background: rgba(37, 99, 235, 0.06);
+    border: 1px solid rgba(37, 99, 235, 0.15);
+    font-size: 13.5px;
+    color: var(--text-secondary);
+  }
+  .eng-label {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    color: var(--accent);
+    background: rgba(37, 99, 235, 0.12);
+    padding: 2px 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .eng-text {
+    flex: 1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+  .detail-box {
+    margin-top: 14px;
+    border-radius: 15px;
+    border: 1px solid var(--divider);
+    background: rgba(255, 255, 255, 0.26);
+    overflow: hidden;
+  }
+  [data-theme="dark"] .detail-box {
+    background: rgba(15, 23, 42, 0.34);
+  }
+  .detail-box summary {
+    cursor: pointer;
+    padding: 11px 16px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-secondary);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    user-select: none;
+  }
+  .detail-box summary::-webkit-details-marker { display: none; }
+  .detail-box[open] summary { border-bottom: 1px solid var(--divider); }
+  .attr-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--divider);
+  }
+  .attr-cell {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    background: var(--glass-card);
+    min-width: 0;
+  }
+  .attr-cell.full { grid-column: 1 / -1; }
+  .attr-k {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .attr-v {
+    font-size: 12.8px;
+    font-weight: 600;
+    color: var(--text-primary);
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .attr-v.mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    cursor: pointer;
+  }
+  .attr-v.mono:hover { color: var(--accent); text-decoration: underline; }
+
+  /* ── Export Column Selector & Duplicate Pill ── */
+  .export-panel {
+    margin-bottom: 14px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    border: 1px solid var(--divider);
+    background: rgba(255, 255, 255, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  [data-theme="dark"] .export-panel {
+    background: rgba(15, 23, 42, 0.30);
+  }
+  .export-panel-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-secondary);
+  }
+  .col-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .col-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--divider);
+    background: var(--pill-bg);
+    color: var(--text-secondary);
+    user-select: none;
+    transition: all 140ms ease;
+  }
+  .col-chip.on {
+    background: rgba(37, 99, 235, 0.14);
+    border-color: rgba(37, 99, 235, 0.38);
+    color: var(--accent);
+  }
+  .col-chip input { display: none; }
+  .pill.dup {
+    background: rgba(139, 92, 246, 0.16);
+    color: #6d28d9;
+    border: 1px solid rgba(139, 92, 246, 0.32);
+    font-size: 11px;
+    padding: 2px 8px;
+  }
+  [data-theme="dark"] .pill.dup {
+    color: #c4b5fd;
+  }
+
   @media (max-width: 960px) {
+    .attr-grid { grid-template-columns: 1fr; }
     .viewport { padding: 12px; }
     .app-shell { grid-template-columns: 1fr; height: auto; }
     .main { overflow-y: visible; }
@@ -1175,26 +1434,31 @@
       <main class="main">
         <!-- TAB 1: SINGLE LOOKUP -->
         <section class="view active" id="view-single">
-          <form class="search-shell" id="searchForm" autocomplete="off">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-              <circle cx="11" cy="11" r="7" /><path d="M20 20L16.2 16.2" />
-            </svg>
-            <input
-              id="searchInput"
-              class="search-input"
-              type="text"
-              placeholder="도로명·지번·오타·상세주소를 입력하세요 (예: 서울 종로구 세종대러209, 3층)"
-              spellcheck="false"
-            />
-            <button type="submit" class="btn subtle-glass">검색</button>
-          </form>
+          <div class="search-wrap" id="searchWrap">
+            <form class="search-shell" id="searchForm" autocomplete="off">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <circle cx="11" cy="11" r="7" /><path d="M20 20L16.2 16.2" />
+              </svg>
+              <input
+                id="searchInput"
+                class="search-input"
+                type="text"
+                placeholder="도로명·지번·건물명·오타·상세주소를 입력하세요 (예: 서울 종로구 세종대러209, 3층)"
+                spellcheck="false"
+                aria-autocomplete="list"
+                aria-controls="acDropdown"
+              />
+              <button type="submit" class="btn subtle-glass">검색</button>
+            </form>
+            <div class="ac-dropdown" id="acDropdown" role="listbox" aria-label="실시간 주소 자동완성"></div>
+          </div>
 
           <div class="sample-chips" id="sampleChips">
             <span class="sample-label">빠른 예시</span>
           </div>
 
           <div class="glass-card sheen" id="heroResultCard">
-            <div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 신뢰도 점수를 계산합니다.</div>
+            <div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 영문 주소·정부 코드·신뢰도 점수를 계산합니다.</div>
           </div>
 
           <div class="glass-card" id="lowerPreviewCard">
@@ -1205,12 +1469,12 @@
               <span class="stat-pill" id="previewStat3">없음 · —</span>
               <div class="header-actions">
                 <button class="btn sm" id="previewDemoBtn" type="button">예시 배치 실행</button>
-                <button class="btn sm primary" id="previewExportBtn" type="button" disabled>TSV 내보내기</button>
+                <button class="btn sm primary" id="previewExportBtn" type="button" disabled>엑셀(.xlsx) 받기</button>
               </div>
             </div>
             <div class="table-wrap" id="previewTableWrap">
               <div class="empty-state">
-                <strong>일괄 정제</strong> 탭에서 CSV·TSV·TXT 파일을 올리거나 <strong>예시 배치 실행</strong>을 눌러 보세요.
+                <strong>일괄 정제</strong> 탭에서 엑셀(.xlsx)·CSV·TSV·TXT 파일을 올리거나 <strong>예시 배치 실행</strong>을 눌러 보세요.
               </div>
             </div>
           </div>
@@ -1220,9 +1484,10 @@
         <section class="view" id="view-batch">
           <div class="glass-card">
             <div class="card-header">
-              <span class="card-title">일괄 정제 (UTF-8 · CP949 자동 판별)</span>
+              <span class="card-title">일괄 정제 (엑셀 .xlsx · CSV · TSV · UTF-8/CP949)</span>
               <div class="header-actions">
-                <button class="btn sm" id="loadDemoBatchBtn" type="button">예시 목록 채우기</button>
+                <a class="btn sm" href="/api/sample/xlsx" download="kaddr-sample.xlsx" style="text-decoration:none;">예제 엑셀 받기</a>
+                <button class="btn sm" id="loadDemoBatchBtn" type="button">예제 표 바로 넣기</button>
                 <button class="btn sm primary" id="runBatchBtn" type="button">일괄 정제 실행</button>
               </div>
             </div>
@@ -1234,27 +1499,32 @@
                     <path d="M12 16V4M12 4L7 9M12 4L17 9" stroke-linecap="round" stroke-linejoin="round" />
                     <path d="M4 16V18A2 2 0 0 0 6 20H18A2 2 0 0 0 20 18V16" stroke-linecap="round" />
                   </svg>
-                  <div class="dropzone-title" id="dropzoneTitle">CSV · TSV · TXT 파일을 끌어다 놓거나 클릭</div>
-                  <div class="dropzone-sub" id="dropzoneSub">Windows 엑셀 CP949 인코딩과 따옴표 쉼표 주소도 자동 처리합니다</div>
-                  <input type="file" id="fileInput" accept=".txt,.tsv,.csv" hidden />
+                  <div class="dropzone-title" id="dropzoneTitle">엑셀(.xlsx) · CSV · TSV · TXT 파일을 끌어다 놓거나 클릭</div>
+                  <div class="dropzone-sub" id="dropzoneSub">원본 열(이름·주문번호 등)은 그대로 두고 정제 결과 열만 골라 붙일 수 있습니다</div>
+                  <input type="file" id="fileInput" accept=".xlsx,.csv,.tsv,.txt" hidden />
                 </div>
               </div>
               <div>
                 <textarea
                   id="batchTextarea"
                   class="paste-area"
-                  placeholder="또는 주소를 한 줄에 하나씩 붙여 넣으세요&#10;서울 종로구 세종대러209, 3층&#10;서울특별시 종로구 세종로 77-6&#10;부산광역시 세종대로 209"
+                  placeholder="또는 주소를 한 줄에 하나씩 붙여 넣으세요&#10;서울 종로구 세종대러209, 3층&#10;서울특별시 종로구 세종로 77-6 3층&#10;세종특별자치시 한누리대로 2130"
                 ></textarea>
               </div>
             </div>
 
             <div class="batch-controls">
+              <div class="control-group" id="sheetControl" style="display:none;">
+                <span>시트</span>
+                <select id="batchSheet" class="glass-select"></select>
+              </div>
               <div class="control-group" id="modeControl">
                 <span>형식</span>
                 <select id="batchMode" class="glass-select">
                   <option value="lines">한 줄에 주소 하나 (TXT)</option>
                   <option value="tsv">탭 구분 (TSV)</option>
                   <option value="csv">쉼표 구분 (CSV)</option>
+                  <option value="xlsx">엑셀 (.xlsx)</option>
                 </select>
               </div>
               <div class="control-group" id="colControl" style="display:none;">
@@ -1284,12 +1554,26 @@
               <span class="stat-pill" id="bStatTotal">전체 0건</span>
               <span class="stat-pill" id="bStatAuto">자동 승인 0%</span>
               <span class="stat-pill" id="bStatReview">검토 필요 0건</span>
+              <span class="stat-pill" id="bStatDup" style="display:none;">중복 0건</span>
               <span class="stat-pill" id="bStatSpeed">0ms</span>
               <div class="header-actions">
-                <button class="btn sm" id="goReviewBtn" type="button">모호 검토 열기</button>
+                <button class="btn sm" id="goReviewBtn" type="button">모호 검토</button>
+                <button class="btn sm" id="exportCsvBtn" type="button">CSV</button>
+                <button class="btn sm" id="exportTsvBtn" type="button">TSV</button>
                 <button class="btn sm" id="exportJsonlBtn" type="button">JSONL</button>
-                <button class="btn sm primary" id="exportTsvBtn" type="button">TSV 내보내기</button>
+                <button class="btn sm primary" id="exportXlsxBtn" type="button">엑셀 (.xlsx)</button>
               </div>
+            </div>
+
+            <div class="export-panel">
+              <div class="export-panel-top">
+                <span>내보낼 열 선택 (체크한 항목만 엑셀·CSV·TSV에 포함)</span>
+                <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                  <input type="checkbox" id="keepOrigCols" checked />
+                  <span>원본 표 열 모두 유지</span>
+                </label>
+              </div>
+              <div class="col-chip-list" id="exportColChips"></div>
             </div>
 
             <div class="batch-controls" style="margin-top:0; margin-bottom:14px;">
@@ -1298,6 +1582,7 @@
                 <button type="button" class="chip" data-filter="auto">자동 승인</button>
                 <button type="button" class="chip" data-filter="review">검토 필요</button>
                 <button type="button" class="chip" data-filter="manual">수동 확정</button>
+                <button type="button" class="chip" data-filter="dup">중복 주소만</button>
                 <button type="button" class="chip" data-filter="not_found">없음</button>
               </div>
               <input
@@ -1305,7 +1590,7 @@
                 id="batchFilterQuery"
                 class="glass-select"
                 style="margin-left:auto; min-width:210px; padding:7px 12px;"
-                placeholder="결과 내 검색…"
+                placeholder="결과·중복그룹 내 검색…"
               />
             </div>
 
@@ -1316,9 +1601,9 @@
                     <th style="width:48px;">#</th>
                     <th>입력 주소</th>
                     <th>정규화 도로명주소</th>
-                    <th style="width:110px;">상태</th>
-                    <th style="width:120px;">코드</th>
-                    <th style="width:86px; text-align:right;">신뢰도</th>
+                    <th style="width:155px;">상태 · 중복</th>
+                    <th style="width:118px;">코드</th>
+                    <th style="width:82px; text-align:right;">신뢰도</th>
                   </tr>
                 </thead>
                 <tbody id="batchTableBody"></tbody>
@@ -1336,7 +1621,7 @@
               <span class="stat-pill" id="reviewProgressPill">대기 0건</span>
               <span class="stat-pill">단축키: ↑/↓ 이동 · 1~5 후보 선택</span>
               <div class="header-actions">
-                <button class="btn sm primary" id="reviewExportBtn" type="button" disabled>검토 반영 TSV 내보내기</button>
+                <button class="btn sm primary" id="reviewExportBtn" type="button" disabled>검토 반영 엑셀(.xlsx) 받기</button>
               </div>
             </div>
           </div>
@@ -1407,24 +1692,52 @@
 
 <script>
 (() => {
+  const EXPORT_COLUMNS = [
+    { id: "road", label: "도로명주소", header: "정제_도로명주소", on: true },
+    { id: "english", label: "영문 도로명주소", header: "정제_영문주소", on: true },
+    { id: "jibun", label: "지번주소", header: "정제_지번주소", on: true },
+    { id: "postal", label: "우편번호", header: "정제_우편번호", on: true },
+    { id: "detail", label: "상세주소", header: "정제_상세주소", on: true },
+    { id: "status", label: "상태", header: "정제_상태", on: true },
+    { id: "confidence", label: "신뢰도", header: "정제_신뢰도", on: true },
+    { id: "dup", label: "중복그룹", header: "중복_그룹", on: true },
+    { id: "code", label: "처리코드", header: "처리_코드", on: false },
+    { id: "building", label: "건물명", header: "건물명", on: false },
+    { id: "admin_dong", label: "행정동", header: "행정동", on: false },
+    { id: "mgmt_no", label: "건물관리번호", header: "건물관리번호", on: false },
+    { id: "road_code", label: "도로명코드", header: "도로명코드", on: false },
+    { id: "legal_dong_code", label: "법정동코드", header: "법정동코드", on: false },
+    { id: "pnu", label: "PNU", header: "지번_PNU", on: false },
+    { id: "reason", label: "사유", header: "검토_사유", on: false },
+  ];
+
   const state = {
     info: null,
     lastSearch: null,
     history: [],
     uploadedBytes: null,
     uploadedName: null,
+    batchSheet: "",
+    batchSheets: [],
     batchMode: "lines",
     batchCol: 0,
     batchHeader: false,
     threshold: 0.99,
     batchMeta: null,
     batchRows: [],
-    overrides: new Map(), // rowIndex -> candidateIndex
+    dupInfo: new Map(), // rowIndex -> { group: "G001", count: 3 }
+    dupGroupsCount: 0,
+    dupRowsCount: 0,
+    overrides: new Map(), // rowIndex -> candidateIndex | suggestionObject
     filter: "all",
     filterQuery: "",
     page: 0,
     pageSize: 50,
     reviewRowIndex: null,
+    keepOrigCols: true,
+    exportCols: new Set(EXPORT_COLUMNS.filter((c) => c.on).map((c) => c.id)),
+    acItems: [],
+    acActive: -1,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1543,14 +1856,17 @@
 `# 1. DB 정보 확인
 curl "${origin}/api/info"
 
-# 2. 단건 조회 (GET / POST)
+# 2. 단건 조회 (영문 도로명주소·정부 코드 포함)
 curl -G "${origin}/api/search" --data-urlencode "q=${sampleQ}"
 
-# 3. 2층 유연 추천 (1층 미매칭 불완전·심한 오타 입력)
-curl -G "${origin}/api/suggest" --data-urlencode "q=강남구 테헤란 152"
+# 3. 실시간 자동완성
+curl -G "${origin}/api/autocomplete" --data-urlencode "q=종로 세종" --data-urlencode "limit=8"
 
-# 4. 일괄 정제 (UTF-8 / CP949 파일 그대로 전송)
-curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주소목록.txt`;
+# 4. 2층 유연 추천 (어순 뒤바뀜·접미사 생략·심한 오타)
+curl -G "${origin}/api/suggest" --data-urlencode "q=세종대로 209 서울 종로구"
+
+# 5. 일괄 정제 (엑셀 .xlsx / CSV / TSV / UTF-8 / CP949 그대로 전송)
+curl -X POST "${origin}/api/batch?col=3&header=1&threshold=0.99" --data-binary @주소목록.xlsx`;
 
     renderSampleChips(info.is_sample);
 
@@ -1573,11 +1889,11 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     }
     return [
       "서울 종로구 세종대러209, 3층",
-      "[배송지] (03171) 서울 종로구 세종대로 209 3층 / 02-1234-5678 부재시 경비실",
-      "서울 종로구 정부청사 3층",
-      "일산 정발산로 24",
-      "강남구 태해란노 152",
-      "강남구 테헤란로 151",
+      "[배송지] (03171) 서울 종로구 세종대로 209 3층 / 02-0000-0000 공동현관 비밀번호 #1234*",
+      "서울특별시 종로구 정부청사 3층",
+      "세종대로 209 서울 종로구",
+      "서울특별시 중구 세종대로 110",
+      "세종특별자치시 한누리대로 2130",
     ];
   }
 
@@ -1591,13 +1907,14 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       ];
     }
     return [
-      "서울 종로구 세종대로 209",
+      "서울특별시 종로구 세종대로 209 3층",
       "서울 종로구 세종대러209, 3층",
-      "[배송지] (03171) 서울 종로구 세종대로 209 3층 / 02-1234-5678",
-      "서울 종로구 정부청사",
-      "서울특별시 종로구 세종로 77-6",
-      "경기도 광명로 354",
-      "강남구 태해란노 152",
+      "[03171] 서울특별시 종로구 세종로 77-6 3층 공동현관 비밀번호 #1234*",
+      "서울특별시 종로구 정부청사",
+      "세종대로 209 서울 종로구",
+      "서울특별시 중구 세종대로 110 (태평로1가)",
+      "세종특별자치시 한누리대로 2130 2층",
+      "서울특별시 종로구 세종대로 ***, ***호",
     ];
   }
 
@@ -1617,24 +1934,153 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     }
   }
 
-  // Single Lookup
+  // Single Lookup & Live Autocomplete
   let searchTimer = null;
+  let acTimer = null;
   let searchSeq = 0;
+  let acSeq = 0;
+
+  function closeAutocomplete() {
+    state.acItems = [];
+    state.acActive = -1;
+    const dd = $("acDropdown");
+    dd.classList.remove("open");
+    dd.innerHTML = "";
+  }
+
+  function highlightMatch(text, query) {
+    const safe = escapeHtml(text || "");
+    const terms = String(query || "")
+      .trim()
+      .split(/[\s,]+/)
+      .filter((t) => t.length >= 2)
+      .slice(0, 5);
+    if (terms.length === 0) return safe;
+    const escapedTerms = terms.map((t) =>
+      escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    );
+    const re = new RegExp(`(${escapedTerms.join("|")})`, "gi");
+    return safe.replace(re, '<mark class="ac-hl">$1</mark>');
+  }
+
+  function renderAutocomplete(query, items, elapsedUs) {
+    const dd = $("acDropdown");
+    state.acItems = items || [];
+    state.acActive = -1;
+    if (!items || items.length === 0) {
+      dd.classList.remove("open");
+      dd.innerHTML = "";
+      return;
+    }
+    const msText = typeof elapsedUs === "number"
+      ? (elapsedUs < 1000 ? `${elapsedUs}µs` : `${(elapsedUs / 1000).toFixed(1)}ms`)
+      : "";
+    dd.innerHTML = `
+      <div class="ac-head">
+        <span>실시간 자동완성 (${items.length}건 · ↑/↓ 선택 · Enter 적용)</span>
+        <span class="mono-num">${msText}</span>
+      </div>
+      ${items.map((item, idx) => `
+        <div class="ac-item" role="option" data-ac-idx="${idx}">
+          <span class="ac-num">${idx + 1}</span>
+          <div class="ac-main">
+            <div class="ac-road">
+              <span class="ac-tag road">도로명</span>
+              ${highlightMatch(item.road_address, query)}
+            </div>
+            <div class="ac-sub">
+              ${item.jibun_address ? `<span class="ac-tag jibun">지번</span><span>${highlightMatch(item.jibun_address, query)}</span>` : ""}
+              ${item.postal_code ? `<span>우편번호 <strong class="mono-num">${escapeHtml(item.postal_code)}</strong></span>` : ""}
+              ${item.building_name ? `<span>· ${highlightMatch(item.building_name, query)}</span>` : ""}
+            </div>
+          </div>
+        </div>
+      `).join("")}
+    `;
+    dd.classList.add("open");
+    dd.querySelectorAll("[data-ac-idx]").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const item = state.acItems[Number(el.dataset.acIdx)];
+        if (item) selectAutocompleteItem(item);
+      });
+    });
+  }
+
+  function selectAutocompleteItem(item) {
+    $("searchInput").value = item.road_address;
+    closeAutocomplete();
+    runSingleSearch(item.road_address, true);
+  }
+
+  function updateAcActiveUi() {
+    const dd = $("acDropdown");
+    dd.querySelectorAll(".ac-item").forEach((el, idx) => {
+      el.classList.toggle("active", idx === state.acActive);
+      if (idx === state.acActive) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  async function runAutocomplete(raw) {
+    const q = raw.trim();
+    if (q.length < 2) {
+      closeAutocomplete();
+      return;
+    }
+    const mySeq = ++acSeq;
+    try {
+      const res = await fetch(`/api/autocomplete?q=${encodeURIComponent(q)}&limit=8`);
+      const data = await res.json();
+      if (mySeq !== acSeq) return;
+      if (document.activeElement !== $("searchInput")) return;
+      renderAutocomplete(q, data.items || [], data.elapsed_us);
+    } catch {
+      closeAutocomplete();
+    }
+  }
 
   $("searchForm").addEventListener("submit", (e) => {
     e.preventDefault();
     clearTimeout(searchTimer);
+    clearTimeout(acTimer);
+    if (state.acActive >= 0 && state.acItems[state.acActive]) {
+      selectAutocompleteItem(state.acItems[state.acActive]);
+      return;
+    }
+    closeAutocomplete();
     runSingleSearch($("searchInput").value, true);
+  });
+
+  $("searchInput").addEventListener("keydown", (e) => {
+    if (!state.acItems.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.acActive = (state.acActive + 1) % state.acItems.length;
+      updateAcActiveUi();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.acActive = state.acActive <= 0 ? state.acItems.length - 1 : state.acActive - 1;
+      updateAcActiveUi();
+    } else if (e.key === "Escape") {
+      closeAutocomplete();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!$("searchWrap").contains(e.target)) closeAutocomplete();
   });
 
   $("searchInput").addEventListener("input", () => {
     clearTimeout(searchTimer);
+    clearTimeout(acTimer);
     const val = $("searchInput").value.trim();
     if (!val) {
-      $("heroResultCard").innerHTML = `<div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 신뢰도 점수를 계산합니다.</div>`;
+      closeAutocomplete();
+      $("heroResultCard").innerHTML = `<div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 영문 주소·정부 코드·신뢰도 점수를 계산합니다.</div>`;
       return;
     }
-    searchTimer = setTimeout(() => runSingleSearch(val, false), 120);
+    acTimer = setTimeout(() => runAutocomplete(val), 100);
+    searchTimer = setTimeout(() => runSingleSearch(val, false), 160);
   });
 
   async function runSingleSearch(raw, recordHistory) {
@@ -1653,6 +2099,76 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     }
   }
 
+  function renderAttrDetailBox(c, detailText) {
+    if (!c || !c.mgmt_no) return "";
+    const jibunsText = (c.jibuns && c.jibuns.length > 0)
+      ? c.jibuns.join(" / ")
+      : (c.jibun_address || "—");
+    const regionStr = [c.sido, c.sigungu].filter(Boolean).join(" ") || "—";
+    const dongStr = [c.emd_name, c.admin_dong ? `행정동 ${c.admin_dong}` : ""].filter(Boolean).join(" · ") || "—";
+    const roadNoStr = [c.road_name, c.level, c.building_no].filter(Boolean).join(" ") || "—";
+    const bldgStr = [
+      c.building_name || "—",
+      c.is_apartment ? "(공동주택)" : "(일반건물)",
+    ].join(" ");
+    const roadCodeStr = c.road_code ? `${c.road_code}-${c.emd_seq || "01"}` : "—";
+
+    return `
+      <details class="detail-box" open>
+        <summary>
+          <span>상세 주소 정보표 (정부 코드 · 행정동 · 지번 목록)</span>
+          <span style="font-size:11.5px; color:var(--text-muted); font-weight:600;">코드 클릭 시 복사</span>
+        </summary>
+        <div class="attr-grid">
+          <div class="attr-cell">
+            <span class="attr-k">시도 · 시군구</span>
+            <span class="attr-v">${escapeHtml(regionStr)}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">법정동 · 행정동</span>
+            <span class="attr-v">${escapeHtml(dongStr)}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">도로명 · 건물번호</span>
+            <span class="attr-v">${escapeHtml(roadNoStr)}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">건물명 · 구분</span>
+            <span class="attr-v">${escapeHtml(bldgStr)}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">우편번호</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.postal_code || "")}">${escapeHtml(c.postal_code || "—")}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">상세주소</span>
+            <span class="attr-v">${escapeHtml(detailText || "—")}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">건물관리번호 (25자리)</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.mgmt_no || "")}">${escapeHtml(c.mgmt_no || "—")}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">도로명코드 · 일련번호</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.road_code || "")}">${escapeHtml(roadCodeStr)}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">법정동코드 (10자리)</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.legal_dong_code || "")}">${escapeHtml(c.legal_dong_code || "—")}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">지번 PNU (19자리)</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.pnu || "")}">${escapeHtml(c.pnu || "—")}</span>
+          </div>
+          <div class="attr-cell full">
+            <span class="attr-k">대표 · 관련 지번</span>
+            <span class="attr-v" title="${escapeHtml(jibunsText)}">${escapeHtml(jibunsText)}</span>
+          </div>
+        </div>
+      </details>
+    `;
+  }
+
   function renderHeroResult(r) {
     const card = $("heroResultCard");
     const elapsedText = typeof r.elapsed_us === "number"
@@ -1665,7 +2181,15 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     let mainBlock = "";
     if (r.status_key === "confirmed" && r.normalized) {
       const c0 = r.candidates[0] || {};
+      const eng = r.english_address || c0.english_address || "";
       const bldg = c0.building_name ? `<span class="sep">·</span><span>건물명 ${escapeHtml(c0.building_name)}</span>` : "";
+      const engHtml = eng ? `
+        <div class="eng-bar">
+          <span class="eng-label">ENG</span>
+          <span class="eng-text">${escapeHtml(eng)}</span>
+          <button type="button" class="btn sm" id="copyEngBtn">영문 복사</button>
+        </div>
+      ` : "";
       mainBlock = `
         <div class="result-address-row">
           <div class="result-address">${escapeHtml(r.normalized)}</div>
@@ -1677,6 +2201,8 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
           ${bldg}
           ${elapsedText ? `<span class="sep">·</span><span class="mono-num">${elapsedText}</span>` : ""}
         </div>
+        ${engHtml}
+        ${renderAttrDetailBox(c0, r.detail)}
       `;
     } else if (r.status_key === "ambiguous") {
       const candHtml = r.candidates.map((c, idx) => `
@@ -1686,8 +2212,10 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
             <div class="cand-road">${escapeHtml(c.road_address)}</div>
             <div class="cand-sub">
               ${c.jibun_address ? `지번 ${escapeHtml(c.jibun_address)} · ` : ""}우편번호 ${escapeHtml(c.postal_code)}${c.building_name ? ` · ${escapeHtml(c.building_name)}` : ""}
+              ${c.english_address ? `<br><span class="mono-num" style="opacity:0.85;">${escapeHtml(c.english_address)}</span>` : ""}
             </div>
           </div>
+          <button type="button" class="btn sm" data-adopt="${escapeHtml(c.road_address)}">선택</button>
           <button type="button" class="btn sm" data-copy="${escapeHtml(c.road_address)}">복사</button>
         </div>
       `).join("");
@@ -1753,22 +2281,35 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       </div>
     `;
 
-    const copyBtn = $("copyNormBtn");
-    if (copyBtn) {
-      copyBtn.addEventListener("click", () => copyText(r.normalized, "표준 도로명주소를 복사했습니다"));
-    }
+    $("copyNormBtn")?.addEventListener("click", () => copyText(r.normalized, "표준 도로명주소를 복사했습니다"));
+    $("copyEngBtn")?.addEventListener("click", () => {
+      const eng = r.english_address || r.candidates?.[0]?.english_address || "";
+      if (eng) copyText(eng, "영문 도로명주소를 복사했습니다");
+    });
     card.querySelectorAll("[data-copy]").forEach((btn) => {
       btn.addEventListener("click", () => copyText(btn.dataset.copy, "후보 주소를 복사했습니다"));
+    });
+    card.querySelectorAll("[data-copy-val]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (el.dataset.copyVal) copyText(el.dataset.copyVal, "코드를 복사했습니다");
+      });
     });
     card.querySelectorAll("[data-adopt]").forEach((btn) => {
       btn.addEventListener("click", () => {
         $("searchInput").value = btn.dataset.adopt;
+        closeAutocomplete();
         runSingleSearch(btn.dataset.adopt, true);
       });
     });
   }
 
-  // Batch helpers
+  // Batch helpers (with full codes, English address & dynamic duplicate grouping)
+  function makeDupKey(mgmtNo, detail) {
+    if (!mgmtNo) return "";
+    const norm = String(detail || "").replace(/\s+/g, "").toLowerCase();
+    return `${mgmtNo}|${norm}`;
+  }
+
   function effectiveRow(row, idx) {
     const ov = state.overrides.get(idx);
     if (typeof ov === "number" && row.candidates && row.candidates[ov]) {
@@ -1778,8 +2319,16 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         badgeClass: "manual",
         badgeText: "수동 확정",
         road: c.road_address,
+        english: c.english_address || "",
         jibun: c.jibun_address || "",
         postal: c.postal_code || "",
+        mgmt_no: c.mgmt_no || "",
+        road_code: c.road_code || "",
+        legal_dong_code: c.legal_dong_code || "",
+        pnu: c.pnu || "",
+        building: c.building_name || "",
+        admin_dong: c.admin_dong || "",
+        dupKey: makeDupKey(c.mgmt_no || "", row.detail),
         confText: "수동",
       };
     }
@@ -1789,8 +2338,16 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         badgeClass: "manual",
         badgeText: "추천 채택",
         road: ov.road_address,
+        english: ov.english_address || "",
         jibun: ov.jibun_address || "",
         postal: ov.postal_code || "",
+        mgmt_no: ov.mgmt_no || "",
+        road_code: ov.road_code || "",
+        legal_dong_code: ov.legal_dong_code || "",
+        pnu: ov.pnu || "",
+        building: ov.building_name || "",
+        admin_dong: ov.admin_dong || "",
+        dupKey: makeDupKey(ov.mgmt_no || "", row.detail),
         confText: "추천",
       };
     }
@@ -1801,8 +2358,16 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         badgeClass: "confirmed",
         badgeText: isAuto ? "확정" : "저신뢰 확정",
         road: row.normalized || "",
+        english: row.english_address || "",
         jibun: row.jibun || "",
         postal: row.postal_code || "",
+        mgmt_no: row.mgmt_no || "",
+        road_code: row.road_code || "",
+        legal_dong_code: row.legal_dong_code || "",
+        pnu: row.pnu || "",
+        building: row.building_name || "",
+        admin_dong: row.admin_dong || "",
+        dupKey: row.dup_key || makeDupKey(row.mgmt_no || "", row.detail),
         confText: fmtConf(row.confidence),
       };
     }
@@ -1812,8 +2377,16 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
         badgeClass: "ambiguous",
         badgeText: `모호 (${row.total})`,
         road: "",
+        english: "",
         jibun: "",
         postal: "",
+        mgmt_no: "",
+        road_code: "",
+        legal_dong_code: "",
+        pnu: "",
+        building: "",
+        admin_dong: "",
+        dupKey: "",
         confText: fmtConf(row.confidence),
       };
     }
@@ -1822,11 +2395,77 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       badgeClass: "not_found",
       badgeText: "없음",
       road: "",
+      english: "",
       jibun: "",
       postal: "",
+      mgmt_no: "",
+      road_code: "",
+      legal_dong_code: "",
+      pnu: "",
+      building: "",
+      admin_dong: "",
+      dupKey: "",
       confText: "—",
     };
   }
+
+  function recomputeDuplicateGroups() {
+    const byKey = new Map();
+    state.batchRows.forEach((row, idx) => {
+      const eff = effectiveRow(row, idx);
+      if (!eff.dupKey) return;
+      let list = byKey.get(eff.dupKey);
+      if (!list) {
+        list = [];
+        byKey.set(eff.dupKey, list);
+      }
+      list.push(idx);
+    });
+    const dupInfo = new Map();
+    let gNum = 0;
+    let dupRows = 0;
+    for (const indices of byKey.values()) {
+      if (indices.length < 2) continue;
+      gNum++;
+      dupRows += indices.length;
+      const group = `G${String(gNum).padStart(3, "0")}`;
+      for (const idx of indices) {
+        dupInfo.set(idx, { group, count: indices.length });
+      }
+    }
+    state.dupInfo = dupInfo;
+    state.dupGroupsCount = gNum;
+    state.dupRowsCount = dupRows;
+  }
+
+  function renderExportColChips() {
+    const wrap = $("exportColChips");
+    wrap.innerHTML = EXPORT_COLUMNS.map((col) => {
+      const on = state.exportCols.has(col.id);
+      return `
+        <label class="col-chip ${on ? "on" : ""}" data-col-id="${col.id}">
+          <input type="checkbox" ${on ? "checked" : ""} />
+          <span>${on ? "✓ " : ""}${escapeHtml(col.label)}</span>
+        </label>
+      `;
+    }).join("");
+    wrap.querySelectorAll("[data-col-id]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.preventDefault();
+        const id = el.dataset.colId;
+        if (state.exportCols.has(id)) {
+          if (state.exportCols.size > 1) state.exportCols.delete(id);
+        } else {
+          state.exportCols.add(id);
+        }
+        renderExportColChips();
+      });
+    });
+  }
+  renderExportColChips();
+  $("keepOrigCols").addEventListener("change", () => {
+    state.keepOrigCols = $("keepOrigCols").checked;
+  });
 
   function batchCounts() {
     let total = state.batchRows.length;
@@ -1948,19 +2587,44 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     await inspectUploadedBytes();
   }
 
-  async function inspectUploadedBytes(forcedMode = "") {
+  async function inspectUploadedBytes(forcedMode = "", forcedSheet = "") {
     if (!state.uploadedBytes) return;
-    const qs = forcedMode ? `?mode=${forcedMode}` : "";
+    const params = new URLSearchParams();
+    if (forcedMode) params.set("mode", forcedMode);
+    if (forcedSheet) params.set("sheet", forcedSheet);
+    const qs = params.toString() ? `?${params}` : "";
     const res = await fetch(`/api/decode${qs}`, {
       method: "POST",
       body: state.uploadedBytes,
     });
     const info = await res.json();
+    if (!res.ok) {
+      showToast(info.error || "파일을 읽을 수 없습니다");
+      return;
+    }
     state.batchMode = info.mode;
     $("batchMode").value = info.mode;
+    state.batchSheets = info.sheets || [];
+    state.batchSheet = info.active_sheet || "";
+
+    const isXlsx = info.mode === "xlsx";
+    $("modeControl").style.display = isXlsx ? "none" : "flex";
+    $("sheetControl").style.display = isXlsx && state.batchSheets.length > 0 ? "flex" : "none";
+    if (isXlsx && state.batchSheets.length > 0) {
+      const sSel = $("batchSheet");
+      sSel.innerHTML = "";
+      for (const name of state.batchSheets) {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        sSel.appendChild(opt);
+      }
+      sSel.value = state.batchSheet;
+    }
+
     $("batchEncodingBadge").style.display = "inline-flex";
     $("batchEncodingBadge").textContent = `${info.encoding} · ${fmtNum(info.total_rows)}행`;
-    $("dropzoneSub").textContent = `${info.encoding} 자동 감지 · ${fmtNum(info.total_rows)}행 · ${info.columns}개 열`;
+    $("dropzoneSub").textContent = `${info.encoding}${state.batchSheet ? ` (${state.batchSheet})` : ""} · ${fmtNum(info.total_rows)}행 · ${info.columns}개 열`;
 
     const multiCol = info.mode !== "lines" && info.columns > 1;
     $("colControl").style.display = multiCol ? "flex" : "none";
@@ -1991,9 +2655,13 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     showToast(`${state.uploadedName} 준비 완료 (${info.encoding})`);
   }
 
+  $("batchSheet").addEventListener("change", () => {
+    state.batchSheet = $("batchSheet").value;
+    if (state.uploadedBytes) inspectUploadedBytes("", state.batchSheet);
+  });
   $("batchMode").addEventListener("change", () => {
     state.batchMode = $("batchMode").value;
-    if (state.uploadedBytes) inspectUploadedBytes(state.batchMode);
+    if (state.uploadedBytes && state.batchMode !== "xlsx") inspectUploadedBytes(state.batchMode);
   });
   $("batchCol").addEventListener("change", () => {
     state.batchCol = Number($("batchCol").value) || 0;
@@ -2005,8 +2673,12 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     if ($("batchTextarea").value.trim().length > 0) {
       state.uploadedBytes = null;
       state.uploadedName = null;
-      $("dropzoneTitle").textContent = "CSV · TSV · TXT 파일을 끌어다 놓거나 클릭";
+      state.batchSheet = "";
+      state.batchSheets = [];
+      $("dropzoneTitle").textContent = "엑셀(.xlsx) · CSV · TSV · TXT 파일을 끌어다 놓거나 클릭";
       $("dropzoneSub").textContent = "현재 오른쪽 텍스트 상자의 주소를 사용합니다";
+      $("modeControl").style.display = "flex";
+      $("sheetControl").style.display = "none";
       $("colControl").style.display = "none";
       $("headerControl").style.display = "none";
       $("batchEncodingBadge").style.display = "none";
@@ -2025,19 +2697,47 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     });
   });
 
-  $("loadDemoBatchBtn").addEventListener("click", () => {
-    const lines = demoBatchLines(state.info?.is_sample);
-    state.uploadedBytes = null;
-    state.uploadedName = null;
-    $("batchTextarea").value = lines.join("\n");
-    $("batchMode").value = "lines";
-    state.batchMode = "lines";
-    $("colControl").style.display = "none";
-    $("headerControl").style.display = "none";
-    showToast("예시 주소를 채웠습니다");
+  $("loadDemoBatchBtn").addEventListener("click", async () => {
+    if (state.info?.is_sample) {
+      const lines = demoBatchLines(true);
+      state.uploadedBytes = null;
+      state.uploadedName = null;
+      $("batchTextarea").value = lines.join("\n");
+      $("batchMode").value = "lines";
+      state.batchMode = "lines";
+      $("colControl").style.display = "none";
+      $("headerControl").style.display = "none";
+      showToast("예시 주소를 채웠습니다");
+      return;
+    }
+    try {
+      const res = await fetch("/api/sample/xlsx");
+      const buf = await res.arrayBuffer();
+      state.uploadedBytes = new Uint8Array(buf);
+      state.uploadedName = "kaddr-sample.xlsx";
+      $("batchTextarea").value = "";
+      $("dropzoneTitle").textContent = `kaddr-sample.xlsx (${(buf.byteLength / 1024).toFixed(1)} KB)`;
+      await inspectUploadedBytes();
+      await executeBatch();
+    } catch {
+      showToast("예제 엑셀을 불러오지 못했습니다");
+    }
   });
 
   $("previewDemoBtn").addEventListener("click", async () => {
+    if (!state.info?.is_sample) {
+      try {
+        const res = await fetch("/api/sample/xlsx");
+        const buf = await res.arrayBuffer();
+        state.uploadedBytes = new Uint8Array(buf);
+        state.uploadedName = "kaddr-sample.xlsx";
+        $("batchTextarea").value = "";
+        $("dropzoneTitle").textContent = `kaddr-sample.xlsx (${(buf.byteLength / 1024).toFixed(1)} KB)`;
+        await inspectUploadedBytes();
+        await executeBatch();
+        return;
+      } catch {}
+    }
     const lines = demoBatchLines(state.info?.is_sample);
     state.uploadedBytes = null;
     $("batchTextarea").value = lines.join("\n");
@@ -2065,6 +2765,7 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       header: state.batchHeader ? "1" : "0",
       threshold: String(state.threshold),
     });
+    if (state.batchSheet) params.set("sheet", state.batchSheet);
     $("runBatchBtn").disabled = true;
     $("runBatchBtn").textContent = "정제 중…";
     try {
@@ -2091,6 +2792,7 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
   }
 
   function refreshBatchUi() {
+    recomputeDuplicateGroups();
     const c = batchCounts();
     const badge = $("reviewNavBadge");
     if (c.review > 0) {
@@ -2113,6 +2815,13 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     $("bStatTotal").textContent = `전체 ${fmtNum(c.total)}건`;
     $("bStatAuto").textContent = `자동+수동 승인 ${autoPct}%`;
     $("bStatReview").textContent = `검토 필요 ${fmtNum(c.review)}건`;
+    const dupEl = $("bStatDup");
+    if (state.dupRowsCount > 0) {
+      dupEl.style.display = "inline-flex";
+      dupEl.textContent = `중복 주소 ${fmtNum(state.dupRowsCount)}건 (${fmtNum(state.dupGroupsCount)}그룹)`;
+    } else {
+      dupEl.style.display = "none";
+    }
     $("bStatSpeed").textContent = rps > 0 ? `${ms.toFixed(1)}ms (${fmtNum(rps)}건/초)` : `${ms.toFixed(1)}ms`;
 
     renderBatchTable();
@@ -2141,9 +2850,15 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     for (let i = 0; i < state.batchRows.length; i++) {
       const row = state.batchRows[i];
       const eff = effectiveRow(row, i);
-      if (state.filter !== "all" && eff.category !== state.filter) continue;
+      const dup = state.dupInfo.get(i);
+      if (state.filter === "dup") {
+        if (!dup) continue;
+      } else if (state.filter !== "all" && eff.category !== state.filter) {
+        continue;
+      }
       if (state.filterQuery) {
-        const hay = `${row.input} ${eff.road} ${row.code}`.toLowerCase();
+        const origStr = (row.orig || []).join(" ");
+        const hay = `${origStr} ${row.input} ${eff.road} ${eff.english} ${row.code} ${dup ? dup.group : ""}`.toLowerCase();
         if (!hay.includes(state.filterQuery)) continue;
       }
       out.push(i);
@@ -2165,13 +2880,20 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
       tbody.innerHTML = slice.map((idx) => {
         const row = state.batchRows[idx];
         const eff = effectiveRow(row, idx);
+        const dup = state.dupInfo.get(idx);
+        const dupBadge = dup
+          ? ` <span class="pill dup" title="같은 건물·상세주소 중복 ${dup.count}건">중복 ${escapeHtml(dup.group)} (${dup.count})</span>`
+          : "";
         const canReview = row.status_key === "ambiguous" || row.status_key === "not_found" || eff.category === "review" || eff.category === "manual";
         return `
           <tr ${canReview ? `style="cursor:pointer;" data-review-idx="${idx}"` : ""}>
             <td class="mono-num" style="color:var(--text-muted);">${idx + 1}</td>
             <td>${escapeHtml(row.input)}</td>
-            <td style="color:var(--text-secondary);">${escapeHtml(eff.road || row.reason || "—")}</td>
-            <td><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span></td>
+            <td style="color:var(--text-secondary);">
+              ${escapeHtml(eff.road || row.reason || "—")}
+              ${eff.english ? `<div class="mono-num" style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">${escapeHtml(eff.english)}</div>` : ""}
+            </td>
+            <td><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span>${dupBadge}</td>
             <td><span class="pill code">${escapeHtml(row.code)}</span></td>
             <td class="mono-num" style="text-align:right;">${escapeHtml(eff.confText)}</td>
           </tr>
@@ -2406,9 +3128,70 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     }
   });
 
-  // Exports (with manual overrides applied)
-  function sanitizeTsv(s) {
+  // Exports (원본 열 유지 + 선택 출력 열 + 엑셀/CSV/TSV/JSONL)
+  function sanitizeCell(s) {
     return String(s ?? "").replace(/[\t\r\n]/g, " ");
+  }
+
+  function csvQuote(s) {
+    const str = String(s ?? "");
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+
+  function buildExportTable() {
+    const origHeadersRaw = state.batchMeta?.orig_headers || [];
+    const maxOrigCols = state.batchRows.reduce((m, r) => Math.max(m, (r.orig || []).length), origHeadersRaw.length);
+    const keepOrig = state.keepOrigCols && maxOrigCols > 0;
+    const origHeaders = [];
+    if (keepOrig) {
+      for (let i = 0; i < maxOrigCols; i++) {
+        origHeaders.push(origHeadersRaw[i] || (maxOrigCols === 1 ? "입력_주소" : `원본열_${i + 1}`));
+      }
+    }
+
+    const activeCols = EXPORT_COLUMNS.filter((c) => state.exportCols.has(c.id));
+    const headers = [...origHeaders, ...activeCols.map((c) => c.header)];
+
+    const rows = state.batchRows.map((row, idx) => {
+      const eff = effectiveRow(row, idx);
+      const dup = state.dupInfo.get(idx);
+      const isManual = eff.category === "manual";
+      const statusOut = isManual ? eff.badgeText : row.status;
+      const out = [];
+      if (keepOrig) {
+        const orig = row.orig || [row.input];
+        for (let i = 0; i < maxOrigCols; i++) {
+          out.push(orig[i] ?? "");
+        }
+      }
+      for (const col of activeCols) {
+        switch (col.id) {
+          case "road": out.push(eff.road); break;
+          case "english": out.push(eff.english); break;
+          case "jibun": out.push(eff.jibun); break;
+          case "postal": out.push(eff.postal); break;
+          case "detail": out.push(row.detail || ""); break;
+          case "status": out.push(statusOut); break;
+          case "confidence": out.push(typeof row.confidence === "number" ? row.confidence.toFixed(4) : ""); break;
+          case "dup": out.push(dup ? `${dup.group} (${dup.count})` : ""); break;
+          case "code": out.push(row.code || ""); break;
+          case "building": out.push(eff.building); break;
+          case "admin_dong": out.push(eff.admin_dong); break;
+          case "mgmt_no": out.push(eff.mgmt_no); break;
+          case "road_code": out.push(eff.road_code); break;
+          case "legal_dong_code": out.push(eff.legal_dong_code); break;
+          case "pnu": out.push(eff.pnu); break;
+          case "reason": out.push(row.reason || ""); break;
+          default: out.push("");
+        }
+      }
+      return out;
+    });
+
+    return { headers, rows };
   }
 
   function downloadBlob(content, filename, mime) {
@@ -2423,37 +3206,49 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     URL.revokeObjectURL(url);
   }
 
+  async function exportXlsx() {
+    if (state.batchRows.length === 0) return;
+    const { headers, rows } = buildExportTable();
+    const tsv = [
+      headers.map(sanitizeCell).join("\t"),
+      ...rows.map((r) => r.map(sanitizeCell).join("\t")),
+    ].join("\n");
+    try {
+      const res = await fetch("/api/export/xlsx?sheet=%EC%A0%95%EC%A0%9C%EA%B2%B0%EA%B3%BC", {
+        method: "POST",
+        body: new TextEncoder().encode(tsv),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "엑셀 생성 중 오류가 발생했습니다");
+        return;
+      }
+      const buf = await res.arrayBuffer();
+      downloadBlob(buf, "kaddr-result.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      showToast("kaddr-result.xlsx 파일을 저장했습니다");
+    } catch {
+      showToast("엑셀 파일을 내려받지 못했습니다");
+    }
+  }
+
+  function exportCsv() {
+    if (state.batchRows.length === 0) return;
+    const { headers, rows } = buildExportTable();
+    const lines = [
+      headers.map(csvQuote).join(","),
+      ...rows.map((r) => r.map(csvQuote).join(",")),
+    ];
+    downloadBlob("\uFEFF" + lines.join("\r\n") + "\r\n", "kaddr-cleansed.csv", "text/csv;charset=utf-8");
+    showToast("kaddr-cleansed.csv 파일을 저장했습니다");
+  }
+
   function exportTsv() {
     if (state.batchRows.length === 0) return;
+    const { headers, rows } = buildExportTable();
     const lines = [
-      "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason\tconfidence\treview_state",
+      headers.map(sanitizeCell).join("\t"),
+      ...rows.map((r) => r.map(sanitizeCell).join("\t")),
     ];
-    state.batchRows.forEach((row, idx) => {
-      const eff = effectiveRow(row, idx);
-      const isManual = eff.category === "manual";
-      const statusOut = isManual ? "수동확정" : row.status;
-      const reviewState = eff.category === "auto"
-        ? "auto_approved"
-        : eff.category === "manual"
-          ? "manual_confirmed"
-          : eff.category === "review"
-            ? "needs_review"
-            : "not_found";
-      lines.push([
-        sanitizeTsv(row.input),
-        statusOut,
-        row.code,
-        sanitizeTsv(eff.road),
-        sanitizeTsv(eff.jibun),
-        sanitizeTsv(eff.postal),
-        sanitizeTsv(row.detail),
-        row.total,
-        sanitizeTsv(row.reason || ""),
-        typeof row.confidence === "number" ? row.confidence.toFixed(4) : "",
-        reviewState,
-      ].join("\t"));
-    });
-    // UTF-8 BOM 포함으로 엑셀에서 바로 열어도 한글이 깨지지 않는다.
     downloadBlob("\uFEFF" + lines.join("\n") + "\n", "kaddr-cleansed.tsv", "text/tab-separated-values;charset=utf-8");
     showToast("kaddr-cleansed.tsv 파일을 저장했습니다");
   }
@@ -2462,14 +3257,23 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     if (state.batchRows.length === 0) return;
     const lines = state.batchRows.map((row, idx) => {
       const eff = effectiveRow(row, idx);
+      const dup = state.dupInfo.get(idx);
       return JSON.stringify({
+        orig: row.orig || [row.input],
         input: row.input,
-        status: eff.category === "manual" ? "수동확정" : row.status,
+        status: eff.category === "manual" ? eff.badgeText : row.status,
         code: row.code,
         normalized: eff.road || null,
+        english_address: eff.english || null,
         jibun: eff.jibun || null,
         postal_code: eff.postal || null,
         detail: row.detail,
+        mgmt_no: eff.mgmt_no || null,
+        road_code: eff.road_code || null,
+        legal_dong_code: eff.legal_dong_code || null,
+        pnu: eff.pnu || null,
+        dup_group: dup ? dup.group : null,
+        dup_count: dup ? dup.count : 1,
         total: row.total,
         reason: row.reason,
         confidence: row.confidence,
@@ -2480,9 +3284,11 @@ curl -X POST "${origin}/api/batch?mode=lines&threshold=0.99" --data-binary @주�
     showToast("kaddr-cleansed.jsonl 파일을 저장했습니다");
   }
 
+  $("exportXlsxBtn").addEventListener("click", exportXlsx);
+  $("exportCsvBtn").addEventListener("click", exportCsv);
   $("exportTsvBtn").addEventListener("click", exportTsv);
-  $("previewExportBtn").addEventListener("click", exportTsv);
-  $("reviewExportBtn").addEventListener("click", exportTsv);
+  $("previewExportBtn").addEventListener("click", exportXlsx);
+  $("reviewExportBtn").addEventListener("click", exportXlsx);
   $("exportJsonlBtn").addEventListener("click", exportJsonl);
   $("goReviewBtn").addEventListener("click", () => switchTab("review"));
   $("copyCurlBtn").addEventListener("click", () => copyText($("apiCurlBlock").textContent, "API 예시를 복사했습니다"));

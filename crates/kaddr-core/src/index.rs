@@ -486,9 +486,14 @@ impl Index {
     /// 시군구 건물명이나 건축물대장 건물명의 비교 키(`detail::name_key`)가 `key`인 검색 대상 도로명주소.
     pub fn buildings_named(&self, key: &str) -> &[u32] {
         match self.building_keys.lookup(key) {
-            Some(sym) => &self.by_building[range(&self.building_start, sym)],
+            Some(sym) => self.buildings_by_sym(sym),
             None => &[],
         }
+    }
+
+    /// 건물명 키 번호 `sym`에 해당하는 검색 대상 도로명주소.
+    pub fn buildings_by_sym(&self, sym: Sym) -> &[u32] {
+        &self.by_building[range(&self.building_start, sym)]
     }
 
     /// `name`이 가리키는 시군구명 번호 (시군구명 순). 시군구를 가리키는 이름이 아니면 비어 있다.

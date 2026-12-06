@@ -152,6 +152,52 @@ pub(crate) fn jibun_text(jibun: &JibunRef<'_>) -> String {
     out
 }
 
+/// 영문 도로명주소 본문을 이루는 값.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnglishRoadParts<'a> {
+    pub sido: &'a str,
+    pub sigungu: &'a str,
+    pub emd_kind: EmdKind,
+    pub emd_name: &'a str,
+    pub road_name: &'a str,
+    pub level: BuildingLevel,
+    pub main_no: u32,
+    pub sub_no: u32,
+}
+
+/// 행정안전부 영문 도로명주소 표기 (`209, Sejong-daero, Jongno-gu, Seoul`).
+///
+/// 로마자 도로명이 비어 있으면 빈 문자열을 돌려준다.
+pub(crate) fn english_road_text(parts: &EnglishRoadParts<'_>) -> String {
+    if parts.road_name.is_empty() {
+        return String::new();
+    }
+    let num = building_number(parts.main_no, parts.sub_no);
+    let num_part = match parts.level {
+        BuildingLevel::Ground => num,
+        BuildingLevel::Underground => format!("Jiha {num}"),
+        BuildingLevel::Aerial => format!("Gongjung {num}"),
+        BuildingLevel::Water => format!("Susang {num}"),
+    };
+    let mut out = String::with_capacity(64);
+    out.push_str(&num_part);
+    out.push_str(", ");
+    out.push_str(parts.road_name);
+    if parts.emd_kind == EmdKind::EupMyeon && !parts.emd_name.is_empty() {
+        out.push_str(", ");
+        out.push_str(parts.emd_name);
+    }
+    if !parts.sigungu.is_empty() {
+        out.push_str(", ");
+        out.push_str(parts.sigungu);
+    }
+    if !parts.sido.is_empty() {
+        out.push_str(", ");
+        out.push_str(parts.sido);
+    }
+    out
+}
+
 /// `본번` 또는 `본번-부번`.
 pub fn building_number(main: u32, sub: u32) -> String {
     if sub == 0 {
@@ -316,5 +362,50 @@ mod tests {
             is_representative: true,
         };
         assert_eq!(jibun_address(&j), "경기도 가상군 가상읍 가상리 산 456-7");
+    }
+
+    #[test]
+    fn english_road_address_formats_official_order() {
+        let seoul = EnglishRoadParts {
+            sido: "Seoul",
+            sigungu: "Jongno-gu",
+            emd_kind: EmdKind::Dong,
+            emd_name: "Sejongno",
+            road_name: "Sejong-daero",
+            level: BuildingLevel::Ground,
+            main_no: 209,
+            sub_no: 0,
+        };
+        assert_eq!(
+            english_road_text(&seoul),
+            "209, Sejong-daero, Jongno-gu, Seoul"
+        );
+
+        let eup = EnglishRoadParts {
+            sido: "Gyeonggi-do",
+            sigungu: "Yeongtong-gu, Suwon-si",
+            emd_kind: EmdKind::EupMyeon,
+            emd_name: "Gasang-eup",
+            road_name: "Gasang-gil",
+            level: BuildingLevel::Underground,
+            main_no: 15,
+            sub_no: 3,
+        };
+        assert_eq!(
+            english_road_text(&eup),
+            "Jiha 15-3, Gasang-gil, Gasang-eup, Yeongtong-gu, Suwon-si, Gyeonggi-do"
+        );
+
+        let sejong = EnglishRoadParts {
+            sido: "Sejong-si",
+            sigungu: "",
+            emd_kind: EmdKind::Dong,
+            emd_name: "Saebit-dong",
+            road_name: "Haneul-daero",
+            level: BuildingLevel::Ground,
+            main_no: 50,
+            sub_no: 0,
+        };
+        assert_eq!(english_road_text(&sejong), "50, Haneul-daero, Sejong-si");
     }
 }

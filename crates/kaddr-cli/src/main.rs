@@ -12,6 +12,7 @@ use kaddr_core::{
     AddressDb, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
 };
 
+mod excel;
 mod ui;
 
 #[derive(Parser)]

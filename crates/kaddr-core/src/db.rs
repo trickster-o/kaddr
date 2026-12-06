@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
-use crate::format::{self, RoadParts};
+use crate::format::{self, EnglishRoadParts, RoadParts};
 use crate::index::{Index, NONE, TypoIndex};
 use crate::model::{BuildingLevel, EmdKind, Jibun};
 use crate::parse::{self, Ctx, FileKind, Row};
@@ -52,6 +52,10 @@ pub(crate) struct RoadRec {
     pub sido: Sym,
     pub sigungu: Sym,
     pub emd_name: Sym,
+    pub road_name_roman: Sym,
+    pub sido_roman: Sym,
+    pub sigungu_roman: Sym,
+    pub emd_name_roman: Sym,
     pub emd_kind: EmdKind,
 }
 
@@ -251,6 +255,68 @@ impl<'a> AddressEntry<'a> {
     /// 관리번호 (25자리)
     pub fn mgmt_no(&self) -> String {
         mgmt_string(self.db.addr_mgmt[self.i as usize])
+    }
+
+    pub(crate) fn mgmt_key(&self) -> u128 {
+        self.db.addr_mgmt[self.i as usize]
+    }
+
+    /// 12자리 도로명코드.
+    pub fn road_code(&self) -> String {
+        format!("{:012}", self.addr().road_key / 100)
+    }
+
+    /// 2자리 읍면동일련번호.
+    pub fn emd_seq(&self) -> String {
+        format!("{:02}", self.addr().road_key % 100)
+    }
+
+    /// 10자리 법정동코드 (관리번호 앞 10자리). 형식이 짧으면 빈 문자열.
+    pub fn legal_dong_code(&self) -> String {
+        let mgmt = self.mgmt_no();
+        mgmt.get(..10).unwrap_or("").to_owned()
+    }
+
+    /// 19자리 필지 고유번호 PNU (관리번호 앞 19자리: 법정동코드 10 + 대지/산 1 + 본번 4 + 부번 4).
+    pub fn pnu(&self) -> String {
+        let mgmt = self.mgmt_no();
+        mgmt.get(..19).unwrap_or("").to_owned()
+    }
+
+    /// 로마자 도로명. 비어 있으면 빈 문자열.
+    pub fn road_name_roman(&self) -> &'a str {
+        self.name(self.road_rec().road_name_roman)
+    }
+
+    /// 로마자 시도명.
+    pub fn sido_roman(&self) -> &'a str {
+        self.name(self.road_rec().sido_roman)
+    }
+
+    /// 로마자 시군구명.
+    pub fn sigungu_roman(&self) -> &'a str {
+        self.name(self.road_rec().sigungu_roman)
+    }
+
+    /// 로마자 읍면동명.
+    pub fn emd_name_roman(&self) -> &'a str {
+        self.name(self.road_rec().emd_name_roman)
+    }
+
+    /// 공식 영문 도로명주소 (`209, Sejong-daero, Jongno-gu, Seoul`). 로마자 정보가 없으면 빈 문자열.
+    pub fn english_road_address(&self) -> String {
+        let r = self.road_rec();
+        let a = self.addr();
+        format::english_road_text(&EnglishRoadParts {
+            sido: self.name(r.sido_roman),
+            sigungu: self.name(r.sigungu_roman),
+            emd_kind: r.emd_kind,
+            emd_name: self.name(r.emd_name_roman),
+            road_name: self.name(r.road_name_roman),
+            level: a.level,
+            main_no: a.main_no,
+            sub_no: a.sub_no,
+        })
     }
 
     /// 관리번호를 문자열 순서로 비교한다. 후보 정렬에 쓴다.
@@ -502,6 +568,10 @@ impl AddressDb {
                     sido: self.names.intern(r.sido),
                     sigungu: self.names.intern(r.sigungu),
                     emd_name: self.names.intern(r.emd_name),
+                    road_name_roman: self.names.intern(r.road_name_roman),
+                    sido_roman: self.names.intern(r.sido_roman),
+                    sigungu_roman: self.names.intern(r.sigungu_roman),
+                    emd_name_roman: self.names.intern(r.emd_name_roman),
                     emd_kind: r.emd_kind,
                 };
                 // 같은 키가 다시 나오면 나중 행으로 바꾼다.
@@ -795,7 +865,7 @@ mod tests {
     #[test]
     fn compact_records_stay_small() {
         // 전국 수백만 행에 곱해지는 크기라서 늘어나면 알 수 있게 고정한다.
-        assert_eq!(std::mem::size_of::<RoadRec>(), 20);
+        assert_eq!(std::mem::size_of::<RoadRec>(), 36);
         assert_eq!(std::mem::size_of::<AddrRec>(), 24);
         assert_eq!(std::mem::size_of::<JibunRec>(), 16);
         assert_eq!(std::mem::size_of::<ExtraRec>(), 12);

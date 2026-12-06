@@ -6,9 +6,12 @@
 
 ### 추가
 - **로컬 리퀴드 글래스 웹 GUI 및 HTTP JSON API (`kaddr ui`)**
-  - 외부 네트워크·CDN 의존 없는 단일 내장 웹 UI(단건 조회, CSV/TSV 일괄 정제, UTF-8/CP949 자동 판별, `모호` 후보 수동 확정, 2층 추천 채택, TSV/JSONL 내보내기)
-  - 로컬 HTTP API(`/api/info`, `/api/search`, `/api/suggest`, `/api/decode`, `/api/batch`)
+  - 외부 네트워크·CDN 의존 없는 단일 내장 웹 UI(단건 조회, 실시간 자동완성·검색어 하이라이트, 영문 도로명주소 및 정부 코드 상세 정보표, 엑셀 `.xlsx`/CSV/TSV 일괄 정제, 원본 열 유지·출력 열 선택, 같은 집·중복 주소 자동 묶기, UTF-8/CP949 자동 판별, `모호` 후보 수동 확정, 2층 추천 채택, `.xlsx`/CSV/TSV/JSONL 내보내기, 예제 엑셀 제공)
+  - 로컬 HTTP API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`)
   - 헤더 길이 제한(`take`), DNS 리바인딩 방지용 `Host` 검증(`403`), 워커 패닉 복구(`catch_unwind`), 스트리밍 일괄 파싱·응답 직접 기록 적용
+- **영문 도로명주소·정부 코드·실시간 자동완성 및 캐시 v2 (`kaddr-core`)**
+  - `AddressEntry::english_road_address`, `road_code`, `emd_seq`, `legal_dong_code`, `pnu` 및 `AddressDb::autocomplete` 추가
+  - 바이너리 캐시 v2(로마자 도로명 포함, 기존 v1 캐시 하위 호환 로드 유지)
 - **2층 점수 기반 유연 추천 엔진 (`AddressDb::suggest`, `kaddr search --suggest`, `kaddr-eval suggest`)**
   - 1층 엄격 조회 결과를 변경하지 않으면서 어순 뒤바뀜·도로명 접미사 생략·심한 오타·번호 누락 입력에 상위 후보와 적합도 점수·근거를 제안
   - Test 1,668건 기준 Hit@1 95.9%·Hit@5 96.8%, 1층 `없음` 구제율 93.1%, 건당 평균 0.33ms
