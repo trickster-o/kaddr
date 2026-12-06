@@ -1,0 +1,160 @@
+//! 주소DB에 없는 도로명을 오타로 보고 고쳐 읽기.
+//!
+//! 도로명주소·지번·건물명 어느 것으로도 찾지 못했고, 건물번호 앞의 이름이 주소DB에 없을 때만 쓴다.
+//! 고쳐 읽는 차이는 두 가지다.
+//!
+//! - 한 글자에서 초성·중성·종성 가운데 하나만 다름 (`세종대러` → `세종대로`, `백율로` → `백률로`)
+//! - 숫자 뒤의 `번길`과 `길` (`사직로8번길` → `사직로8길`)
+//!
+//! 숫자·영문은 고치지 않는다(`1길`과 `11길`은 다른 도로다). 적은 지역에 그 건물번호가 있는 도로명만 후보로
+//! 남긴다. 법정동·법정리·행정동 이름과도 그만큼 가깝고(`남산뢔` → `남산로`·`남산리`) 그 이름으로 읽은 지번이
+//! 적은 지역에 있으면 지번주소를 잘못 적었을 수도 있어 고치지 않는다.
+
+use crate::db::AddressDb;
+use crate::index::{ADMIN, PLACE, ROAD};
+
+use super::road::numbered_after;
+
+/// 적은 이름과 비슷한 이름.
+#[derive(Default)]
+struct Similar<'a> {
+    roads: Vec<&'a str>,
+    /// 도로명이 아닌 법정동·법정리·행정동 이름
+    places: Vec<&'a str>,
+}
+
+/// 고쳐 읽을 자리와 그 자리에 들어갈 수 있는 도로명.
+pub(super) struct TypoRoads<'a> {
+    pub at: usize,
+    pub roads: Vec<&'a str>,
+}
+
+impl AddressDb {
+    /// 건물번호 앞의, 주소DB에 없는 이름을 고쳐 읽을 수 있는 도로명. 적은 지역에 그 건물번호가 있는
+    /// 도로명만 둔다. 앞에서부터 처음으로 그런 도로명이 있는 자리를 돌려준다.
+    pub(super) fn typo_roads<'a>(
+        &'a self,
+        tokens: &[&'a str],
+        references: &[&str],
+    ) -> Option<TypoRoads<'a>> {
+        (0..tokens.len()).find_map(|at| {
+            let written = tokens[at];
+            if numbered_after(tokens, at).is_none() || self.names.lookup(written).is_some() {
+                return None;
+            }
+            let similar = self.similar_names(written);
+            let jibun_reading = similar.places.iter().any(|&place| {
+                let mut read = tokens.to_vec();
+                read[at] = place;
+                self.search_jibun(&read, references, &mut Vec::new())
+                    .is_some_and(|draft| !draft.found.is_empty())
+            });
+            if jibun_reading {
+                return None;
+            }
+            let roads: Vec<&str> = similar
+                .roads
+                .into_iter()
+                .filter(|road| {
+                    self.road_part_at(tokens, at, road).is_some_and(|part| {
+                        let draft = self.search_road(&part, tokens, references, Vec::new());
+                        !draft.found.is_empty()
+                    })
+                })
+                .collect();
+            (!roads.is_empty()).then_some(TypoRoads { at, roads })
+        })
+    }
+
+    /// 한 자모만 다른 도로명·동·리 이름과 `번길`·`길`만 다른 도로명.
+    fn similar_names(&self, written: &str) -> Similar<'_> {
+        let index = self.index();
+        let mut similar = Similar::default();
+        for sym in self.typo_index().one_syllable_apart(written) {
+            let name = self.names.get(sym);
+            if !one_jamo_apart(written, name) {
+                continue;
+            }
+            let kinds = index.kinds_of(sym);
+            // 동 이름이기도 한 도로명(`세종로`)은 도로명으로 찾을 때 지번으로도 맞춰 본다.
+            if kinds & ROAD != 0 {
+                similar.roads.push(name);
+            } else if kinds & (PLACE | ADMIN) != 0 {
+                similar.places.push(name);
+            }
+        }
+        let other = gil_variant(written).and_then(|name| self.names.lookup(&name));
+        if let Some(sym) = other.filter(|&sym| index.kinds_of(sym) & ROAD != 0) {
+            similar.roads.push(self.names.get(sym));
+        }
+        similar
+    }
+}
+
+/// 한 글자에서만 다르고, 그 글자는 둘 다 한글 음절이며 초성·중성·종성 가운데 하나만 다른지.
+fn one_jamo_apart(a: &str, b: &str) -> bool {
+    let mut b_chars = b.chars();
+    let mut differ = 0;
+    for x in a.chars() {
+        let Some(y) = b_chars.next() else {
+            return false;
+        };
+        if x == y {
+            continue;
+        }
+        differ += 1;
+        let one = match (syllable(x), syllable(y)) {
+            (Some(x), Some(y)) => x.iter().zip(&y).filter(|(p, q)| p != q).count() == 1,
+            _ => false,
+        };
+        if differ > 1 || !one {
+            return false;
+        }
+    }
+    differ == 1 && b_chars.next().is_none()
+}
+
+/// 한글 음절의 (초성, 중성, 종성) 번호. 음절이 아니면 `None`.
+fn syllable(c: char) -> Option<[u32; 3]> {
+    let code = u32::from(c).checked_sub(u32::from('가'))?;
+    (code < 11_172).then_some([code / 588, code / 28 % 21, code % 28])
+}
+
+/// 숫자 뒤의 `번길`을 `길`로, `길`을 `번길`로 바꾼 이름 (`사직로8번길` ↔ `사직로8길`).
+fn gil_variant(name: &str) -> Option<String> {
+    let after_digit = |stem: &str| stem.ends_with(|c: char| c.is_ascii_digit());
+    if let Some(stem) = name.strip_suffix("번길") {
+        return after_digit(stem).then(|| format!("{stem}길"));
+    }
+    let stem = name.strip_suffix('길')?;
+    after_digit(stem).then(|| format!("{stem}번길"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_jamo_apart_allows_a_single_initial_vowel_or_final() {
+        assert!(one_jamo_apart("세종대러", "세종대로"));
+        assert!(one_jamo_apart("백율로", "백률로"));
+        assert!(one_jamo_apart("중아로", "중앙로"));
+        assert!(one_jamo_apart("중성로32번갈", "중성로32번길"));
+        // 두 자모 이상, 두 글자 이상, 숫자·영문 차이는 고치지 않는다.
+        assert!(!one_jamo_apart("세종대러", "세종대"));
+        assert!(!one_jamo_apart("역삼둥", "역삼로"));
+        assert!(!one_jamo_apart("세종대러", "새종대로"));
+        assert!(!one_jamo_apart("가나로1길", "가나로2길"));
+        assert!(!one_jamo_apart("가나A로", "가나B로"));
+        assert!(!one_jamo_apart("세종로", "세종대로"));
+        assert!(!one_jamo_apart("세종대로", "세종대로"));
+    }
+
+    #[test]
+    fn gil_and_beongil_swap_only_after_a_number() {
+        assert_eq!(gil_variant("사직로8번길").as_deref(), Some("사직로8길"));
+        assert_eq!(gil_variant("사직로8길").as_deref(), Some("사직로8번길"));
+        assert_eq!(gil_variant("가로수길"), None);
+        assert_eq!(gil_variant("세종대로"), None);
+    }
+}

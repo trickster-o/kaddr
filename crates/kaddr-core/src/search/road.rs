@@ -27,37 +27,37 @@ pub(super) struct RoadPart<'t> {
 impl AddressDb {
     /// 도로명 다음에 건물번호가 오는 첫 위치를 찾는다.
     pub(super) fn find_road_part<'t>(&self, tokens: &[&'t str]) -> Option<RoadPart<'t>> {
-        (0..tokens.len()).find_map(|at| {
-            let road = tokens[at];
-            let (level, number_at) = match tokens.get(at + 1).and_then(|t| parse_level(t)) {
-                Some(level) => (level, at + 2),
-                None => (BuildingLevel::Ground, at + 1),
-            };
-            let (number, glued) = strip_beonji(tokens.get(number_at)?);
-            let (main_no, sub_no) = parse_building_number(number)?;
-            let spaced = !glued && tokens.get(number_at + 1) == Some(&"번지");
-            let beonji = glued || spaced;
-            // 이름 조회는 뒤에 건물번호가 올 때만 한다. 대부분의 토큰은 건물번호 앞이 아니다.
-            let kinds = self.name_kinds(road);
-            if kinds & ROAD == 0 {
-                return None;
-            }
-            let also_place = kinds & (PLACE | ADMIN) != 0;
-            // `번지`는 지번에 붙이는 말이고, 앞을 0으로 채운 번호(`0062`)는 건물번호 표기가 아니다.
-            // 동·리 이름이기도 한 도로명(`세종로`, `남성로`)이면 지번으로 읽게 둔다.
-            if (beonji || number.starts_with('0')) && also_place {
-                return None;
-            }
-            Some(RoadPart {
-                at,
-                road,
-                level,
-                main_no,
-                sub_no,
-                beonji,
-                next: number_at + 1 + usize::from(spaced),
-                also_place,
-            })
+        (0..tokens.len()).find_map(|at| self.road_part_at(tokens, at, tokens[at]))
+    }
+
+    /// `at` 자리를 도로명 `road`로 읽고 그 뒤의 건물번호를 읽는다. `road`가 주소DB의 도로명이 아니면 `None`.
+    pub(super) fn road_part_at<'t>(
+        &self,
+        tokens: &[&'t str],
+        at: usize,
+        road: &'t str,
+    ) -> Option<RoadPart<'t>> {
+        let numbered = numbered_after(tokens, at)?;
+        // 이름 조회는 뒤에 건물번호가 올 때만 한다. 대부분의 토큰은 건물번호 앞이 아니다.
+        let kinds = self.name_kinds(road);
+        if kinds & ROAD == 0 {
+            return None;
+        }
+        let also_place = kinds & (PLACE | ADMIN) != 0;
+        // `번지`는 지번에 붙이는 말이고, 앞을 0으로 채운 번호(`0062`)는 건물번호 표기가 아니다.
+        // 동·리 이름이기도 한 도로명(`세종로`, `남성로`)이면 지번으로 읽게 둔다.
+        if (numbered.beonji || numbered.zero_padded) && also_place {
+            return None;
+        }
+        Some(RoadPart {
+            at,
+            road,
+            level: numbered.level,
+            main_no: numbered.main_no,
+            sub_no: numbered.sub_no,
+            beonji: numbered.beonji,
+            next: numbered.next,
+            also_place,
         })
     }
 
@@ -183,4 +183,35 @@ impl AddressDb {
             |n| format!("같은 도로명·건물번호가 {n}곳에 있습니다"),
         )
     }
+}
+
+/// 토큰 `at` 뒤에 적힌 건물번호. 사이의 `지하`·`지상`과 뒤의 `번지`도 읽는다.
+pub(super) struct Numbered {
+    pub level: BuildingLevel,
+    pub main_no: u32,
+    pub sub_no: u32,
+    /// 건물번호 뒤에 `번지`를 붙였거나 띄어 썼는지
+    pub beonji: bool,
+    /// 앞을 0으로 채운 번호인지 (`0062`)
+    pub zero_padded: bool,
+    /// 건물번호 다음 토큰의 위치
+    pub next: usize,
+}
+
+pub(super) fn numbered_after(tokens: &[&str], at: usize) -> Option<Numbered> {
+    let (level, number_at) = match tokens.get(at + 1).and_then(|t| parse_level(t)) {
+        Some(level) => (level, at + 2),
+        None => (BuildingLevel::Ground, at + 1),
+    };
+    let (number, glued) = strip_beonji(tokens.get(number_at)?);
+    let (main_no, sub_no) = parse_building_number(number)?;
+    let spaced = !glued && tokens.get(number_at + 1) == Some(&"번지");
+    Some(Numbered {
+        level,
+        main_no,
+        sub_no,
+        beonji: glued || spaced,
+        zero_padded: number.starts_with('0'),
+        next: number_at + 1 + usize::from(spaced),
+    })
 }

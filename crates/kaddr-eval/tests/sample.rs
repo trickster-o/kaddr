@@ -127,8 +127,9 @@ fn baseline_scores() {
         let t = tally(kind);
         assert_eq!(t.confirmed_correct, t.n, "{kind}");
     }
-    // 오타는 아직 처리하지 못한다.
-    assert!(tally("typo").top1 < 6);
+    // 도로명의 한 자모 오타는 고쳐 읽는다.
+    let typo = tally("typo");
+    assert_eq!((typo.n, typo.confirmed_correct), (6, 6));
     // 확정했는데 틀린 경우는 없어야 한다.
     let total = report.total();
     assert_eq!(total.confirmed, total.confirmed_correct);
@@ -152,5 +153,7 @@ fn baseline_scores() {
         !table.contains("옛 시도명"),
         "0건인 변형은 표에 넣지 않는다"
     );
-    assert!(report.misses().contains("[도로명 오타 1자]"));
+    // 샘플 데이터의 변형은 모두 1순위로 찾는다. 실패 예 형식은 `report` 단위 테스트에서 본다.
+    let misses = report.misses();
+    assert!(misses.is_empty(), "{misses}");
 }

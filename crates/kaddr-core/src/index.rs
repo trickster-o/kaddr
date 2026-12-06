@@ -70,6 +70,59 @@ pub(crate) struct Index {
     pub(crate) building_start: Vec<u32>,
 }
 
+/// 오타를 고쳐 읽을 때 견줄 이름(도로명·법정동·법정리·행정동)의 색인.
+///
+/// 이름마다 한글 음절을 하나씩 비운 키를 둔다(`세종대로` → `_종대로`, `세_대로`, `세종_로`, `세종대_`).
+/// 한 글자만 다른 두 이름은 그 글자를 비운 키가 같으므로, 적은 이름의 키로 찾은 이름만 견주면 된다.
+/// 캐시에 넣지 않고 처음 쓸 때 만든다.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TypoIndex {
+    /// (키의 해시, 이름 번호). 해시 순.
+    by_key: Vec<(u32, Sym)>,
+}
+
+impl TypoIndex {
+    pub fn build(db: &AddressDb) -> TypoIndex {
+        let index = db.index();
+        let mut by_key = Vec::new();
+        for sym in 0..crate::db::to_u32(db.names.len()) {
+            if index.kinds_of(sym) & (ROAD | PLACE | ADMIN) != 0 {
+                let name = db.names.get(sym);
+                by_key.extend(blank_keys(name).map(|key| (key, sym)));
+            }
+        }
+        by_key.sort_unstable();
+        TypoIndex { by_key }
+    }
+
+    /// `name`과 한글 음절 하나를 빼고 같은 이름의 번호. 해시만 같은 이름이 섞일 수 있다.
+    pub fn one_syllable_apart<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Sym> + 'a {
+        blank_keys(name).flat_map(|key| {
+            let start = self.by_key.partition_point(|&(k, _)| k < key);
+            self.by_key[start..]
+                .iter()
+                .take_while(move |&&(k, _)| k == key)
+                .map(|&(_, sym)| sym)
+        })
+    }
+}
+
+/// 한글 음절을 하나씩 비운 키의 해시 (FNV-1a).
+fn blank_keys(name: &str) -> impl Iterator<Item = u32> + '_ {
+    let syllable = |c: char| ('가'..='힣').contains(&c);
+    name.char_indices()
+        .filter(move |&(_, c)| syllable(c))
+        .map(move |(at, _)| {
+            let hash = name
+                .char_indices()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, (i, c)| {
+                    let c = if i == at { '_' } else { c };
+                    (hash ^ u64::from(u32::from(c))).wrapping_mul(0x0100_0000_01b3)
+                });
+            (hash ^ (hash >> 32)) as u32
+        })
+}
+
 impl Index {
     pub fn build(db: &AddressDb) -> Index {
         let n_addr = db.addrs.len();

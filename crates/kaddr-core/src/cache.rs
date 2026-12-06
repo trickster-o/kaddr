@@ -294,6 +294,7 @@ impl AddressDb {
             extras,
             registry_names,
             index,
+            typo_index: OnceLock::new(),
         })
     }
 }

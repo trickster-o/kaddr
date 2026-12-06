@@ -589,7 +589,7 @@ mod tests {
     #[test]
     fn file_mode_does_not_stop_on_quit_words() {
         let out = run(
-            "가나다로 12\r\n\n  가나도로 12  \nq\n종료\n가나다로 15-3\n",
+            "가나다로 12\r\n\n  하늘로 12  \nq\n종료\n가나다로 15-3\n",
             false,
             false,
             OutputFormat::Text,
@@ -599,7 +599,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("입력        가나도로 12\n상태        없음\n"),
+            out.contains("입력        하늘로 12\n상태        없음\n"),
             "{out}"
         );
         assert!(out.contains("처리 코드   unknown_road"), "{out}");

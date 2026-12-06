@@ -396,14 +396,10 @@ fn road_address_comes_first() {
 #[test]
 fn not_handled_yet() {
     let db = sample();
-    // 오타
-    let result = db.search("가나도로 12");
+    // 두 글자 이상 틀린 오타
+    let result = db.search("가너도로 12");
     assert_eq!(result.status, Status::NotFound);
-    assert!(result.reason.is_some());
-    assert_eq!(
-        db.search("가나도로 12").reason.as_deref(),
-        Some("도로명을 찾지 못했습니다")
-    );
+    assert_eq!(result.reason.as_deref(), Some("도로명을 찾지 못했습니다"));
     assert_eq!(
         db.search("가나다로 3층").reason.as_deref(),
         Some("도로명 '가나다로' 바로 뒤에 건물번호가 없습니다")
@@ -430,8 +426,9 @@ fn codes_tell_how_and_why() {
         ),
         // 폐지된 주소는 적재하지 않으므로 없는 건물번호다.
         ("가나다로 99", Code::NoSuchNumber, None),
-        ("가나도로 12", Code::UnknownRoad, None),
-        ("가상구 가나도로12", Code::UnknownRoad, None),
+        ("가나도로 12", Code::CorrectedRoad, None),
+        ("하늘로 12", Code::UnknownRoad, None),
+        ("가상구 하늘로12", Code::UnknownRoad, None),
         ("서울특별시 가상구 가나다로", Code::MissingNumber, None),
         (
             "서울특별시 가상구 가상동",
@@ -2023,4 +2020,99 @@ fn hanja_tells_same_named_ri_apart() {
         confirmed_mgmt_no(&db, "누리시 새터면 가람(佳)리 5"),
         GARAM_FINE
     );
+}
+
+/// 오타를 고쳐 읽는 시험용 데이터. 가상도 누리시의 새터면(들판로)과 새터동(별빛로8길, 가람로, 가름로).
+fn typo_roads() -> AddressDb {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "459903000011|들판로|A|01|가상도|A|누리시|A|새터면|A|0|310|0||||
+459903000012|별빛로8길|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+459903000013|가람로|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+459903000014|가름로|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "4599031021000300000000011|459903000011|01|0|7|0|09981||||0
+4599031021000400000000011|459903000011|01|0|12|0|09981||||0
+4599031021000120000000011|459903000011|01|0|20|0|09981||||0
+4599010100000100000000011|459903000012|01|0|5|0|09982||||0
+4599010100000200000000011|459903000013|01|0|5|0|09982||||0
+4599010100000210000000011|459903000014|01|0|5|0|09982||||0
+4599010100000220000000011|459903000013|01|0|9|0|09982||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "4599031021000300000000011|1|4599031021|가상도|누리시|새터면|들판리|0|30|0|1
+4599031021000400000000011|1|4599031021|가상도|누리시|새터면|들판리|0|40|0|1
+4599031021000120000000011|1|4599031021|가상도|누리시|새터면|들판리|0|12|0|1
+4599010100000100000000011|1|4599010100|가상도|누리시|새터동||0|10|0|1
+4599010100000200000000011|1|4599010100|가상도|누리시|새터동||0|20|0|1
+4599010100000210000000011|1|4599010100|가상도|누리시|새터동||0|21|0|1
+4599010100000220000000011|1|4599010100|가상도|누리시|새터동||0|22|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn one_jamo_typo_in_a_road_name_is_corrected() {
+    let db = typo_roads();
+    for (input, road, mgmt) in [
+        (
+            "누리시 새터면 들판러 7",
+            "들판러 → 들판로",
+            "4599031021000300000000011",
+        ),
+        ("가럼로 9", "가럼로 → 가람로", "4599010100000220000000011"),
+        // 숫자 뒤의 `번길`과 `길`
+        (
+            "별빛로8번길 5",
+            "별빛로8번길 → 별빛로8길",
+            "4599010100000100000000011",
+        ),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(result.status, Status::Confirmed, "{input}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+        let line = format!("도로명 오타로 보고 고쳐 읽음: {road}");
+        assert!(result.explanation.contains(&line), "{input}: {result:?}");
+    }
+    assert_eq!(
+        db.search("누리시 새터면 들판러 7, 2층")
+            .normalized()
+            .as_deref(),
+        Some("가상도 누리시 새터면 들판로 7, 2층")
+    );
+}
+
+#[test]
+fn typo_is_not_guessed_when_unsure() {
+    let db = typo_roads();
+    // 가람로 5와 가름로 5가 모두 있으면 둘 다 후보로 둔다.
+    let result = db.search("가럼로 5");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
+    assert_eq!(result.candidates.len(), 2);
+    assert!(
+        result
+            .explanation
+            .iter()
+            .any(|line| line.contains("오타로 볼 수 있는 도로명이 여럿")),
+        "{result:?}"
+    );
+    // 들판리 12도 있어서 지번을 잘못 적었을 수도 있다.
+    assert_eq!(db.search("새터면 들판러 12").code, Code::UnknownRoad);
+    // 그 건물번호가 없는 도로명으로는 고치지 않는다.
+    assert_eq!(db.search("새터면 들판러 99").code, Code::UnknownRoad);
+    // 적은 지역에 없는 도로명으로는 고치지 않는다.
+    assert_eq!(db.search("새터면 가럼로 9").code, Code::UnknownRoad);
+    // 주소DB에 있는 도로명은 번호가 없어도 다른 도로명으로 고치지 않는다.
+    assert_eq!(db.search("가름로 9").code, Code::NoSuchNumber);
 }

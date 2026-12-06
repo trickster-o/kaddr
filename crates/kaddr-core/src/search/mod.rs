@@ -16,8 +16,9 @@
 //! - 매칭된 건물번호·지번 뒤 토큰의 상세주소 분리(`detail` 모듈)
 //! - 결과를 어떻게 얻었는지, 왜 하나로 정하지 못했는지를 나눈 처리 코드([`Code`])
 //! - `번지`를 붙인 지번(`77-6번지`, `77번지 6호`)과 도로명 건물번호 뒤에 잘못 붙인 `번지`
+//! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`(`typo` 모듈)
 //!
-//! 아직 처리하지 않는 입력: 오타.
+//! 아직 처리하지 않는 입력: 자모 둘 이상이 틀리거나 글자가 빠진 오타, 건물번호와 붙여 쓴 도로명의 오타.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
 
 mod building;
@@ -25,6 +26,7 @@ mod jibun;
 mod region;
 mod road;
 mod tokenize;
+mod typo;
 
 use std::cmp::Ordering;
 
@@ -35,6 +37,8 @@ use crate::model::EmdKind;
 
 pub use tokenize::parse_building_number;
 pub(crate) use tokenize::strip_parentheses;
+
+use road::RoadPart;
 
 use tokenize::{
     glued_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list, split_jibun_tail,
@@ -80,6 +84,8 @@ pub enum Code {
     Jibun,
     /// 확정: 도로명·지번 없이 지역과 건물명으로 찾았다.
     BuildingName,
+    /// 확정: 주소DB에 없는 도로명을 오타로 보고 고쳐 읽어 찾았다. 고친 내용은 설명에 남는다.
+    CorrectedRoad,
     /// 모호: 후보가 여러 지역(시도·시군구·읍면)에 걸쳐 있다. 지역을 더 적으면 좁혀진다.
     MultipleRegions,
     /// 모호: 후보가 한 지역 안에 여럿이다 (같은 지번의 여러 건물 등). 건물명을 적으면 좁혀질 수 있다.
@@ -107,6 +113,7 @@ impl Code {
             Code::Road => "road",
             Code::Jibun => "jibun",
             Code::BuildingName => "building_name",
+            Code::CorrectedRoad => "corrected_road",
             Code::MultipleRegions => "multiple_regions",
             Code::MultipleBuildings => "multiple_buildings",
             Code::NotInRegion => "not_in_region",
@@ -125,6 +132,7 @@ impl Code {
             Code::Road => "도로명주소로 찾음",
             Code::Jibun => "지번주소로 찾음",
             Code::BuildingName => "건물명으로 찾음",
+            Code::CorrectedRoad => "도로명 오타를 고쳐 찾음",
             Code::MultipleRegions => "여러 지역에 후보 있음",
             Code::MultipleBuildings => "한 지역에 후보 여럿",
             Code::NotInRegion => "적은 지역에 없음",
@@ -140,7 +148,9 @@ impl Code {
     /// 이 코드의 상태.
     pub fn status(self) -> Status {
         match self {
-            Code::Road | Code::Jibun | Code::BuildingName => Status::Confirmed,
+            Code::Road | Code::Jibun | Code::BuildingName | Code::CorrectedRoad => {
+                Status::Confirmed
+            }
             Code::MultipleRegions | Code::MultipleBuildings => Status::Ambiguous,
             Code::NotInRegion
             | Code::NoSuchNumber
@@ -153,10 +163,11 @@ impl Code {
     }
 
     /// 모든 코드. 상태 순(확정, 모호, 없음)이다.
-    pub const ALL: [Code; 12] = [
+    pub const ALL: [Code; 13] = [
         Code::Road,
         Code::Jibun,
         Code::BuildingName,
+        Code::CorrectedRoad,
         Code::MultipleRegions,
         Code::MultipleBuildings,
         Code::NotInRegion,
@@ -258,19 +269,77 @@ impl AddressDb {
         }
 
         let base_len = explanation.len();
-        let Some(road) = self.find_road_part(&tokens) else {
-            // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
-            if let Some(by_jibun) = self.search_jibun(&tokens, &references, &mut explanation) {
-                return by_jibun.finish();
-            }
-            explanation.truncate(base_len);
-            if let Some(by_name) = self.search_name(&tokens, &explanation) {
-                return by_name;
-            }
-            let (code, reason) = self.why_unread(&tokens);
+        if let Some(road) = self.find_road_part(&tokens) {
+            return self.search_by_road(&road, &tokens, &references, explanation, base_len);
+        }
+        // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
+        if let Some(by_jibun) = self.search_jibun(&tokens, &references, &mut explanation) {
+            return by_jibun.finish();
+        }
+        explanation.truncate(base_len);
+        if let Some(by_name) = self.search_name(&tokens, &explanation) {
+            return by_name;
+        }
+        let (code, reason) = self.why_unread(&tokens);
+        // 번호 앞의 이름을 모르면 도로명 오타인지 본다.
+        let typo = (code == Code::UnknownRoad)
+            .then(|| self.typo_roads(&tokens, &references))
+            .flatten();
+        let Some(typo) = typo else {
             return not_found(explanation, code, reason);
         };
-        let by_road = self.search_road(&road, &tokens, &references, explanation);
+        let written = tokens[typo.at];
+        if let [road] = typo.roads[..] {
+            explanation.push(format!("도로명 오타로 보고 고쳐 읽음: {written} → {road}"));
+            tokens[typo.at] = road;
+            if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
+                let mut result =
+                    self.search_by_road(&road, &tokens, &references, explanation, base_len);
+                if result.code == Code::Road {
+                    result.code = Code::CorrectedRoad;
+                }
+                return result;
+            }
+            return not_found(explanation, code, reason);
+        }
+        // 고쳐 읽을 수 있는 도로명이 여럿이면 모두 후보로 둔다.
+        explanation.push(format!(
+            "도로명 오타로 볼 수 있는 도로명이 여럿: {written} → {}",
+            typo.roads.join(", ")
+        ));
+        let mut found = Vec::new();
+        let mut next = typo.at + 1;
+        for road in typo.roads {
+            if let Some(road) = self.road_part_at(&tokens, typo.at, road) {
+                next = road.next;
+                found.extend(
+                    self.search_road(&road, &tokens, &references, Vec::new())
+                        .found,
+                );
+            }
+        }
+        found.sort_by(region_order);
+        Draft::new(
+            found,
+            explanation,
+            &tokens[next..],
+            Code::CorrectedRoad,
+            || (code, reason),
+            |n| format!("오타로 볼 수 있는 도로명이 여럿이라 후보가 {n}곳입니다"),
+        )
+        .finish()
+    }
+
+    /// 도로명·건물번호로 찾는다. 같은 입력을 지번으로도 읽을 수 있으면 지번으로도 찾아 맞춰 본다.
+    fn search_by_road<'a>(
+        &'a self,
+        road: &RoadPart<'_>,
+        tokens: &[&str],
+        references: &[&str],
+        explanation: Vec<String>,
+        base_len: usize,
+    ) -> MatchResult<'a> {
+        let by_road = self.search_road(road, tokens, references, explanation);
         if by_road.status() != Status::NotFound {
             // 도로명 앞에 지번이 있거나(`봉선동 1028-10 봉선중앙로 63`), 도로명이 동 이름이기도 해서
             // 같은 토큰을 지번으로도 읽을 수 있으면(`남성로 62`) 지번으로도 찾아 맞춰 본다.
@@ -287,7 +356,7 @@ impl AddressDb {
                 return by_road.finish();
             };
             let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
-            return match self.search_jibun(&tokens, &references, &mut jibun_explanation) {
+            return match self.search_jibun(tokens, references, &mut jibun_explanation) {
                 Some(by_jibun) if by_jibun.status() != Status::NotFound => {
                     reconcile(by_road, &by_jibun, &jibun.text(), jibun.at == road.at).finish()
                 }
@@ -296,7 +365,7 @@ impl AddressDb {
         }
         // 지번으로도 못 찾으면 도로명 쪽 이유를 알린다.
         let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
-        match self.search_jibun(&tokens, &references, &mut jibun_explanation) {
+        match self.search_jibun(tokens, references, &mut jibun_explanation) {
             Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun.finish(),
             _ => by_road.finish(),
         }

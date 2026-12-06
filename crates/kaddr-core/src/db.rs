@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use crate::error::{Error, Result};
 use crate::format::{self, RoadParts};
-use crate::index::{Index, NONE};
+use crate::index::{Index, NONE, TypoIndex};
 use crate::model::{BuildingLevel, EmdKind, Jibun};
 use crate::parse::{self, Ctx, FileKind, Row};
 use crate::pool::{EMPTY, StrPool, Sym};
@@ -143,6 +143,8 @@ pub struct AddressDb {
     pub(crate) registry_names: Vec<(u32, Sym)>,
     /// 처음 찾을 때 만든다. 데이터를 더하면 지운다.
     pub(crate) index: OnceLock<Index>,
+    /// 도로명 오타를 처음 고쳐 읽을 때 만든다. 데이터를 더하면 지운다.
+    pub(crate) typo_index: OnceLock<TypoIndex>,
 }
 
 /// 도로명주소 한 건. 주소DB 안의 값을 가리키기만 하므로 복사해도 싸다.
@@ -455,6 +457,7 @@ impl AddressDb {
     /// 파일 하나의 행을 더한다. 테이블 종류와 행 수를 돌려준다. 빈 파일은 도로명주소 0건으로 본다.
     fn add_rows(&mut self, text: &str, label: &str) -> Result<(FileKind, usize)> {
         self.index = OnceLock::new();
+        self.typo_index = OnceLock::new();
         let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
         let mut rows = 0;
         let kind = parse::visit_rows(text, label, |row, ctx| {
@@ -693,6 +696,10 @@ impl AddressDb {
 
     pub(crate) fn index(&self) -> &Index {
         self.index.get_or_init(|| Index::build(self))
+    }
+
+    pub(crate) fn typo_index(&self) -> &TypoIndex {
+        self.typo_index.get_or_init(|| TypoIndex::build(self))
     }
 }
 
