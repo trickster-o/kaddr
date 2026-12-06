@@ -146,6 +146,39 @@ fn detail_address_is_split_and_written_officially() {
 }
 
 #[test]
+fn shop_style_detail_addresses() {
+    let db = sample();
+    // 지상층, 층 뒤의 하이픈 호수, 건물 부분 동
+    for (input, text) in [
+        ("가나다로 12, 지상2층", "2층"),
+        ("가나다로 12, 1층 114-2호", "1층 114-2호"),
+        ("가나다로 12, 지층 B01호", "지하1층 B01호"),
+        ("가나다로 12, 상가동 1층 102호", "상가동 1층 102호"),
+        ("가나다로 12, 1 층", "1층"),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.status, Status::Confirmed, "{input}");
+        assert_eq!(result.detail.text(), text, "{input}");
+        assert!(
+            result.detail.other.is_empty(),
+            "{input}: {:?}",
+            result.detail
+        );
+    }
+    // 여러 개를 적은 호는 하나를 골라 넣지 않고 그대로 둔다.
+    let result = db.search("가나다로 12, 1층 102,103호");
+    assert_eq!(result.detail.text(), "1층");
+    assert_eq!(result.detail.other, ["102", "103호"]);
+    assert!(
+        result
+            .normalized()
+            .is_some_and(|n| n.contains(", 1층") && !n.contains("103호")),
+        "{:?}",
+        result.normalized()
+    );
+}
+
+#[test]
 fn ignores_unknown_parts_and_says_so() {
     let db = sample();
     let result = db.search("어딘가 가상구 가나다로 12");

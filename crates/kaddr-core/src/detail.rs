@@ -13,15 +13,19 @@
 //!
 //! | 입력 | 파싱 결과 |
 //! |---|---|
-//! | `101동`, `A동`, `가동` | 동 |
-//! | `3층`, `지하1층`, `지하 1층`, `B1층` | 층 (지하는 음수) |
-//! | `1203호`, `B101호` | 호 |
+//! | `101동`, `A동`, `가동`, `제1동` | 동 |
+//! | `상가동`, `상가1동`, `주건축물제1동` | 동 (건물 부분 이름) |
+//! | `3층`, `지상3층`, `지하1층`, `지하 1층`, `지1층`, `B1층`, `B1`, `지층` | 층 (지하는 음수) |
+//! | `1203호`, `B101호`, `B-141호` | 호 |
 //! | `101동1203호`, `3층301호` | 붙여 쓴 동·층·호 |
+//! | `1 층`, `102 호` | 단위만 띄어 쓴 층·호 |
 //! | `101-1203` | 동·호 (공식 줄임 표기) |
+//! | `1층 114-2호` | 층·호 (동·층 뒤의 하이픈 번호는 호수) |
 //! | 후보의 건물명·공동주택명 | 건물명 (공백 무시 비교) |
 //! | 후보의 법정동명 | 참고항목 (괄호 없이 적힌 경우) |
 //!
-//! 숫자만 있는 토큰(`1203`)처럼 판별할 수 없는 값은 버리지 않고 [`Detail::other`]에 남긴다.
+//! 숫자만 있는 토큰(`1203`)처럼 판별할 수 없는 값, `1층일부`의 `일부` 같은 보조어, 여러 개나 범위로 적은
+//! 층·호(`104 105호`, `1~3층`)는 버리지 않고 [`Detail::other`]에 남긴다.
 
 use std::fmt::Write as _;
 
@@ -116,60 +120,279 @@ pub(crate) fn name_key(name: &str) -> String {
 
 /// 토큰들을 이어 붙인 문자열이 이름과 같은지 [`name_key`]로 비교한다.
 pub(crate) fn same_name(parts: &[&str], name: &str) -> bool {
-    let key = name_key(name);
-    let written = parts
-        .iter()
-        .flat_map(|p| p.chars())
-        .filter(|&c| !c.is_whitespace() && c != ',');
-    !key.is_empty() && written.eq(key.chars())
+    let keep = |c: &char| !c.is_whitespace() && *c != ',';
+    let written = parts.iter().flat_map(|p| p.chars()).filter(keep);
+    if name.contains('(') {
+        let key = name_key(name);
+        return !key.is_empty() && written.eq(key.chars());
+    }
+    // 괄호가 없으면 키를 만들지 않고 바로 비교한다.
+    let mut key = name.chars().filter(keep).peekable();
+    key.peek().is_some() && written.eq(key)
 }
 
 /// 건물명으로 매칭할 최대 토큰 수 (`가나 다라 아파트`처럼 띄어 쓴 이름)
 pub(crate) const MAX_NAME_TOKENS: usize = 5;
 
 /// 건물번호 뒤에 남은 토큰을 상세주소로 분리한다.
+///
+/// 같은 층이나 호를 여러 개 적었으면(`104 105호`, `1 2층`, `102호 103호`) 하나를 골라 채우지 않고
+/// 그 토큰들을 [`Detail::other`]에 그대로 둔다. 범위(`1~3층`)도 읽지 않고 그대로 둔다.
 pub(crate) fn split(tokens: &[&str], names: &KnownNames<'_>) -> Detail {
     let mut detail = Detail::default();
+    if tokens.is_empty() {
+        return detail;
+    }
+    let mut items = read_items(tokens, names);
+    mark_lists(&mut items);
+    for item in items {
+        match item.kind {
+            Kind::Units(parts) => detail.apply(parts),
+            Kind::Name(name) => detail.building_name = Some(name.to_owned()),
+            Kind::Reference(name) => detail.reference = Some(name.to_owned()),
+            Kind::Number | Kind::Listed | Kind::Other => {
+                if item.piece {
+                    detail.other.push(item.text.to_owned());
+                } else {
+                    let words = &tokens[item.at..item.at + item.len];
+                    detail.other.extend(words.iter().map(|w| (*w).to_owned()));
+                }
+            }
+        }
+    }
+    detail
+}
+
+/// 상세주소를 읽은 단위. 토큰 하나, 띄어 쓴 두세 토큰(`지하 1층`, `102 호`), 또는 토큰의 일부.
+struct Item<'t, 'n> {
+    at: usize,
+    len: usize,
+    /// 첫 토큰, 또는 토큰의 일부
+    text: &'t str,
+    /// 토큰 하나를 나눈 일부인지 (`1층일부`의 `1층`, `일부`)
+    piece: bool,
+    /// 단위 없이 번호만 적었는지 (`104`, `B101`, `1-13`, `지상1`)
+    bare: bool,
+    /// `101-1203`처럼 동·호를 하이픈으로 이은 줄임 표기로 읽었는지
+    short_form: bool,
+    kind: Kind<'n>,
+}
+
+enum Kind<'n> {
+    Units(Vec<Part>),
+    /// 동·층·호로 읽지 못한 번호
+    Number,
+    Name(&'n str),
+    Reference(&'n str),
+    /// 여러 개를 적은 층·호의 일부
+    Listed,
+    Other,
+}
+
+impl<'t, 'n> Item<'t, 'n> {
+    fn new(at: usize, len: usize, text: &'t str, kind: Kind<'n>) -> Self {
+        Item {
+            at,
+            len,
+            text,
+            piece: false,
+            bare: false,
+            short_form: false,
+            kind,
+        }
+    }
+
+    /// 층이나 호 하나만 담았으면 그 단위
+    fn single(&self) -> Option<&Part> {
+        match &self.kind {
+            Kind::Units(parts) if parts.len() == 1 => parts.first(),
+            _ => None,
+        }
+    }
+
+    fn has(&self, unit: &Part) -> bool {
+        match &self.kind {
+            Kind::Units(parts) => parts
+                .iter()
+                .any(|p| std::mem::discriminant(p) == std::mem::discriminant(unit)),
+            _ => false,
+        }
+    }
+}
+
+/// 층·호 뒤에 붙여 쓰는 보조어. 뜻을 정할 수 없어 [`Detail::other`]에 남긴다(`1층일부` → 1층, `일부`).
+const AUX_WORDS: [&str; 6] = ["일부호", "일부", "전체호", "전체", "전부호", "전부"];
+
+fn read_items<'t, 'n>(tokens: &[&'t str], names: &KnownNames<'n>) -> Vec<Item<'t, 'n>> {
+    let mut items = Vec::with_capacity(tokens.len());
+    let mut named = false;
+    let mut referenced = false;
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
-        // `지하 1층`: 두 토큰에 걸친 지하층
-        if token == "지하" {
-            if let Some([Part::Floor(n)]) =
-                tokens.get(i + 1).and_then(|t| parse_units(t)).as_deref()
-            {
-                if *n > 0 && detail.floor.is_none() {
-                    detail.floor = Some(-n);
-                    i += 2;
+        let find_reference = || {
+            let found = names.references.iter().find(|n| same_name(&[token], n));
+            found.filter(|_| !referenced)
+        };
+        // 후보의 법정동명이면 동번호로 읽지 않는다(`신관동`).
+        let mut reference = token.ends_with('동').then(find_reference).flatten();
+        if reference.is_none() {
+            if let Some(item) = units_at(tokens, i) {
+                i += item.len;
+                items.push(item);
+                continue;
+            }
+            // `1층일부`: 동·층·호 뒤에 붙인 보조어
+            let aux = AUX_WORDS.iter().find_map(|w| {
+                let head = token.strip_suffix(w).filter(|h| !h.is_empty())?;
+                Some((head, &token[head.len()..], parse_units(head)?))
+            });
+            if let Some((head, word, parts)) = aux {
+                let mut units = Item::new(i, 1, head, Kind::Units(parts));
+                units.piece = true;
+                let mut rest = Item::new(i, 1, word, Kind::Other);
+                rest.piece = true;
+                items.extend([units, rest]);
+                i += 1;
+                continue;
+            }
+            if bare_number(token) {
+                let mut item = Item::new(i, 1, token, Kind::Number);
+                item.bare = true;
+                items.push(item);
+                i += 1;
+                continue;
+            }
+            if !named {
+                if let Some((len, name)) = building_name_at(&tokens[i..], &names.buildings) {
+                    named = true;
+                    items.push(Item::new(i, len, token, Kind::Name(name)));
+                    i += len;
                     continue;
                 }
             }
         }
-        if let Some(parts) = parse_units(token) {
-            if detail.accepts(&parts) {
-                detail.apply(parts);
-                i += 1;
-                continue;
-            }
+        if !token.ends_with('동') {
+            reference = find_reference();
         }
-        if let Some((len, name)) = building_name_at(&tokens[i..], &names.buildings) {
-            if detail.building_name.is_none() {
-                detail.building_name = Some(name.to_owned());
-                i += len;
-                continue;
+        let kind = match reference {
+            Some(name) => {
+                referenced = true;
+                Kind::Reference(name)
             }
-        }
-        if detail.reference.is_none() {
-            if let Some(name) = names.references.iter().find(|n| same_name(&[token], n)) {
-                detail.reference = Some((*name).to_owned());
-                i += 1;
-                continue;
-            }
-        }
-        detail.other.push(token.to_owned());
+            None => Kind::Other,
+        };
+        items.push(Item::new(i, 1, token, kind));
         i += 1;
     }
-    detail
+    items
+}
+
+/// `tokens[i]`부터 동·층·호를 읽는다.
+fn units_at<'t>(tokens: &[&'t str], i: usize) -> Option<Item<'t, 'static>> {
+    let token = tokens[i];
+    let floor = |len, n| Item::new(i, len, token, Kind::Units(vec![Part::Floor(n)]));
+    // `지하 1층`, `지상 1층`, `지하 2 층`: 층 앞에 띄어 쓴 지하·지상
+    let sign = match token {
+        "지하" => Some(-1),
+        "지상" => Some(1),
+        _ => None,
+    };
+    if let Some(sign) = sign {
+        if let Some((n, len)) = floor_at(tokens, i + 1).filter(|&(n, _)| n > 0) {
+            return Some(floor(1 + len, sign * n));
+        }
+    }
+    // `1 층`, `102 호`, `상가 동`: 단위만 띄어 쓴 것
+    if let Some(part) = tokens.get(i + 1).and_then(|unit| spaced_unit(token, unit)) {
+        return Some(Item::new(i, 2, token, Kind::Units(vec![part])));
+    }
+    // 층을 생략한 지하층 `B1`. 두 자리(`B01`, `B15`)는 대개 호수라 읽지 않는다.
+    let basement = token
+        .strip_prefix(['B', 'b'])
+        .filter(|d| d.len() == 1)
+        .and_then(|d| d.parse::<i32>().ok())
+        .filter(|&n| n > 0);
+    if let Some(n) = basement {
+        return Some(floor(1, -n));
+    }
+    let parts = parse_units(token)?;
+    let mut item = Item::new(i, 1, token, Kind::Units(parts));
+    item.bare = bare_number(token);
+    item.short_form = short_form(token).is_some();
+    Some(item)
+}
+
+/// `tokens[i]`부터 층수 하나: `1층`, 또는 띄어 쓴 `1 층`. (층수, 토큰 수)
+fn floor_at(tokens: &[&str], i: usize) -> Option<(i32, usize)> {
+    let token = tokens.get(i)?;
+    if let Some([Part::Floor(n)]) = parse_units(token).as_deref() {
+        return Some((*n, 1));
+    }
+    if tokens.get(i + 1) == Some(&"층") && is_digits(token) {
+        return Some((token.parse().ok()?, 2));
+    }
+    None
+}
+
+/// 번호 뒤에 단위만 띄어 쓴 것(`1 층`, `102 호`, `상가 동`).
+fn spaced_unit(body: &str, unit: &str) -> Option<Part> {
+    match unit {
+        "동" => dong_body(body).map(|d| Part::Dong(d.to_owned())),
+        "층" => floor_body(body).map(Part::Floor),
+        "호" => ho_body(body).map(|h| Part::Ho(h.to_owned())),
+        _ => None,
+    }
+}
+
+/// 여러 개를 적은 층·호를 찾아 [`Kind::Listed`]로 바꾼다.
+fn mark_lists(items: &mut [Item<'_, '_>]) {
+    // 동·층 뒤의 `114-2호`는 동·호 줄임 표기가 아니라 호수다. 상세주소는 동, 층, 호 순서로 쓴다.
+    let mut after_dong_or_floor = false;
+    for item in items.iter_mut() {
+        let short_form = item.short_form;
+        let Kind::Units(parts) = &mut item.kind else {
+            continue;
+        };
+        if short_form && after_dong_or_floor {
+            if let [Part::Dong(dong), Part::Ho(ho)] = parts.as_slice() {
+                *parts = vec![Part::Ho(format!("{dong}-{ho}"))];
+            }
+        }
+        after_dong_or_floor |= parts
+            .iter()
+            .any(|p| matches!(p, Part::Dong(_) | Part::Floor(_)));
+    }
+    // 단위 없는 번호 바로 뒤에 층·호가 오면 함께 적은 것이다(`104 105호`, `1 2층`).
+    for at in 0..items.len() {
+        let like: fn(&str) -> bool = match items[at].single() {
+            Some(Part::Floor(_)) if !items[at].bare => floor_like,
+            Some(Part::Ho(_)) if !items[at].bare => ho_like,
+            _ => continue,
+        };
+        let numbers = items[..at]
+            .iter()
+            .rev()
+            .take_while(|item| item.bare && !item.piece && like(item.text))
+            .count();
+        if numbers > 0 {
+            for item in &mut items[at - numbers..=at] {
+                item.kind = Kind::Listed;
+            }
+        }
+    }
+    // 같은 단위가 여러 번 나와도 함께 적은 것이다(`102호 103호`, `3층 4층`).
+    for unit in [
+        Part::Dong(String::new()),
+        Part::Floor(0),
+        Part::Ho(String::new()),
+    ] {
+        if items.iter().filter(|item| item.has(&unit)).count() > 1 {
+            for item in items.iter_mut().filter(|item| item.has(&unit)) {
+                item.kind = Kind::Listed;
+            }
+        }
+    }
 }
 
 /// `tokens` 앞부분이 건물명과 일치하면 (토큰 수, DB 건물명)을 반환한다. 긴 후보부터 비교한다.
@@ -193,15 +416,6 @@ enum Part {
 }
 
 impl Detail {
-    /// 이미 채워진 필드와 겹치지 않는지 확인한다. 겹치면 해당 토큰 전체를 보류한다.
-    fn accepts(&self, parts: &[Part]) -> bool {
-        parts.iter().all(|p| match p {
-            Part::Dong(_) => self.dong.is_none(),
-            Part::Floor(_) => self.floor.is_none(),
-            Part::Ho(_) => self.ho.is_none(),
-        })
-    }
-
     fn apply(&mut self, parts: Vec<Part>) {
         for p in parts {
             match p {
@@ -222,13 +436,30 @@ fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 공식 줄임 표기 `101-1203`(끝에 `호`를 붙인 `101-1203호`도 받는다)의 (동, 호).
+fn short_form(token: &str) -> Option<(&str, &str)> {
+    let (dong, ho) = token.split_once('-')?;
+    let ho = ho.strip_suffix('호').unwrap_or(ho);
+    (is_digits(dong) && is_digits(ho)).then_some((dong, ho))
+}
+
+/// 단위 없이 층이나 호의 번호만 적은 토큰인지 (`104`, `B101`, `1-13`, `C-104`, `지상1`).
+fn bare_number(token: &str) -> bool {
+    !token.contains(['동', '층', '호']) && (ho_like(token) || floor_like(token))
+}
+
+fn ho_like(token: &str) -> bool {
+    ho_body(token).is_some()
+}
+
+fn floor_like(token: &str) -> bool {
+    token.ends_with(|c: char| c.is_ascii_digit()) && floor_body(token).is_some()
+}
+
 /// 토큰 하나를 동·층·호로 파싱한다. 토큰 전체를 소비하지 못하면 `None`.
 fn parse_units(token: &str) -> Option<Vec<Part>> {
-    // 공식 줄임 표기 `101-1203` (끝에 `호`를 붙인 `101-1203호`도 받는다)
-    if let Some((dong, ho)) = token.split_once('-') {
-        let ho = ho.strip_suffix('호').unwrap_or(ho);
-        return (is_digits(dong) && is_digits(ho))
-            .then(|| vec![Part::Dong(dong.to_owned()), Part::Ho(ho.to_owned())]);
+    if let Some((dong, ho)) = short_form(token) {
+        return Some(vec![Part::Dong(dong.to_owned()), Part::Ho(ho.to_owned())]);
     }
     let mut parts: Vec<Part> = Vec::new();
     let mut rest = token;
@@ -255,24 +486,77 @@ fn parse_units(token: &str) -> Option<Vec<Part>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// 동번호: 숫자, 로마자 한 글자, 한글 한 글자 (`101`, `A`, `가`).
+/// 동 이름으로 쓰는 건물 부분 이름(`상가동`, `주건축물제1동`). 주소DB의 법정동·행정동 이름과 섞이지 않게
+/// 정해 둔 말만 받는다.
+const BUILDING_PARTS: [&str; 18] = [
+    "상가",
+    "종합상가",
+    "단지내상가",
+    "주상가",
+    "판매시설",
+    "근린생활시설",
+    "근생",
+    "생활편익시설",
+    "업무시설",
+    "주건축물",
+    "주건물",
+    "부속건축물",
+    "본관",
+    "별관",
+    "신관",
+    "쇼핑몰",
+    "백화점",
+    "클럽하우스",
+];
+
+/// 동번호: 숫자, 로마자 한 글자, 한글 한 글자 (`101`, `A`, `가`). 앞의 `제`는 뗀다(`제1동`).
+/// 건물 부분 이름 뒤에 번호를 붙인 것(`상가1`, `상가A`, `근린생활시설-1`, `주건축물제1`, `주2`)은
+/// 그대로 받는다.
 fn dong_body(body: &str) -> Option<&str> {
-    let mut chars = body.chars();
-    let single = match (chars.next(), chars.next()) {
-        (Some(c), None) => c.is_ascii_alphabetic() || ('가'..='힣').contains(&c),
-        _ => false,
+    let plain = |s: &str| {
+        let mut chars = s.chars();
+        let single = match (chars.next(), chars.next()) {
+            (Some(c), None) => c.is_ascii_alphabetic() || ('가'..='힣').contains(&c),
+            _ => false,
+        };
+        is_digits(s) || single
     };
-    (is_digits(body) || single).then_some(body)
+    if plain(body) {
+        return Some(body);
+    }
+    if let Some(number) = body.strip_prefix('제').filter(|n| plain(n)) {
+        return Some(number);
+    }
+    // 건물 부분 이름 + 번호
+    let named = body.strip_prefix('제').unwrap_or(body);
+    let suffix = BUILDING_PARTS
+        .iter()
+        .filter_map(|w| named.strip_prefix(w))
+        .chain(named.strip_prefix('주').filter(|n| is_digits(n)))
+        .min_by_key(|s| s.len())?;
+    let suffix = suffix.strip_prefix('제').unwrap_or(suffix);
+    let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
+    let alpha = suffix.len() == 1 && suffix.bytes().all(|b| b.is_ascii_alphabetic());
+    (suffix.is_empty() || is_digits(suffix) || alpha).then_some(body)
 }
 
-/// 층수: `3`, `지하1`, `B1` (지하는 음수).
+/// 층수: `3`, `지상3`, `지하1`, `지1`, `B1` (지하는 음수). 앞의 `제`는 뗀다(`제2층`).
+/// 층수 없이 지하층만 적은 `지층`·`지하층`은 지하 1층으로 본다.
 fn floor_body(body: &str) -> Option<i32> {
-    let (sign, digits) = match body.strip_prefix("지하") {
-        Some(d) => (-1, d),
-        None => match body.strip_prefix(['B', 'b']) {
-            Some(d) => (-1, d),
-            None => (1, body),
-        },
+    let body = body.strip_prefix('제').unwrap_or(body);
+    if body == "지하" || body == "지" {
+        return Some(-1);
+    }
+    let (sign, digits) = if let Some(d) = body.strip_prefix("지하") {
+        (-1, d)
+    } else if let Some(d) = body.strip_prefix("지상") {
+        (1, d)
+    } else if let Some(d) = body.strip_prefix('지') {
+        (-1, d)
+    } else if let Some(d) = body.strip_prefix(['B', 'b']) {
+        (-1, d)
+    } else {
+        (1, body)
     };
     if !is_digits(digits) {
         return None;
@@ -281,12 +565,15 @@ fn floor_body(body: &str) -> Option<i32> {
     (n > 0).then_some(sign * n)
 }
 
-/// 호수: 숫자, 앞에 로마자 한 글자를 붙인 것 (`1203`, `B101`, `A12`).
+/// 호수: 숫자, 앞에 로마자 한 글자를 붙인 것, 하이픈으로 이은 것
+/// (`1203`, `B101`, `114-2`, `B-141`, `B126-1`). 앞의 `제`는 뗀다(`제1호`).
 fn ho_body(body: &str) -> Option<&str> {
-    let digits = body
-        .strip_prefix(|c: char| c.is_ascii_alphabetic())
-        .unwrap_or(body);
-    is_digits(digits).then_some(body)
+    let body = body.strip_prefix('제').unwrap_or(body);
+    let number = match body.strip_prefix(|c: char| c.is_ascii_alphabetic()) {
+        Some(rest) => rest.strip_prefix('-').unwrap_or(rest),
+        None => body,
+    };
+    number.split('-').all(is_digits).then_some(body)
 }
 
 #[cfg(test)]
@@ -347,9 +634,9 @@ mod tests {
 
     #[test]
     fn unknown_parts_stay_as_they_are() {
-        let d = split_plain("1203 101동 상가 3층 4층");
+        let d = split_plain("1203 101동 상가 3층");
         assert_eq!(d.text(), "101동 3층");
-        assert_eq!(d.other, ["1203", "상가", "4층"]);
+        assert_eq!(d.other, ["1203", "상가"]);
         // 법정동·행정동처럼 보이는 이름은 동번호가 아니다.
         assert_eq!(split_plain("역삼1동").other, ["역삼1동"]);
         assert_eq!(split_plain("가나동").other, ["가나동"]);
@@ -357,6 +644,111 @@ mod tests {
         assert_eq!(split_plain("1동2동").other, ["1동2동"]);
         assert_eq!(split_plain("0층").other, ["0층"]);
         assert!(split_plain("").is_empty());
+    }
+
+    #[test]
+    fn hyphenated_ho_after_dong_or_floor() {
+        // 동·층 뒤의 하이픈 번호는 동·호 줄임 표기가 아니라 호수다.
+        assert_eq!(split_plain("1층 114-2호").text(), "1층 114-2호");
+        assert_eq!(split_plain("6층 991-002호").text(), "6층 991-002호");
+        assert_eq!(split_plain("203동 1층 2-112호").text(), "203동 1층 2-112호");
+        assert_eq!(split_plain("2동 102-2호").text(), "2동 102-2호");
+        assert_eq!(split_plain("1층114-2호").text(), "1층 114-2호");
+        // 로마자를 붙인 하이픈 호수
+        assert_eq!(split_plain("1층 B-141호").ho.as_deref(), Some("B-141"));
+        assert_eq!(split_plain("B126-1호").ho.as_deref(), Some("B126-1"));
+        // 동·층이 앞에 없으면 공식 줄임 표기다.
+        assert_eq!(split_plain("101-1203").text(), "101동 1203호");
+    }
+
+    #[test]
+    fn above_ground_and_basement_words() {
+        for (input, text) in [
+            ("지상2층", "2층"),
+            ("지상 1층", "1층"),
+            ("제2층", "2층"),
+            ("지1층", "지하1층"),
+            ("제지1층", "지하1층"),
+            ("지층", "지하1층"),
+            ("지하층", "지하1층"),
+            ("지하 2 층", "지하2층"),
+            ("B1", "지하1층"),
+            ("B1 101호", "지하1층 101호"),
+            ("1 층", "1층"),
+            ("102 호", "102호"),
+            ("108 동", "108동"),
+            ("제1호", "1호"),
+        ] {
+            let d = split_plain(input);
+            assert_eq!(d.text(), text, "{input}");
+            assert!(d.other.is_empty(), "{input}: {:?}", d.other);
+        }
+        // 두 자리 `B01`은 대개 호수라 층으로 읽지 않는다.
+        assert_eq!(split_plain("B01").other, ["B01"]);
+    }
+
+    #[test]
+    fn several_floors_or_rooms_are_kept_as_written() {
+        for (input, text, other) in [
+            ("104 105호", "", &["104", "105호"][..]),
+            ("3층 306 307호", "3층", &["306", "307호"]),
+            ("1 2층", "", &["1", "2층"]),
+            ("지상1 2층", "", &["지상1", "2층"]),
+            ("102호 103호", "", &["102호", "103호"]),
+            ("1층 102 호 103호", "1층", &["102", "호", "103호"]),
+            ("3층 4층", "", &["3층", "4층"]),
+            ("1층 1-7 1-13 1-14호", "1층", &["1-7", "1-13", "1-14호"]),
+            ("지하1층 B101 B102호", "지하1층", &["B101", "B102호"]),
+            ("1~3층", "", &["1~3층"]),
+            ("1-2층", "", &["1-2층"]),
+            ("지하1층 B105~106호", "지하1층", &["B105~106호"]),
+        ] {
+            let d = split_plain(input);
+            assert_eq!(d.text(), text, "{input}");
+            assert_eq!(d.other, other, "{input}");
+        }
+    }
+
+    #[test]
+    fn building_part_dong_names() {
+        for (input, text) in [
+            ("상가동 1층", "상가동 1층"),
+            ("상가 동", "상가동"),
+            ("상가1동", "상가1동"),
+            ("상가A동", "상가A동"),
+            ("판매시설동", "판매시설동"),
+            ("근린생활시설-1동", "근린생활시설-1동"),
+            ("주건축물제1동 2층", "주건축물제1동 2층"),
+            ("주2동", "주2동"),
+            ("제1동", "1동"),
+        ] {
+            let d = split_plain(input);
+            assert_eq!(d.text(), text, "{input}");
+            assert!(d.other.is_empty(), "{input}: {:?}", d.other);
+        }
+        // 정해 둔 건물 부분 이름이 아니면 동번호로 읽지 않는다.
+        assert_eq!(split_plain("주차동").other, ["주차동"]);
+        // 후보의 법정동명이면 참고항목이다.
+        let names = KnownNames {
+            buildings: vec![],
+            references: vec!["신관동"],
+        };
+        let d = split(&["신관동", "2층"], &names);
+        assert_eq!(d.reference.as_deref(), Some("신관동"));
+        assert_eq!(d.text(), "2층");
+    }
+
+    #[test]
+    fn auxiliary_words_after_a_unit() {
+        let d = split_plain("1층일부");
+        assert_eq!(d.text(), "1층");
+        assert_eq!(d.other, ["일부"]);
+        let d = split_plain("101호일부호");
+        assert_eq!(d.text(), "101호");
+        assert_eq!(d.other, ["일부호"]);
+        let d = split_plain("지하1층 일부호");
+        assert_eq!(d.text(), "지하1층");
+        assert_eq!(d.other, ["일부호"]);
     }
 
     #[test]
