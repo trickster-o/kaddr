@@ -2723,3 +2723,74 @@ fn number_before_a_road_suffix_is_not_a_building_number() {
         );
     }
 }
+
+#[test]
+fn omitted_branch_suffix_is_corrected_with_guards() {
+    let mut db = branch_roads();
+    // 별빛로12번길에 부번이 있는 건물(54-13) 추가.
+    db.add_text(
+        "4599010100000340000000021|459903000023|01|0|54|13|09982||||0\n",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "4599010100000340000000021|1|4599010100|가상도|누리시|새터동||0|34|0|1\n",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    // 별빛로 12는 없지만 별빛로12번길 3·54-13은 있으므로 `번길` 생략으로 고쳐 읽는다.
+    for (input, mgmt, detail) in [
+        ("별빛로 12 3", "4599010100000330000000021", ""),
+        ("별빛로12 3", "4599010100000330000000021", ""),
+        ("누리시 별빛로 12 54-13", "4599010100000340000000021", ""),
+        (
+            "누리시 별빛로 12 54-13 3층",
+            "4599010100000340000000021",
+            "3층",
+        ),
+    ] {
+        let result = db.search(input);
+        assert_eq!(result.code, Code::CorrectedRoad, "{input}: {result:?}");
+        assert_eq!(result.best().unwrap().mgmt_no(), mgmt, "{input}");
+        assert_eq!(result.detail.text(), detail, "{input}");
+        assert!(
+            result
+                .explanation
+                .iter()
+                .any(|line| line.contains("번길·길 생략")),
+            "{input}: {:?}",
+            result.explanation
+        );
+    }
+
+    // 원래 도로명·건물번호(`별빛로 8`)가 실제로 있으면 가지도로로 바꾸지 않는다.
+    let existing = db.search("별빛로 8 5");
+    assert_eq!(existing.code, Code::Road, "{existing:?}");
+    assert_eq!(
+        existing.best().unwrap().mgmt_no(),
+        "4599010100000300000000021"
+    );
+
+    // 첫 번호에 `번지`·`지하`·앞자리 0이 붙으면 가지도로 번호로 보지 않는다.
+    for blocked in ["별빛로 12번지 3", "별빛로 지하 12 3", "별빛로 012 3"] {
+        let result = db.search(blocked);
+        assert_eq!(result.status, Status::NotFound, "{blocked}: {result:?}");
+    }
+
+    // `별빛로12번길 3`과 `별빛로12길 3`이 둘 다 있으면 임의로 고르지 않고 모호로 둔다.
+    db.add_text(
+        "459903000024|별빛로12길|A|01|가상도|A|누리시|A|새터동|A|1|101|0||||\n",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "4599010100000350000000021|459903000024|01|0|3|0|09982||||0\n",
+        "address.txt",
+    )
+    .unwrap();
+    let ambiguous = db.search("누리시 별빛로 12 3");
+    assert_eq!(ambiguous.status, Status::Ambiguous, "{ambiguous:?}");
+    assert_eq!(ambiguous.code, Code::MultipleBuildings);
+    assert_eq!(ambiguous.total, 2);
+}

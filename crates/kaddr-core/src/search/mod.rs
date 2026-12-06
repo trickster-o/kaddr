@@ -37,7 +37,7 @@ use std::cmp::Ordering;
 use crate::db::{AddressDb, AddressEntry};
 use crate::detail::{Detail, KnownNames};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD, SIDO, SIGUNGU};
-use crate::model::EmdKind;
+use crate::model::{BuildingLevel, EmdKind};
 
 pub use tokenize::parse_building_number;
 pub(crate) use tokenize::strip_parentheses;
@@ -307,6 +307,16 @@ impl AddressDb {
         let base_len = explanation.len();
         if let Some(road) = self.find_road_part(&tokens) {
             let mut draft = self.search_by_road(&road, &tokens, &references, explanation, base_len);
+            if draft.status() == Status::NotFound {
+                if let Some(branch) = self.search_omitted_branch_road(
+                    &road,
+                    &tokens,
+                    &references,
+                    &draft.explanation[..base_len],
+                ) {
+                    draft = branch;
+                }
+            }
             draft.signals.split_or_joined |= split_or_joined;
             draft.signals.alias_or_admin |= admin_ri;
             return draft.finish_with_key();
@@ -559,6 +569,111 @@ impl AddressDb {
         match self.search_jibun(tokens, references, &mut jibun_explanation) {
             Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun,
             _ => by_road,
+        }
+    }
+
+    /// `○○로 10 5-2`처럼 가지도로명의 `번길`·`길`을 빠뜨린 입력을 보완해 찾는다.
+    ///
+    /// 원래 도로명·건물번호(`○○로 10`)와 지번으로 모두 찾지 못했고, 첫 번호가 지상 본번(부번·`번지`·앞자리 0 없음)이며
+    /// 바로 뒤에 건물번호(`5-2`)가 이어질 때만 주소DB에 실존하는 `○○로10번길`·`○○로10길`로 다시 찾는다.
+    /// 둘 다 맞으면 임의로 고르지 않고 모두 후보로 둔다.
+    fn search_omitted_branch_road<'a, 'r>(
+        &'a self,
+        road: &RoadPart<'_>,
+        tokens: &'r [&'r str],
+        references: &[&str],
+        base_explanation: &[String],
+    ) -> Option<Draft<'a, 'r>> {
+        if road.level != BuildingLevel::Ground
+            || road.sub_no != 0
+            || road.beonji
+            || road.next != road.at + 2
+            || tokens[road.at + 1].starts_with('0')
+        {
+            return None;
+        }
+        let numbered = road::numbered_after(tokens, road.at + 1)?;
+        let mut matched: Vec<(&'a str, RoadPart<'a>, Draft<'a, 'r>)> = Vec::new();
+        for suffix in ["번길", "길"] {
+            let candidate = format!("{}{}{suffix}", road.road, road.main_no);
+            let Some(sym) = self.names.lookup(&candidate) else {
+                continue;
+            };
+            let kinds = self.index().kinds_of(sym);
+            if kinds & ROAD == 0 {
+                continue;
+            }
+            let branch = self.names.get(sym);
+            let part = RoadPart {
+                at: road.at,
+                road: branch,
+                level: numbered.level,
+                main_no: numbered.main_no,
+                sub_no: numbered.sub_no,
+                beonji: numbered.beonji,
+                next: numbered.next,
+                also_place: kinds & (PLACE | ADMIN) != 0,
+            };
+            let draft = self.search_road(&part, tokens, references, Vec::new());
+            if !draft.found.is_empty() {
+                matched.push((branch, part, draft));
+            }
+        }
+        match matched.len() {
+            0 => None,
+            1 => {
+                let (branch, part, _) = matched.pop().unwrap();
+                let mut explanation = base_explanation.to_vec();
+                explanation.push(format!(
+                    "도로명 오타로 보고 고쳐 읽음: {} {} → {branch} (번길·길 생략)",
+                    road.road, road.main_no
+                ));
+                let mut draft = self.search_road(&part, tokens, references, explanation);
+                if draft.matched == Code::Road {
+                    draft.matched = Code::CorrectedRoad;
+                }
+                draft.signals.correction = Correction::GilVariant;
+                draft.signals.split_or_joined = true;
+                Some(draft)
+            }
+            _ => {
+                let names: Vec<&str> = matched.iter().map(|&(b, _, _)| b).collect();
+                let mut explanation = base_explanation.to_vec();
+                explanation.push(format!(
+                    "도로명 오타로 볼 수 있는 도로명이 여럿: {} {} → {} (번길·길 생략)",
+                    road.road,
+                    road.main_no,
+                    names.join(", ")
+                ));
+                let region_depth = matched[0].2.signals.region_depth;
+                let alias_or_admin = matched.iter().any(|(_, _, d)| d.signals.alias_or_admin);
+                let mut found = Vec::new();
+                for (_, _, d) in matched {
+                    found.extend(d.found);
+                }
+                found.sort_by(region_order);
+                let mut draft = Draft::new(
+                    found,
+                    explanation,
+                    &tokens[numbered.next..],
+                    Code::CorrectedRoad,
+                    || {
+                        (
+                            Code::NoSuchNumber,
+                            "도로명은 있지만 그 건물번호가 없습니다".to_owned(),
+                        )
+                    },
+                    |n| format!("오타로 볼 수 있는 도로명이 여럿이라 후보가 {n}곳입니다"),
+                );
+                draft.signals = SearchSignals {
+                    region_depth,
+                    correction: Correction::GilVariant,
+                    split_or_joined: true,
+                    alias_or_admin,
+                    ..SearchSignals::default()
+                };
+                Some(draft)
+            }
         }
     }
 
