@@ -242,7 +242,7 @@ impl AddressDb {
         let Some(road) = self.find_road_part(&tokens) else {
             // 도로명·건물번호가 없으면 지번, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
             if let Some(by_jibun) = self.search_jibun(&tokens, &references, &mut explanation) {
-                return by_jibun;
+                return by_jibun.finish();
             }
             explanation.truncate(base_len);
             if let Some(by_name) = self.search_name(&tokens, &explanation) {
@@ -252,14 +252,34 @@ impl AddressDb {
             return not_found(explanation, code, reason);
         };
         let by_road = self.search_road(&road, &tokens, &references, explanation);
-        if by_road.status != Status::NotFound {
-            return by_road;
+        if by_road.status() != Status::NotFound {
+            // 도로명 앞에 지번이 있거나(`봉선동 1028-10 봉선중앙로 63`), 도로명이 동 이름이기도 해서
+            // 같은 토큰을 지번으로도 읽을 수 있으면(`남성로 62`) 지번으로도 찾아 맞춰 본다.
+            // 도로명 앞의 지번은 번호까지 도로명 앞에 있다. 도로명 자리의 지번은 장소 이름부터 많아야
+            // 세 토큰(`가상리 산 7`)이다. 그 범위까지만 훑는다.
+            let end = if road.also_place {
+                road.at + 3
+            } else {
+                road.at
+            };
+            let head = &tokens[..tokens.len().min(end)];
+            let jibun = self.find_jibun_part(head).filter(|j| j.at <= road.at);
+            let Some(jibun) = jibun else {
+                return by_road.finish();
+            };
+            let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
+            return match self.search_jibun(&tokens, &references, &mut jibun_explanation) {
+                Some(by_jibun) if by_jibun.status() != Status::NotFound => {
+                    reconcile(by_road, &by_jibun, &jibun.text(), jibun.at == road.at).finish()
+                }
+                _ => by_road.finish(),
+            };
         }
         // 지번으로도 못 찾으면 도로명 쪽 이유를 알린다.
         let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
         match self.search_jibun(&tokens, &references, &mut jibun_explanation) {
-            Some(by_jibun) if by_jibun.status != Status::NotFound => by_jibun,
-            _ => by_road,
+            Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun.finish(),
+            _ => by_road.finish(),
         }
     }
 
@@ -315,53 +335,164 @@ fn area_of<'e>(e: &AddressEntry<'e>) -> (&'e str, &'e str, &'e str) {
     (e.sido(), e.sigungu(), eup_myeon)
 }
 
-/// 정렬된 후보 목록으로 결과를 조립한다. `rest`는 건물번호(또는 지번) 뒤에 남은 토큰이다.
-/// `matched`는 후보가 하나일 때의 코드, `not_found`는 후보가 없을 때의 코드와 이유다.
-pub(super) fn finish<'a>(
-    mut found: Vec<AddressEntry<'a>>,
-    mut explanation: Vec<String>,
-    rest: &[&str],
-    matched: Code,
-    not_found: impl FnOnce() -> (Code, String),
-    ambiguous_reason: impl Fn(usize) -> String,
-) -> MatchResult<'a> {
-    let total = found.len();
-    let (code, reason) = match found.as_slice() {
-        [] => {
-            let (code, reason) = not_found();
-            (code, Some(reason))
+/// 후보가 여럿일 때의 코드: 지역이 갈리면 [`Code::MultipleRegions`], 아니면 [`Code::MultipleBuildings`].
+fn ambiguous_code(found: &[AddressEntry<'_>]) -> Code {
+    match found {
+        [first, others @ ..] if others.iter().any(|e| area_of(e) != area_of(first)) => {
+            Code::MultipleRegions
         }
-        [_] => (matched, None),
-        // 잘라 내기 전의 후보 전체로 가린다.
-        [first, others @ ..] => {
-            let code = if others.iter().any(|e| area_of(e) != area_of(first)) {
-                Code::MultipleRegions
-            } else {
-                Code::MultipleBuildings
-            };
-            (code, Some(ambiguous_reason(total)))
+        _ => Code::MultipleBuildings,
+    }
+}
+
+/// 도로명으로 찾은 결과와 같은 입력을 지번으로 찾은 결과를 맞춰 본다. 후보를 자르기 전에 맞춰 봐야
+/// 건물이 많은 필지(한 지번에 수백 채)에서도 겹치는 건물을 놓치지 않는다.
+///
+/// - `same_token`이 아니면 도로명과 지번을 둘 다 적은 것이다. 두 결과에 모두 있는 건물만 남기고,
+///   겹치는 건물이 없으면 임의로 고르지 않고 두 결과를 모두 후보로 둔다.
+/// - `same_token`이면 한 토큰을 도로명으로도 동 이름으로도 읽은 것이다. 두 읽기의 건물이 다르면
+///   두 결과를 모두 후보로 둔다.
+fn reconcile<'a, 'r>(
+    mut by_road: Draft<'a, 'r>,
+    by_jibun: &Draft<'a, '_>,
+    jibun_text: &str,
+    same_token: bool,
+) -> Draft<'a, 'r> {
+    let in_jibun = |e: &AddressEntry<'_>| by_jibun.found.iter().any(|j| j.cmp_mgmt_no(e).is_eq());
+    let jibun_only: Vec<AddressEntry<'a>> = by_jibun
+        .found
+        .iter()
+        .filter(|j| !by_road.found.iter().any(|r| r.cmp_mgmt_no(j).is_eq()))
+        .copied()
+        .collect();
+    let both = by_road.found.iter().filter(|e| in_jibun(e)).count();
+    if same_token {
+        if jibun_only.is_empty() {
+            return by_road;
         }
-    };
-    found.truncate(MAX_CANDIDATES);
-    // 상세주소 자리의 건물명·법정동명은 후보에서 가져온다. 읍면은 본문에 들어가므로 참고항목이 아니다.
-    let mut names = KnownNames::default();
-    for e in &found {
-        names.buildings.extend(e.building_names());
-        if e.emd_kind() == EmdKind::Dong {
-            names.references.push(e.emd_name());
+        by_road
+            .explanation
+            .push(format!("동 이름으로도 읽음: 지번 {jibun_text}"));
+        by_road.found.extend(jibun_only);
+        by_road.set_ambiguous_reason("도로명주소로 읽은 건물과 지번주소로 읽은 건물이 다릅니다");
+        return by_road;
+    }
+    by_road
+        .explanation
+        .push(format!("지번도 적혀 있음: {jibun_text}"));
+    if both == by_road.found.len() {
+        return by_road;
+    }
+    if both > 0 {
+        by_road.explanation.push(format!(
+            "지번으로 좁힘: {jibun_text} ({}곳 → {both}곳)",
+            by_road.found.len()
+        ));
+        by_road.found.retain(|e| in_jibun(e));
+        by_road.set_ambiguous_reason("같은 도로명·건물번호·지번인 건물이 여럿입니다");
+        return by_road;
+    }
+    by_road.found.extend(jibun_only);
+    by_road.set_ambiguous_reason("도로명주소와 지번이 서로 다른 건물을 가리킵니다");
+    by_road
+}
+
+/// 후보를 자르기 전의 검색 결과. [`Draft::finish`]로 [`MatchResult`]를 만든다.
+pub(super) struct Draft<'a, 'r> {
+    /// 정렬된 후보 전체
+    pub found: Vec<AddressEntry<'a>>,
+    pub explanation: Vec<String>,
+    /// 건물번호(또는 지번) 뒤에 남은 토큰
+    pub rest: &'r [&'r str],
+    /// 후보가 하나일 때의 코드
+    pub matched: Code,
+    /// 후보가 없을 때의 코드와 이유. 후보가 없을 때만 채운다.
+    pub not_found: Option<(Code, String)>,
+    /// 후보가 여럿일 때의 이유. 후보가 여럿일 때만 채운다.
+    pub ambiguous_reason: Option<String>,
+}
+
+impl<'a, 'r> Draft<'a, 'r> {
+    /// `not_found`는 후보가 없을 때, `ambiguous_reason`은 후보가 여럿일 때만 부른다.
+    pub fn new(
+        found: Vec<AddressEntry<'a>>,
+        explanation: Vec<String>,
+        rest: &'r [&'r str],
+        matched: Code,
+        not_found: impl FnOnce() -> (Code, String),
+        ambiguous_reason: impl FnOnce(usize) -> String,
+    ) -> Self {
+        let not_found = found.is_empty().then(not_found);
+        let ambiguous_reason = (found.len() > 1).then(|| ambiguous_reason(found.len()));
+        Draft {
+            found,
+            explanation,
+            rest,
+            matched,
+            not_found,
+            ambiguous_reason,
         }
     }
-    let detail = crate::detail::split(rest, &names);
-    detail.explain(&mut explanation);
-    MatchResult {
-        status: code.status(),
-        code,
-        candidates: found,
-        total,
-        explanation,
-        reason,
-        rest: rest.join(" "),
-        detail,
+
+    pub fn status(&self) -> Status {
+        match self.found.len() {
+            0 => Status::NotFound,
+            1 => Status::Confirmed,
+            _ => Status::Ambiguous,
+        }
+    }
+
+    /// 후보를 바꾼 뒤 모호 이유를 다시 정한다. 이유 끝에 후보 수를 붙인다.
+    fn set_ambiguous_reason(&mut self, reason: &str) {
+        let n = self.found.len();
+        self.ambiguous_reason = (n > 1).then(|| format!("{reason} ({n}곳)"));
+    }
+
+    /// 상태·처리 코드를 정하고 후보를 [`MAX_CANDIDATES`]개로 자른 뒤 상세주소를 분리한다.
+    pub fn finish(self) -> MatchResult<'a> {
+        let Draft {
+            mut found,
+            mut explanation,
+            rest,
+            matched,
+            not_found,
+            ambiguous_reason,
+        } = self;
+        let total = found.len();
+        let (code, reason) = match found.as_slice() {
+            [] => {
+                // 후보가 없으면 `Draft::new`이 언제나 채운다.
+                let (code, reason) = not_found.unwrap_or_else(|| {
+                    let reason = "주소로 읽을 수 있는 부분이 없습니다";
+                    (Code::NotAddress, reason.to_owned())
+                });
+                (code, Some(reason))
+            }
+            [_] => (matched, None),
+            // 잘라 내기 전의 후보 전체로 가린다.
+            many => (ambiguous_code(many), ambiguous_reason),
+        };
+        found.truncate(MAX_CANDIDATES);
+        // 상세주소 자리의 건물명·법정동명은 후보에서 가져온다. 읍면은 본문에 들어가므로 참고항목이 아니다.
+        let mut names = KnownNames::default();
+        for e in &found {
+            names.buildings.extend(e.building_names());
+            if e.emd_kind() == EmdKind::Dong {
+                names.references.push(e.emd_name());
+            }
+        }
+        let detail = crate::detail::split(rest, &names);
+        detail.explain(&mut explanation);
+        MatchResult {
+            status: code.status(),
+            code,
+            candidates: found,
+            total,
+            explanation,
+            reason,
+            rest: rest.join(" "),
+            detail,
+        }
     }
 }
 

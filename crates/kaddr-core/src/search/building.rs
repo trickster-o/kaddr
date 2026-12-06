@@ -1,12 +1,12 @@
 //! 건물명 기반 후보 좁히기와 지역 + 건물명 단독 조회.
 
 use crate::db::{AddressDb, AddressEntry};
-use crate::detail::{MAX_NAME_TOKENS, is_unit, same_name};
+use crate::detail::{MAX_NAME_TOKENS, is_unit, name_key, same_name};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
 
 use super::region::{dong_kind, narrow_by_dong};
 use super::tokenize::{is_number, parse_level};
-use super::{Code, MatchResult, Status, finish, region_order};
+use super::{Code, Draft, MatchResult, Status, region_order};
 
 impl AddressDb {
     /// 도로명·지번 없이 지역과 건물명만 적은 입력을 건물명으로 찾는다.
@@ -95,22 +95,25 @@ impl AddressDb {
         }
         found.sort_by(region_order);
         region.explain_old_sigungu(&found, &mut explanation);
-        Some(finish(
-            found,
-            explanation,
-            &tokens[at + len..],
-            Code::BuildingName,
-            // 건물명 색인에 있는 이름만 맞춰 보므로 그 이름의 건물은 어딘가에 있다.
-            || {
-                let reason = if roads.is_empty() {
-                    "건물명은 있지만 적은 지역에 없습니다"
-                } else {
-                    "건물명은 있지만 적은 지역·도로명에 없습니다"
-                };
-                (Code::NotInRegion, reason.to_owned())
-            },
-            |n| format!("같은 건물명이 {n}곳에 있습니다"),
-        ))
+        Some(
+            Draft::new(
+                found,
+                explanation,
+                &tokens[at + len..],
+                Code::BuildingName,
+                // 건물명 색인에 있는 이름만 맞춰 보므로 그 이름의 건물은 어딘가에 있다.
+                || {
+                    let reason = if roads.is_empty() {
+                        "건물명은 있지만 적은 지역에 없습니다"
+                    } else {
+                        "건물명은 있지만 적은 지역·도로명에 없습니다"
+                    };
+                    (Code::NotInRegion, reason.to_owned())
+                },
+                |n| format!("같은 건물명이 {n}곳에 있습니다"),
+            )
+            .finish(),
+        )
     }
 
     /// 건물명 색인에 있는 부분의 (위치, 토큰 수, 다음 부분으로 넘어갈 수 있는지).
@@ -158,19 +161,37 @@ impl AddressDb {
     }
 }
 
+/// 건물명이 맞지 않아도 건물명만으로는 뺄 수 없는 후보를 가리는 조건.
+pub(super) struct NameGuard<'f, T> {
+    /// 적은 지번이 그 건물의 대표지번인지. 도로명으로 찾을 때는 언제나 `false`.
+    pub representative: &'f dyn Fn(&T) -> bool,
+    /// 건물이 적은 지역(시도·시군구) 안에 있는지. 다른 시군구 건물이 관련지번으로 들어온 후보를 가린다.
+    pub in_region: &'f dyn Fn(&T) -> bool,
+}
+
+/// 상가·근린생활시설 건물을 가리키는 낱말. 공동주택 단지에서 음식점·상점이 든 건물은 대개 이런 이름이거나
+/// 이름이 없어서, 단지 이름만 보고 공동주택 동으로 좁히면 틀린다.
+const COMMERCIAL_WORDS: [&str; 4] = ["상가", "상업", "근린", "판매시설"];
+
 /// 건물번호(또는 지번) 뒤나 괄호 안에 후보의 건물명이 적혀 있으면 그 후보로 좁힌다.
 /// `groups`는 따로 맞춰 볼 토큰 묶음이다. 왼쪽부터, 같은 위치에서는 긴 것부터 맞춰 보고 처음 맞은 이름만 쓴다.
 /// 맞는 후보가 없거나 모든 후보가 같은 이름이면 그대로 둔다.
+///
+/// 이름이 맞지 않는 후보라도 다음 경우에는 빼지 않고 모두 남긴다 ([`why_kept`]).
+/// - 빠질 후보만 적은 지역 안에 있다 (남을 후보는 관련지번으로 들어온 다른 시군구 건물).
+/// - 적은 지번을 대표지번으로 쓰는 건물이 이름이 없어 빠진다.
+/// - 공동주택만 남고, 빠질 후보 중에 그 단지의 상가일 수 있는 건물이 있다.
 pub(super) fn narrow_by_building_name<'a, T>(
     found: &mut Vec<T>,
     entry: impl Fn(&T) -> AddressEntry<'a>,
     groups: &[&[&str]],
+    guard: &NameGuard<'_, T>,
     explanation: &mut Vec<String>,
 ) {
     if found.len() < 2 {
         return;
     }
-    for words in groups {
+    for (g, words) in groups.iter().enumerate() {
         for at in 0..words.len() {
             for len in (1..=(words.len() - at).min(MAX_NAME_TOKENS)).rev() {
                 let part = &words[at..at + len];
@@ -180,6 +201,27 @@ pub(super) fn narrow_by_building_name<'a, T>(
                     continue;
                 }
                 if kept < found.len() {
+                    // 맞춘 이름 밖의 낱말. 상가를 가리키는 말이 있는지 본다.
+                    let others = groups.iter().enumerate().flat_map(|(i, w)| {
+                        w.iter()
+                            .enumerate()
+                            .filter(move |&(j, _)| i != g || j < at || j >= at + len)
+                            .map(|(_, t)| *t)
+                    });
+                    let commercial = others
+                        .into_iter()
+                        .any(|t| COMMERCIAL_WORDS.iter().any(|w| t.contains(w)));
+                    let (kept_items, dropped): (Vec<&T>, Vec<&T>) =
+                        found.iter().partition(|item| named(item));
+                    if let Some(why) =
+                        why_kept(&kept_items, &dropped, part, commercial, &entry, guard)
+                    {
+                        explanation.push(format!(
+                            "건물명으로 좁히지 않음: {} ({why})",
+                            part.join(" ")
+                        ));
+                        return;
+                    }
                     explanation.push(format!(
                         "건물명으로 좁힘: {} ({}곳 → {kept}곳)",
                         part.join(" "),
@@ -191,6 +233,41 @@ pub(super) fn narrow_by_building_name<'a, T>(
             }
         }
     }
+}
+
+/// 건물명이 맞지 않은 후보(`dropped`)를 빼면 안 되는 이유. 빼도 되면 `None`.
+fn why_kept<'a, T>(
+    kept: &[&T],
+    dropped: &[&T],
+    part: &[&str],
+    commercial: bool,
+    entry: &impl Fn(&T) -> AddressEntry<'a>,
+    guard: &NameGuard<'_, T>,
+) -> Option<&'static str> {
+    let in_region = |item: &&T| (guard.in_region)(item);
+    if dropped.iter().any(in_region) && !kept.iter().any(in_region) {
+        return Some("이름이 맞는 건물은 적은 지역 밖에 있습니다");
+    }
+    let representative = |item: &&T| (guard.representative)(item);
+    let unnamed = |item: &&T| entry(item).building_names().next().is_none();
+    if dropped.iter().any(|d| representative(d) && unnamed(d)) && !kept.iter().any(representative) {
+        return Some("이 지번을 대표지번으로 쓰는 건물에 건물명이 없습니다");
+    }
+    if kept.iter().all(|k| entry(k).is_apartment()) {
+        let key: String = part.concat();
+        // 이름에 단지 이름이 들어간 다른 건물(`우성아파트 상가`)은 단지 이름만으로 가를 수 없다.
+        let contains_part = |d: &&T| {
+            entry(d).building_names().any(|n| {
+                let name = name_key(n);
+                name.len() > key.len() && name.contains(&key)
+            })
+        };
+        let shop = |d: &&T| !entry(d).is_apartment() && (commercial || contains_part(d));
+        if dropped.iter().any(shop) {
+            return Some("공동주택 단지 안의 상가 건물일 수 있습니다");
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -5,13 +5,21 @@ use crate::index::ROAD;
 use crate::model::BuildingLevel;
 
 /// 건물번호 `209`, `15-3`을 (본번, 부번)으로 읽는다.
+///
+/// 본번 0은 읽지 않는다. 도로명주소에는 본번 0이 없고, 지번 테이블의 본번 0 행은 번호를 아직
+/// 매기지 않은 택지로 보여 `마전동 0`처럼 적은 입력이 그 동의 엉뚱한 건물과 맞기 때문이다
+/// (`docs/data-format.md` 실데이터 관찰 참고).
 pub fn parse_building_number(text: &str) -> Option<(u32, u32)> {
     let (main, sub) = text.split_once('-').unwrap_or((text, "0"));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(main) || !digits(sub) {
         return None;
     }
-    Some((main.parse().ok()?, sub.parse().ok()?))
+    let main_no: u32 = main.parse().ok()?;
+    if main_no == 0 {
+        return None;
+    }
+    Some((main_no, sub.parse().ok()?))
 }
 
 /// `번지`를 붙인 번호(`77-6번지`)에서 번호 부분과, `번지`가 붙어 있었는지를 돌려준다.
@@ -196,6 +204,11 @@ mod tests {
         assert_eq!(parse_building_number("209,"), None);
         assert_eq!(parse_building_number("15-"), None);
         assert_eq!(parse_building_number("열두"), None);
+        // 본번 0은 자리표시자다. 부번 0은 적어도 된다.
+        assert_eq!(parse_building_number("0"), None);
+        assert_eq!(parse_building_number("00"), None);
+        assert_eq!(parse_building_number("0-5"), None);
+        assert_eq!(parse_building_number("27-0"), Some((27, 0)));
     }
 
     #[test]

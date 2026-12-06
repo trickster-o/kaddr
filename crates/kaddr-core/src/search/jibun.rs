@@ -3,22 +3,50 @@
 use crate::db::{AddressDb, AddressEntry, JibunRef};
 use crate::index::{ADMIN, PLACE};
 
-use super::building::narrow_by_building_name;
+use super::building::{NameGuard, narrow_by_building_name};
 use super::region::Region;
 use super::tokenize::{ho_number, parse_building_number, strip_beonji};
-use super::{Code, MatchResult, finish, region_order};
+use super::{Code, Draft, region_order};
 
 /// 지번 장소와 번호의 위치.
 #[derive(Clone, Copy)]
-struct JibunPart<'t> {
-    at: usize,
-    place: &'t str,
-    mountain: bool,
-    main_no: u32,
-    sub_no: u32,
+pub(super) struct JibunPart<'t> {
+    pub at: usize,
+    pub place: &'t str,
+    pub mountain: bool,
+    pub main_no: u32,
+    pub sub_no: u32,
     next: usize,
     /// `77번지 6호`처럼 부번 없는 번지 바로 뒤에 숫자만 있는 호가 오면 그 수. 부번으로도 호수로도 읽을 수 있다.
     ho: Option<u32>,
+}
+
+/// 지번으로 찾은 후보.
+struct Found<'a> {
+    entry: AddressEntry<'a>,
+    /// 행정동으로 읽은 후보인지
+    by_admin: bool,
+    /// 적은 지번이 이 건물의 대표지번인지
+    representative: bool,
+}
+
+impl JibunPart<'_> {
+    /// `세종로 77-6`, `가상리 산 7` 같은 표기.
+    pub fn text(&self) -> String {
+        let mountain = if self.mountain { "산 " } else { "" };
+        let number = crate::format::building_number(self.main_no, self.sub_no);
+        format!("{} {mountain}{number}", self.place)
+    }
+}
+
+impl<'a> Found<'a> {
+    fn new(entry: AddressEntry<'a>, jibun: JibunRef<'a>, by_admin: bool) -> Self {
+        Found {
+            entry,
+            by_admin,
+            representative: jibun.is_representative,
+        }
+    }
 }
 
 impl AddressDb {
@@ -26,12 +54,12 @@ impl AddressDb {
     ///
     /// `77번지 6호`는 호를 부번으로 읽은 지번 77-6과, 77번지의 6호(호수) 중 후보가 있는 쪽을 쓴다.
     /// 둘 다 있으면 두 읽기의 후보를 모두 돌려준다.
-    pub(super) fn search_jibun<'a>(
+    pub(super) fn search_jibun<'a, 'r>(
         &'a self,
-        tokens: &[&str],
+        tokens: &'r [&'r str],
         references: &[&str],
         explanation: &mut Vec<String>,
-    ) -> Option<MatchResult<'a>> {
+    ) -> Option<Draft<'a, 'r>> {
         let written = self.find_jibun_part(tokens)?;
         // find_jibun_part는 주소DB에 있는 장소 이름만 돌려준다.
         let place = self.names.lookup(written.place)?;
@@ -125,23 +153,26 @@ impl AddressDb {
             ));
         }
         // 법정동(법정리)으로 읽은 후보를 앞에 둔다. 지번주소는 법정동으로 적는 것이 공식 표기다.
-        // 짝의 `bool`은 행정동으로 읽은 후보인지.
-        let mut found_by: Vec<(AddressEntry<'_>, bool)> = legal
+        let mut found_by: Vec<Found<'_>> = legal
             .into_iter()
-            .map(|(e, _)| (e, false))
-            .chain(admin.into_iter().map(|(e, _)| (e, true)))
+            .map(|(e, j)| Found::new(e, j, false))
+            .chain(admin.into_iter().map(|(e, j)| Found::new(e, j, true)))
             .collect();
+        let guard = NameGuard {
+            representative: &|f: &Found<'_>| f.representative,
+            in_region: &|f: &Found<'_>| region.matches(f.entry.sido(), f.entry.sigungu()),
+        };
         narrow_by_building_name(
             &mut found_by,
-            |&(e, _)| e,
+            |f| f.entry,
             &[&tokens[jibun.next..], references],
+            &guard,
             explanation,
         );
-        let both = found_by.iter().any(|&(_, by_admin)| by_admin)
-            && found_by.iter().any(|&(_, by_admin)| !by_admin);
-        let found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|(e, _)| e).collect();
+        let both = found_by.iter().any(|f| f.by_admin) && found_by.iter().any(|f| !f.by_admin);
+        let found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|f| f.entry).collect();
         region.explain_old_sigungu(&found, explanation);
-        Some(finish(
+        Some(Draft::new(
             found,
             std::mem::take(explanation),
             &tokens[jibun.next..],
@@ -221,12 +252,9 @@ impl AddressDb {
 
     /// 법정읍면동·법정리(또는 행정동) 다음에 (산) 지번이 오는 첫 위치를 찾는다. `산 7`, `산7`, `7번지`,
     /// `7 번지` 모두 읽는다. 부번 없는 번지 뒤의 `6호`는 [`JibunPart::ho`]에 둔다.
-    fn find_jibun_part<'t>(&self, tokens: &[&'t str]) -> Option<JibunPart<'t>> {
+    pub(super) fn find_jibun_part<'t>(&self, tokens: &[&'t str]) -> Option<JibunPart<'t>> {
         (0..tokens.len()).find_map(|at| {
             let place = tokens[at];
-            if !self.has_name(place, PLACE | ADMIN) {
-                return None;
-            }
             let next = *tokens.get(at + 1)?;
             let (mountain, number, next_at) = if next == "산" {
                 (true, *tokens.get(at + 2)?, at + 3)
@@ -237,6 +265,10 @@ impl AddressDb {
             };
             let (number, glued) = strip_beonji(number);
             let (main_no, sub_no) = parse_building_number(number)?;
+            // 이름 조회는 뒤에 번호가 올 때만 한다. 대부분의 토큰은 번호 앞이 아니다.
+            if !self.has_name(place, PLACE | ADMIN) {
+                return None;
+            }
             let spaced = !glued && tokens.get(next_at) == Some(&"번지");
             let next_at = next_at + usize::from(spaced);
             let ho = (glued || spaced) && !number.contains('-');

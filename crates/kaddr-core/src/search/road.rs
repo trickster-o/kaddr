@@ -4,10 +4,10 @@ use crate::db::{AddressDb, AddressEntry};
 use crate::index::{ADMIN, EUP_MYEON, PLACE, ROAD};
 use crate::model::BuildingLevel;
 
-use super::building::narrow_by_building_name;
+use super::building::{NameGuard, narrow_by_building_name};
 use super::region::narrow_by_dong;
 use super::tokenize::{parse_building_number, parse_level, strip_beonji};
-use super::{Code, MatchResult, finish, region_order};
+use super::{Code, Draft, region_order};
 
 /// 도로명과 건물번호의 위치.
 pub(super) struct RoadPart<'t> {
@@ -20,6 +20,8 @@ pub(super) struct RoadPart<'t> {
     pub beonji: bool,
     /// 건물번호 다음 토큰의 위치
     pub next: usize,
+    /// 도로명이 동·리 이름(법정동·법정리·행정동)이기도 한지
+    pub also_place: bool,
 }
 
 impl AddressDb {
@@ -27,9 +29,6 @@ impl AddressDb {
     pub(super) fn find_road_part<'t>(&self, tokens: &[&'t str]) -> Option<RoadPart<'t>> {
         (0..tokens.len()).find_map(|at| {
             let road = tokens[at];
-            if !self.has_name(road, ROAD) {
-                return None;
-            }
             let (level, number_at) = match tokens.get(at + 1).and_then(|t| parse_level(t)) {
                 Some(level) => (level, at + 2),
                 None => (BuildingLevel::Ground, at + 1),
@@ -38,8 +37,15 @@ impl AddressDb {
             let (main_no, sub_no) = parse_building_number(number)?;
             let spaced = !glued && tokens.get(number_at + 1) == Some(&"번지");
             let beonji = glued || spaced;
-            // `번지`는 지번에 붙이는 말이다. 동·리 이름이기도 한 도로명(`세종로`)이면 지번으로 읽게 둔다.
-            if beonji && self.has_name(road, PLACE | ADMIN) {
+            // 이름 조회는 뒤에 건물번호가 올 때만 한다. 대부분의 토큰은 건물번호 앞이 아니다.
+            let kinds = self.name_kinds(road);
+            if kinds & ROAD == 0 {
+                return None;
+            }
+            let also_place = kinds & (PLACE | ADMIN) != 0;
+            // `번지`는 지번에 붙이는 말이고, 앞을 0으로 채운 번호(`0062`)는 건물번호 표기가 아니다.
+            // 동·리 이름이기도 한 도로명(`세종로`, `남성로`)이면 지번으로 읽게 둔다.
+            if (beonji || number.starts_with('0')) && also_place {
                 return None;
             }
             Some(RoadPart {
@@ -50,17 +56,18 @@ impl AddressDb {
                 sub_no,
                 beonji,
                 next: number_at + 1 + usize::from(spaced),
+                also_place,
             })
         })
     }
 
-    pub(super) fn search_road<'a>(
+    pub(super) fn search_road<'a, 'r>(
         &'a self,
         road: &RoadPart<'_>,
-        tokens: &[&str],
+        tokens: &'r [&'r str],
         references: &[&str],
         mut explanation: Vec<String>,
-    ) -> MatchResult<'a> {
+    ) -> Draft<'a, 'r> {
         explanation.push(format!("도로명: {}", road.road));
         if road.level != BuildingLevel::Ground {
             explanation.push(format!("건물 위치: {}", road.level.label()));
@@ -95,15 +102,21 @@ impl AddressDb {
         if let Some(dong) = region.dong {
             narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
         }
+        // 도로명주소에는 관련지번이 없고, 후보는 모두 적은 지역 안에 있다.
+        let guard = NameGuard {
+            representative: &|_| false,
+            in_region: &|_| true,
+        };
         narrow_by_building_name(
             &mut found,
             |e| *e,
             &[&tokens[road.next..], references],
+            &guard,
             &mut explanation,
         );
         found.sort_by(region_order);
         region.explain_old_sigungu(&found, &mut explanation);
-        finish(
+        Draft::new(
             found,
             explanation,
             &tokens[road.next..],
