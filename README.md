@@ -117,6 +117,7 @@ $ kaddr search data/kaddr.idx --input 주소목록.txt --output 결과.tsv --for
 
 - **메모리·속도**: 전국 원본 적재 9.6초 + 색인 2.2초(캐시 로드 **0.45초**), 최대 메모리 ~1GB, 검색 약 20만 건/초 → [설계 및 성능](docs/design.md#성능)
 - **정확도**: 전국 합성 테스트셋 41,473건(30개 변형, 시드 42)에서 1순위 정답 99.0%(도로명 오타 변형 98.3%, 띄어 쓴 도로명 100%), **`확정` 판정 40,372건 중 오답 0건** → [정확도 측정](docs/evaluation.md)
+- **실제 입력**: 공공 인허가 사업장 주소(Dev 60,000건)에서 1순위 정답 97.8%, `확정` 57,554건 중 오답 4건, 본번이 없는 입력 91건 모두 `없음` → [실제 입력 측정](docs/evaluation.md#실제-입력-공공-인허가-사업장-주소)
 - **결과가 없어야 하는 입력**: 건물번호 없음·지역만·없는 건물번호·다른 시도 8,000건 모두 `없음`, 처리 코드 100% 일치
 
 ## 주소 데이터 준비
@@ -135,8 +136,7 @@ $ kaddr search data/kaddr.idx --input 주소목록.txt --output 결과.tsv --for
 
 ## 향후 계획
 
-- 실제 입력 데이터(공공 인허가 사업장 주소) 평가
-- 자모 둘 이상 틀린 오타와 건물명 오타 허용, 신뢰도 점수 보정
+- 자모 둘 이상·글자 빠짐 오타, 건물번호와 붙여 쓴 도로명의 오타(`세종대러209`), 건물명 오타 허용과 신뢰도 점수(0~1)·보정 오차(ECE) 공개
 - CSV/엑셀 일괄 정제·사용자 사전, 변동분 반영, HTTP 서버 및 언어 바인딩(Python/WASM)
 
 ## 개발 및 검증
@@ -159,7 +159,7 @@ cargo run --release -p kaddr-eval -- run data/ data/eval/synthetic.tsv
 
 - [docs/design.md](docs/design.md): 아키텍처, 설계 결정, 성능 측정, 향후 과제
 - [docs/data-format.md](docs/data-format.md): 주소DB 스키마, 표기 규칙, 실데이터 관찰 메모
-- [docs/evaluation.md](docs/evaluation.md): 합성 테스트셋 구성과 정확도 측정 결과
+- [docs/evaluation.md](docs/evaluation.md): 합성·실제 입력 테스트셋 구성과 정확도 측정 결과
 
 ## 라이선스
 
