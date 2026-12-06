@@ -40,34 +40,34 @@ pub(crate) struct Index {
     /// 도로명주소마다 부가정보 행 번호. 없으면 [`NONE`]. 같은 관리번호가 여럿이면 나중 행.
     pub extra_of: Vec<u32>,
     /// 지번 행 번호를 관리번호 순으로 (같은 관리번호 안에서는 파일 순서)
-    jibun_order: Vec<u32>,
+    pub(crate) jibun_order: Vec<u32>,
     /// 도로명주소마다 `jibun_order`에서 그 주소의 지번 범위
-    jibun_range: Vec<(u32, u32)>,
+    pub(crate) jibun_range: Vec<(u32, u32)>,
     /// 검색 대상 도로명주소(폐지되지 않고 도로명코드 짝이 있는 것)를 도로명별로 (도로명 안에서는 파일 순서)
-    by_road: Vec<u32>,
+    pub(crate) by_road: Vec<u32>,
     /// 이름 번호마다 `by_road`의 시작 위치. 길이는 이름 수 + 1.
-    road_start: Vec<u32>,
+    pub(crate) road_start: Vec<u32>,
     /// 검색 대상 도로명주소의 (지번 행, 도로명주소 행)을 장소별로, 장소 안에서는 (산, 본번, 부번, 주소) 순으로
-    by_jibun: Vec<(u32, u32)>,
+    pub(crate) by_jibun: Vec<(u32, u32)>,
     /// 이름 번호마다 `by_jibun`의 시작 위치. 길이는 이름 수 + 1.
-    place_start: Vec<u32>,
+    pub(crate) place_start: Vec<u32>,
     /// `by_jibun`과 같은 짝을 행정동별로. 법정리가 없고 법정동이 행정동과 다른 지번만 둔다
     /// (같으면 `by_jibun`에서 찾는다). 정렬은 `by_jibun`과 같다.
-    by_admin: Vec<(u32, u32)>,
+    pub(crate) by_admin: Vec<(u32, u32)>,
     /// 이름 번호마다 `by_admin`의 시작 위치. 길이는 이름 수 + 1.
-    admin_start: Vec<u32>,
+    pub(crate) admin_start: Vec<u32>,
     /// 이름 번호마다 종류 비트 ([`SIDO`] 등)
-    kinds: Vec<u8>,
+    pub(crate) kinds: Vec<u8>,
     /// 시군구를 가리키는 이름. [`sigungu_keys`] 참고
-    sigungu_keys: StrPool,
+    pub(crate) sigungu_keys: StrPool,
     /// `sigungu_keys`의 이름 번호마다 그 이름이 가리키는 시군구명 번호 (시군구명 순)
-    sigungu_targets: Vec<Box<[Sym]>>,
+    pub(crate) sigungu_targets: Vec<Box<[Sym]>>,
     /// 건물명의 비교 키 (`detail::name_key`). 한글이나 영문이 있는 키만 둔다 (`1`, `101-1` 같은 이름은 찾지 않는다).
-    building_keys: StrPool,
+    pub(crate) building_keys: StrPool,
     /// 검색 대상 도로명주소를 건물명 키별로 (키 안에서는 파일 순서)
-    by_building: Vec<u32>,
+    pub(crate) by_building: Vec<u32>,
     /// `building_keys`의 번호마다 `by_building`의 시작 위치. 길이는 키 수 + 1.
-    building_start: Vec<u32>,
+    pub(crate) building_start: Vec<u32>,
 }
 
 impl Index {

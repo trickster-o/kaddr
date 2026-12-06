@@ -23,6 +23,7 @@
 //! 이 라이브러리는 주소 데이터를 포함하지 않는다. 데이터는 사용자가 직접 내려받는다.
 
 pub mod alias;
+mod cache;
 pub mod check;
 pub mod db;
 pub mod detail;

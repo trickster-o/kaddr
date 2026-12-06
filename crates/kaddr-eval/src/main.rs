@@ -23,7 +23,7 @@ struct Cli {
 enum Command {
     /// 주소DB에서 합성 테스트셋을 만듭니다.
     Gen {
-        /// 주소DB 폴더
+        /// 주소DB 폴더 또는 캐시 파일
         db: PathBuf,
         /// 뽑을 주소 수. 주소마다 변형 여러 건이 만들어집니다.
         #[arg(long, default_value_t = 1000)]
@@ -37,7 +37,7 @@ enum Command {
     },
     /// 테스트셋으로 정확도를 잽니다.
     Run {
-        /// 주소DB 폴더
+        /// 주소DB 폴더 또는 캐시 파일
         db: PathBuf,
         /// 테스트셋 파일
         set: PathBuf,
@@ -59,10 +59,15 @@ fn main() -> Result<()> {
     }
 }
 
-fn load(dir: &PathBuf) -> Result<(AddressDb, f64)> {
+fn load(path: &PathBuf) -> Result<(AddressDb, f64)> {
     let started = Instant::now();
-    let db = AddressDb::load_dir(dir)
-        .with_context(|| format!("주소DB를 읽지 못했습니다: {}", dir.display()))?;
+    let db = if path.is_file() {
+        AddressDb::load_cache(path)
+            .with_context(|| format!("캐시 파일을 읽지 못했습니다: {}", path.display()))?
+    } else {
+        AddressDb::load_dir(path)
+            .with_context(|| format!("주소DB를 읽지 못했습니다: {}", path.display()))?
+    };
     Ok((db, started.elapsed().as_secs_f64()))
 }
 

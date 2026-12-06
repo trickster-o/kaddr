@@ -1,12 +1,14 @@
 //! kaddr 명령줄 도구.
 
-use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use kaddr_core::{AddressDb, MatchResult, RoadQuery, check_dir, parse_building_number};
+use clap::{Parser, Subcommand, ValueEnum};
+use kaddr_core::parse::decode;
+use kaddr_core::{AddressDb, MatchResult, RoadQuery, Status, check_dir, parse_building_number};
 
 #[derive(Parser)]
 #[command(
@@ -19,11 +21,21 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    /// 사람이 읽기 쉬운 여러 줄 출력
+    Text,
+    /// 탭 구분 표 출력 (헤더 포함)
+    Tsv,
+    /// 한 줄에 JSON 객체 하나 (JSON Lines)
+    Jsonl,
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// 주소DB 폴더를 읽고 테이블별 건수를 보여줍니다.
+    /// 주소DB 폴더 또는 캐시 파일을 읽고 테이블별 건수를 보여줍니다.
     Stats {
-        /// 주소DB 파일(.txt)이 들어 있는 폴더
+        /// 주소DB 파일(.txt)이 들어 있는 폴더 또는 캐시 파일
         db: PathBuf,
     },
     /// 주소DB 파일을 하나씩 읽으며 형식과 테이블 사이 연결을 검사합니다.
@@ -33,19 +45,37 @@ enum Command {
         /// 주소DB 파일(.txt)이 들어 있는 폴더
         db: PathBuf,
     },
-    /// 주소 문자열로 찾습니다. 약칭·옛 이름, 행정동, 붙여 쓰기, 지번, 상세주소(동·층·호)를 읽습니다. 오타는 아직 찾지 못합니다.
-    ///
-    /// 주소를 적지 않으면 주소DB를 한 번만 읽고 주소를 한 줄씩 계속 입력받습니다(대화형).
-    /// 파일을 넘기면(`kaddr search data/ < 주소목록.txt`) 줄마다 찾습니다.
-    Search {
+    /// 주소DB 폴더를 적재·색인해 빠른 재실행용 바이너리 캐시 파일을 만듭니다.
+    Build {
         /// 주소DB 파일(.txt)이 들어 있는 폴더
         db: PathBuf,
-        /// 찾을 주소 (예: "서울특별시 종로구 세종대로 209"). 없으면 대화형으로 입력받습니다
+        /// 생성할 캐시 파일 경로 (예: data/kaddr.idx)
+        out: PathBuf,
+    },
+    /// 주소 문자열로 찾습니다. 약칭·옛 이름, 행정동, 붙여 쓰기, 지번, 건물명, 상세주소(동·층·호)를 읽습니다.
+    ///
+    /// 주소 인자와 `--input`이 모두 없으면 주소DB를 한 번만 읽고 대화형 또는 표준 입력으로 한 줄씩 처리합니다.
+    Search {
+        /// 주소DB 파일(.txt)이 들어 있는 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 찾을 주소 (예: "서울특별시 종로구 세종대로 209"). 생략하면 대화형/표준 입력으로 받습니다
         address: Vec<String>,
+        /// 주소를 한 줄씩 읽을 입력 파일 (UTF-8·CP949 자동 판별)
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        /// 결과를 저장할 출력 파일 (UTF-8)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// 출력 형식 (text, tsv, jsonl)
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        /// 불러오기·색인 시간 등 진행 로그(stderr) 숨기기
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// 도로명과 건물번호로 주소를 찾습니다.
     Lookup {
-        /// 주소DB 파일(.txt)이 들어 있는 폴더
+        /// 주소DB 파일(.txt)이 들어 있는 폴더 또는 캐시 파일
         db: PathBuf,
         /// 도로명 (예: 세종대로)
         #[arg(long)]
@@ -66,7 +96,15 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Stats { db } => stats(db),
         Command::Check { db } => check(db),
-        Command::Search { db, address } => search(db, &address.join(" ")),
+        Command::Build { db, out } => build_cache(db, out),
+        Command::Search {
+            db,
+            address,
+            input,
+            output,
+            format,
+            quiet,
+        } => search(db, &address.join(" "), input, output, format, quiet),
         Command::Lookup {
             db,
             road,
@@ -77,15 +115,51 @@ fn main() -> Result<()> {
     }
 }
 
-fn load(dir: &PathBuf) -> Result<AddressDb> {
+fn load(path: &Path, quiet: bool) -> Result<(AddressDb, bool)> {
     let started = Instant::now();
-    let (db, report) = AddressDb::load_dir_with_report(dir)
-        .with_context(|| format!("주소DB를 읽지 못했습니다: {}", dir.display()))?;
-    eprintln!("불러오기: {:.2}초", started.elapsed().as_secs_f64());
-    for path in &report.skipped {
-        eprintln!("건너뜀 (주소DB 형식 아님): {}", path.display());
+    if path.is_file() {
+        let db = AddressDb::load_cache(path)
+            .with_context(|| format!("캐시 파일을 읽지 못했습니다: {}", path.display()))?;
+        if !quiet {
+            eprintln!("캐시 불러오기: {:.2}초", started.elapsed().as_secs_f64());
+        }
+        return Ok((db, true));
     }
-    Ok(db)
+    let (db, report) = AddressDb::load_dir_with_report(path)
+        .with_context(|| format!("주소DB를 읽지 못했습니다: {}", path.display()))?;
+    if !quiet {
+        eprintln!("불러오기: {:.2}초", started.elapsed().as_secs_f64());
+        for skipped in &report.skipped {
+            eprintln!("건너뜀 (주소DB 형식 아님): {}", skipped.display());
+        }
+    }
+    Ok((db, false))
+}
+
+fn build_cache(dir: PathBuf, out: PathBuf) -> Result<()> {
+    if !dir.is_dir() {
+        bail!("주소DB 폴더 경로를 지정해 주세요: {}", dir.display());
+    }
+    let (db, _) = load(&dir, false)?;
+    let started = Instant::now();
+    db.build_index();
+    eprintln!("색인: {:.2}초", started.elapsed().as_secs_f64());
+
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    }
+    let started = Instant::now();
+    db.save_cache(&out)
+        .with_context(|| format!("캐시 파일을 저장하지 못했습니다: {}", out.display()))?;
+    let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "저장: {:.2}초 ({:.1}MB) → {}",
+        started.elapsed().as_secs_f64(),
+        bytes as f64 / (1024.0 * 1024.0),
+        out.display()
+    );
+    Ok(())
 }
 
 fn check(dir: PathBuf) -> Result<()> {
@@ -142,8 +216,8 @@ fn check(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn stats(dir: PathBuf) -> Result<()> {
-    let db = load(&dir)?;
+fn stats(path: PathBuf) -> Result<()> {
+    let (db, _) = load(&path, false)?;
     let s = db.stats();
     println!("도로명코드  {:>10}", s.road_codes);
     println!("도로명주소  {:>10}", s.road_addresses);
@@ -162,32 +236,86 @@ fn parse_number(number: &str) -> Result<(u32, u32)> {
     }
 }
 
-fn search(dir: PathBuf, address: &str) -> Result<()> {
-    let db = load(&dir)?;
-    let mut out = io::stdout().lock();
-    if !address.trim().is_empty() {
-        write_result(&mut out, &db.search(address))?;
+fn search(
+    db_path: PathBuf,
+    address: &str,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    format: OutputFormat,
+    quiet: bool,
+) -> Result<()> {
+    let has_address = !address.trim().is_empty();
+    if has_address && input.is_some() {
+        bail!("주소 인자와 --input 옵션은 함께 쓸 수 없습니다");
+    }
+
+    let (db, from_cache) = load(&db_path, quiet)?;
+    let mut out: Box<dyn Write> = match &output {
+        Some(path) => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+            }
+            let file = File::create(path)
+                .with_context(|| format!("출력 파일을 만들지 못했습니다: {}", path.display()))?;
+            Box::new(BufWriter::new(file))
+        }
+        None => Box::new(BufWriter::new(io::stdout().lock())),
+    };
+
+    if has_address {
+        let query = address.trim();
+        let result = db.search(query);
+        if format == OutputFormat::Tsv {
+            write_tsv_header(&mut out)?;
+        }
+        write_formatted(&mut out, query, &result, format, false)?;
+        out.flush()?;
         return Ok(());
     }
-    let started = Instant::now();
-    db.build_index();
-    eprintln!("색인: {:.2}초", started.elapsed().as_secs_f64());
-    let stdin = io::stdin();
-    let prompt = stdin.is_terminal();
-    if prompt {
-        eprintln!("찾을 주소를 입력하세요. 끝내려면 q를 입력하거나 Ctrl+C를 누르세요.");
+
+    if !from_cache {
+        let started = Instant::now();
+        db.build_index();
+        if !quiet {
+            eprintln!("색인: {:.2}초", started.elapsed().as_secs_f64());
+        }
     }
-    search_lines(&db, stdin.lock(), &mut out, prompt)
+
+    if let Some(in_path) = input {
+        let file = File::open(&in_path)
+            .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
+        search_lines(&db, BufReader::new(file), &mut out, false, false, format)?;
+    } else {
+        let stdin = io::stdin();
+        let interactive_in = stdin.is_terminal();
+        let prompt = interactive_in
+            && output.is_none()
+            && io::stdout().is_terminal()
+            && format == OutputFormat::Text;
+        if interactive_in && !quiet {
+            eprintln!("찾을 주소를 입력하세요. 끝내려면 q를 입력하거나 Ctrl+C를 누르세요.");
+        }
+        search_lines(&db, stdin.lock(), &mut out, interactive_in, prompt, format)?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
-/// 주소를 한 줄씩 읽어 찾는다. 빈 줄은 건너뛰고, `q`·`종료`나 입력 끝에서 멈춘다.
-/// `prompt`이면 사람이 입력하는 것으로 보고 `주소>`와 검색 시간을 보여 주고, 아니면 줄마다 입력을 함께 적는다.
+/// 주소를 한 줄씩 읽어 찾는다. 빈 줄은 건너뛰며 UTF-8과 CP949를 모두 읽는다.
+/// `accept_quit`이면 터미널 입력으로 보고 종료 명령(`q`·`종료`)에서 멈춘다.
+/// `prompt`이면 출력도 터미널 텍스트 모드이므로 `주소>` 프롬프트와 검색 시간을 함께 출력한다.
 fn search_lines(
     db: &AddressDb,
     mut input: impl BufRead,
     out: &mut impl Write,
+    accept_quit: bool,
     prompt: bool,
+    format: OutputFormat,
 ) -> Result<()> {
+    if format == OutputFormat::Tsv {
+        write_tsv_header(out)?;
+    }
     let mut line = Vec::new();
     loop {
         if prompt {
@@ -198,29 +326,47 @@ fn search_lines(
         if input.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        // 콘솔·파일 인코딩이 달라도 멈추지 않도록 UTF-8이 아닌 바이트는 바꿔 읽는다.
-        let text = String::from_utf8_lossy(&line);
+        let text = decode(&line);
         // PowerShell 파이프와 BOM이 있는 UTF-8 파일은 앞에 U+FEFF가 붙는다.
         let address = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if address.is_empty() {
             continue;
         }
-        if matches!(address, "q" | "quit" | "exit" | "종료") {
+        if accept_quit && matches!(address, "q" | "quit" | "exit" | "종료") {
             break;
         }
         let started = Instant::now();
         let result = db.search(address);
         let elapsed = started.elapsed();
-        if !prompt {
-            writeln!(out)?;
-            writeln!(out, "입력        {address}")?;
-        }
-        write_result(out, &result)?;
+        write_formatted(out, address, &result, format, !prompt)?;
         if prompt {
             writeln!(out, "({:.2}ms)", elapsed.as_secs_f64() * 1000.0)?;
         }
+        if accept_quit {
+            out.flush()?;
+        }
     }
     Ok(())
+}
+
+fn write_formatted(
+    out: &mut impl Write,
+    input: &str,
+    result: &MatchResult<'_>,
+    format: OutputFormat,
+    show_input: bool,
+) -> io::Result<()> {
+    match format {
+        OutputFormat::Text => {
+            if show_input {
+                writeln!(out)?;
+                writeln!(out, "입력        {input}")?;
+            }
+            write_result(out, result)
+        }
+        OutputFormat::Tsv => write_tsv_row(out, input, result),
+        OutputFormat::Jsonl => write_jsonl_row(out, input, result),
+    }
 }
 
 fn write_result(out: &mut impl Write, result: &MatchResult<'_>) -> io::Result<()> {
@@ -264,15 +410,131 @@ fn write_result(out: &mut impl Write, result: &MatchResult<'_>) -> io::Result<()
     Ok(())
 }
 
+fn write_tsv_header(out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason"
+    )
+}
+
+fn sanitize_tsv(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) -> io::Result<()> {
+    // 모호한 결과에서 1순위 후보를 정답처럼 채우지 않는다.
+    let confirmed = (result.status == Status::Confirmed)
+        .then(|| result.best())
+        .flatten();
+    let detail = result.detail.text();
+    let road = confirmed
+        .map(|e| e.road_address_with_detail(&detail))
+        .unwrap_or_default();
+    let jibun = confirmed
+        .and_then(|e| e.jibun_address())
+        .unwrap_or_default();
+    let postal = confirmed.map(|e| e.postal_code()).unwrap_or("");
+    let reason = result.reason.as_deref().unwrap_or("");
+    writeln!(
+        out,
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        sanitize_tsv(input),
+        result.status.label(),
+        result.code.code(),
+        sanitize_tsv(&road),
+        sanitize_tsv(&jibun),
+        sanitize_tsv(postal),
+        sanitize_tsv(&detail),
+        result.total,
+        sanitize_tsv(reason)
+    )
+}
+
+fn write_json_str(out: &mut impl Write, s: &str) -> io::Result<()> {
+    out.write_all(b"\"")?;
+    for c in s.chars() {
+        match c {
+            '"' => out.write_all(b"\\\"")?,
+            '\\' => out.write_all(b"\\\\")?,
+            '\n' => out.write_all(b"\\n")?,
+            '\r' => out.write_all(b"\\r")?,
+            '\t' => out.write_all(b"\\t")?,
+            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c => write!(out, "{c}")?,
+        }
+    }
+    out.write_all(b"\"")
+}
+
+fn write_json_opt_str(out: &mut impl Write, v: Option<&str>) -> io::Result<()> {
+    match v {
+        Some(s) => write_json_str(out, s),
+        None => out.write_all(b"null"),
+    }
+}
+
+fn write_jsonl_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) -> io::Result<()> {
+    // 확정일 때만 대표 주소 필드를 채우고, 모호일 때는 candidates 배열로 후보를 모두 넘긴다.
+    let confirmed = (result.status == Status::Confirmed)
+        .then(|| result.best())
+        .flatten();
+    let detail = result.detail.text();
+    let normalized = confirmed.map(|e| e.road_address_with_detail(&detail));
+    let jibun = confirmed.and_then(|e| e.jibun_address());
+    let postal = confirmed.map(|e| e.postal_code());
+
+    out.write_all(b"{\"input\":")?;
+    write_json_str(out, input)?;
+    out.write_all(b",\"status\":")?;
+    write_json_str(out, result.status.label())?;
+    out.write_all(b",\"code\":")?;
+    write_json_str(out, result.code.code())?;
+    out.write_all(b",\"normalized\":")?;
+    write_json_opt_str(out, normalized.as_deref())?;
+    out.write_all(b",\"jibun\":")?;
+    write_json_opt_str(out, jibun.as_deref())?;
+    out.write_all(b",\"postal_code\":")?;
+    write_json_opt_str(out, postal)?;
+    out.write_all(b",\"detail\":")?;
+    write_json_str(out, &detail)?;
+    write!(out, ",\"total\":{}", result.total)?;
+    out.write_all(b",\"reason\":")?;
+    write_json_opt_str(out, result.reason.as_deref())?;
+    out.write_all(b",\"candidates\":[")?;
+    for (i, entry) in result.candidates.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        let road = entry.road_address_with_detail(&detail);
+        let j = entry.jibun_address();
+        let mgmt = entry.mgmt_no();
+        out.write_all(b"{\"road_address\":")?;
+        write_json_str(out, &road)?;
+        out.write_all(b",\"jibun_address\":")?;
+        write_json_opt_str(out, j.as_deref())?;
+        out.write_all(b",\"postal_code\":")?;
+        write_json_str(out, entry.postal_code())?;
+        out.write_all(b",\"mgmt_no\":")?;
+        write_json_str(out, &mgmt)?;
+        out.write_all(b"}")?;
+    }
+    out.write_all(b"]}\n")
+}
+
 fn lookup(
-    dir: PathBuf,
+    path: PathBuf,
     road: &str,
     number: &str,
     sido: Option<&str>,
     sigungu: Option<&str>,
 ) -> Result<()> {
     let (main_no, sub_no) = parse_number(number)?;
-    let db = load(&dir)?;
+    let (db, _) = load(&path, false)?;
     let found = db.find_by_road(&RoadQuery {
         sido,
         sigungu,
@@ -303,24 +565,34 @@ mod tests {
 
     use kaddr_core::AddressDb;
 
-    use super::{parse_number, search_lines};
+    use super::{OutputFormat, parse_number, search_lines};
 
     fn sample() -> AddressDb {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
         AddressDb::load_dir(dir).expect("sample data loads")
     }
 
-    fn run(input: &str, prompt: bool) -> String {
+    fn run(input: &str, accept_quit: bool, prompt: bool, format: OutputFormat) -> String {
         let mut out = Vec::new();
-        search_lines(&sample(), input.as_bytes(), &mut out, prompt).unwrap();
+        search_lines(
+            &sample(),
+            input.as_bytes(),
+            &mut out,
+            accept_quit,
+            prompt,
+            format,
+        )
+        .unwrap();
         String::from_utf8(out).unwrap()
     }
 
     #[test]
-    fn searches_line_by_line_until_quit() {
+    fn file_mode_does_not_stop_on_quit_words() {
         let out = run(
-            "가나다로 12\r\n\n  가나도로 12  \nq\n가나다로 15-3\n",
+            "가나다로 12\r\n\n  가나도로 12  \nq\n종료\n가나다로 15-3\n",
             false,
+            false,
+            OutputFormat::Text,
         );
         assert!(
             out.contains("입력        가나다로 12\n상태        확정\n"),
@@ -331,22 +603,63 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("처리 코드   unknown_road"), "{out}");
-        // 빈 줄은 건너뛰고, q 뒤는 읽지 않는다.
-        assert_eq!(out.matches("입력  ").count(), 2, "{out}");
+        // 파일·파이프 입력에서는 q·종료 줄도 일반 입력으로 처리하고 뒤 줄을 계속 읽는다.
+        assert_eq!(out.matches("입력  ").count(), 5, "{out}");
+        assert!(out.contains("가나다로 15-3"), "{out}");
+    }
+
+    #[test]
+    fn interactive_mode_stops_on_quit_words() {
+        let out = run(
+            "가나다로 12\nq\n가나다로 15-3\n",
+            true,
+            true,
+            OutputFormat::Text,
+        );
+        assert!(out.starts_with("\n주소> 상태        확정\n"), "{out}");
+        assert!(out.contains("ms)\n\n주소> "), "{out}");
+        assert!(!out.contains("입력  "), "{out}");
         assert!(!out.contains("15-3"), "{out}");
     }
 
     #[test]
-    fn prompts_when_typed() {
-        let out = run("가나다로 12", true);
-        assert!(out.starts_with("\n주소> 상태        확정\n"), "{out}");
-        assert!(out.contains("ms)\n\n주소> "), "{out}");
-        assert!(!out.contains("입력  "), "{out}");
+    fn terminal_without_prompt_stops_on_quit_without_printing_prompt() {
+        let out = run(
+            "가나다로 12\nq\n가나다로 15-3\n",
+            true,
+            false,
+            OutputFormat::Tsv,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(!out.contains("주소>"), "{out}");
+        assert!(!out.contains("15-3"), "{out}");
     }
 
     #[test]
     fn ignores_byte_order_mark() {
-        let out = run("\u{feff}가나다로 12\n", false);
+        let out = run("\u{feff}가나다로 12\n", false, false, OutputFormat::Text);
+        assert!(
+            out.contains("입력        가나다로 12\n상태        확정\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn decodes_cp949_input_lines() {
+        // CP949 바이트: "가나다로 12\n"
+        let cp949 = b"\xb0\xa1\xb3\xaa\xb4\xd9\xb7\xce 12\n";
+        let mut out = Vec::new();
+        search_lines(
+            &sample(),
+            cp949.as_slice(),
+            &mut out,
+            false,
+            false,
+            OutputFormat::Text,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
         assert!(
             out.contains("입력        가나다로 12\n상태        확정\n"),
             "{out}"
@@ -358,13 +671,123 @@ mod tests {
         let mut input = b"\xff\xfe\n".to_vec();
         input.extend_from_slice("가나다로 12\n".as_bytes());
         let mut out = Vec::new();
-        search_lines(&sample(), input.as_slice(), &mut out, false).unwrap();
+        search_lines(
+            &sample(),
+            input.as_slice(),
+            &mut out,
+            false,
+            false,
+            OutputFormat::Text,
+        )
+        .unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("처리 코드   not_address"), "{out}");
         assert!(
             out.contains("입력        가나다로 12\n상태        확정"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn formats_tsv_output() {
+        let out = run(
+            "가나다로 15-3, 101동 1203호\n없는주소\t테스트\n",
+            false,
+            false,
+            OutputFormat::Tsv,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert_eq!(
+            lines[0],
+            "input\tstatus\tcode\troad_address\tjibun_address\tpostal_code\tdetail\ttotal\treason"
+        );
+        let cols: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(cols.len(), 9);
+        assert_eq!(cols[1], "확정");
+        assert_eq!(cols[2], "road");
+        assert_eq!(
+            cols[3],
+            "서울특별시 가상구 가나다로 15-3, 101동 1203호 (가상동, 가상파크)"
+        );
+        assert_eq!(cols[5], "09902");
+        assert_eq!(cols[6], "101동 1203호");
+        assert_eq!(cols[7], "1");
+        // 입력에 탭이 있어도 열 개수가 깨지지 않는다.
+        assert_eq!(lines[2].split('\t').count(), 9);
+    }
+
+    #[test]
+    fn formats_jsonl_output() {
+        let out = run(
+            "가나다로 12\n\"인용\"\\테스트\n",
+            false,
+            false,
+            OutputFormat::Jsonl,
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].contains("\"status\":\"확정\""));
+        assert!(lines[0].contains("\"code\":\"road\""));
+        assert!(lines[0].contains("\"normalized\":\"서울특별시 가상구 가나다로 12 (가상동)\""));
+        assert!(lines[0].contains("\"candidates\":[{\"road_address\":"));
+        assert!(lines[1].contains("\"input\":\"\\\"인용\\\"\\\\테스트\""));
+        assert!(lines[1].contains("\"normalized\":null"));
+    }
+
+    #[test]
+    fn ambiguous_results_leave_confirmed_fields_empty_in_tsv_and_jsonl() {
+        let mut db = AddressDb::new();
+        db.add_text(
+            "119901000001|중앙로||01|서울특별시||가상구||가상동||1|1199010100|0||||\n\
+             269901000001|중앙로||01|부산광역시||가상구||바다동||1|2699010100|0||||\n",
+            "road_code.txt",
+        )
+        .unwrap();
+        db.add_text(
+            "1199010100100010000000001|119901000001|01|0|10|0|09901||||0\n\
+             2699010100100010000000001|269901000001|01|0|10|0|49901||||0\n",
+            "address.txt",
+        )
+        .unwrap();
+
+        let mut tsv = Vec::new();
+        search_lines(
+            &db,
+            "중앙로 10\n".as_bytes(),
+            &mut tsv,
+            false,
+            false,
+            OutputFormat::Tsv,
+        )
+        .unwrap();
+        let tsv = String::from_utf8(tsv).unwrap();
+        let row: Vec<&str> = tsv.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(row[1], "모호");
+        assert_eq!(row[2], "multiple_regions");
+        assert_eq!(row[3], "");
+        assert_eq!(row[4], "");
+        assert_eq!(row[5], "");
+        assert_eq!(row[7], "2");
+
+        let mut jsonl = Vec::new();
+        search_lines(
+            &db,
+            "중앙로 10\n".as_bytes(),
+            &mut jsonl,
+            false,
+            false,
+            OutputFormat::Jsonl,
+        )
+        .unwrap();
+        let jsonl = String::from_utf8(jsonl).unwrap();
+        assert!(jsonl.contains("\"status\":\"모호\""), "{jsonl}");
+        assert!(
+            jsonl.contains("\"normalized\":null,\"jibun\":null,\"postal_code\":null"),
+            "{jsonl}"
+        );
+        assert!(jsonl.contains("서울특별시 가상구 중앙로 10"), "{jsonl}");
+        assert!(jsonl.contains("부산광역시 가상구 중앙로 10"), "{jsonl}");
     }
 
     #[test]

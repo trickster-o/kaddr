@@ -76,6 +76,47 @@ impl StrPool {
         self.ends.shrink_to_fit();
     }
 
+    pub(crate) fn raw_parts(&self) -> (&str, &[u32], &[u32]) {
+        (&self.buf, &self.ends, &self.table)
+    }
+
+    /// 직렬화된 버퍼·끝 위치·해시 테이블을 검증하고 문자열 풀을 복원한다.
+    pub(crate) fn from_raw_parts(buf: String, ends: Vec<u32>, table: Vec<u32>) -> Option<Self> {
+        if ends.is_empty() || ends[0] != 0 {
+            return None;
+        }
+        let mut prev = 0u32;
+        for &end in &ends {
+            if end < prev || !buf.is_char_boundary(end as usize) {
+                return None;
+            }
+            prev = end;
+        }
+        if prev as usize != buf.len() {
+            return None;
+        }
+        if table.len() < 16 || !table.len().is_power_of_two() {
+            return None;
+        }
+        // intern()이 유지하는 최대 적재율(3/4)을 넘으면 grow() 시 무한 루프가 생길 수 있다.
+        if (ends.len() as u64) * 4 > (table.len() as u64) * 3 {
+            return None;
+        }
+        let max_val = ends.len();
+        let mut has_empty = false;
+        for &v in &table {
+            if v == 0 {
+                has_empty = true;
+            } else if v as usize > max_val {
+                return None;
+            }
+        }
+        if !has_empty {
+            return None;
+        }
+        Some(StrPool { buf, ends, table })
+    }
+
     /// 있으면 `Ok(번호)`, 없으면 `Err(넣을 칸)`.
     fn find(&self, s: &str) -> Result<Sym, usize> {
         let mask = self.table.len() - 1;
@@ -157,5 +198,21 @@ mod tests {
             assert_eq!(pool.lookup(w), Some(sym));
         }
         assert_eq!(pool.len(), words.len() + 1);
+    }
+
+    #[test]
+    fn from_raw_parts_rejects_overloaded_table() {
+        // 문자열 13개에 해시 테이블 16칸(13 * 4 > 16 * 3)이면 로드 시 거부해야 한다.
+        let mut buf = String::new();
+        let mut ends = vec![0u32];
+        for i in 0..12 {
+            buf.push_str(&format!("s{i}"));
+            ends.push(buf.len() as u32);
+        }
+        let mut table = vec![0u32; 16];
+        for (slot, val) in table.iter_mut().take(13).enumerate() {
+            *val = (slot + 1) as u32;
+        }
+        assert!(StrPool::from_raw_parts(buf, ends, table).is_none());
     }
 }

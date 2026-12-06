@@ -1,0 +1,257 @@
+//! 지번(법정동·법정리·행정동) 기반 주소 조회.
+
+use crate::db::{AddressDb, AddressEntry, JibunRef};
+use crate::index::{ADMIN, PLACE};
+
+use super::building::narrow_by_building_name;
+use super::region::Region;
+use super::tokenize::{ho_number, parse_building_number, strip_beonji};
+use super::{Code, MatchResult, finish, region_order};
+
+/// 지번 장소와 번호의 위치.
+#[derive(Clone, Copy)]
+struct JibunPart<'t> {
+    at: usize,
+    place: &'t str,
+    mountain: bool,
+    main_no: u32,
+    sub_no: u32,
+    next: usize,
+    /// `77번지 6호`처럼 부번 없는 번지 바로 뒤에 숫자만 있는 호가 오면 그 수. 부번으로도 호수로도 읽을 수 있다.
+    ho: Option<u32>,
+}
+
+impl AddressDb {
+    /// 지번주소로 찾는다. 지번으로 읽을 수 없는 입력이면 `None`.
+    ///
+    /// `77번지 6호`는 호를 부번으로 읽은 지번 77-6과, 77번지의 6호(호수) 중 후보가 있는 쪽을 쓴다.
+    /// 둘 다 있으면 두 읽기의 후보를 모두 돌려준다.
+    pub(super) fn search_jibun<'a>(
+        &'a self,
+        tokens: &[&str],
+        references: &[&str],
+        explanation: &mut Vec<String>,
+    ) -> Option<MatchResult<'a>> {
+        let written = self.find_jibun_part(tokens)?;
+        // find_jibun_part는 주소DB에 있는 장소 이름만 돌려준다.
+        let place = self.names.lookup(written.place)?;
+        let region = self.read_region(
+            &tokens[..written.at],
+            |t| self.has_name(t, PLACE),
+            |_| false,
+        );
+
+        let index = self.index();
+        // 법정동(법정리)으로 읽은 후보와 행정동으로 읽은 후보.
+        let read = |part: &JibunPart<'_>, region: &Region<'_>| {
+            let key = (part.mountain, part.main_no, part.sub_no);
+            let legal =
+                self.jibun_candidates(index.jibun_hits(self, place, key), false, part, region);
+            let mut admin =
+                self.jibun_candidates(index.admin_jibun_hits(self, place, key), true, part, region);
+            // 한 건물의 지번이 두 법정동에 걸쳐 있으면 두 읽기에서 모두 나온다. 법정동 쪽에 남긴다.
+            admin.retain(|(e, _)| !legal.iter().any(|(l, _)| l.cmp_mgmt_no(e).is_eq()));
+            (legal, admin)
+        };
+        let as_sub = written.ho.map(|ho| JibunPart {
+            sub_no: ho,
+            next: written.next + 1,
+            ho: None,
+            ..written
+        });
+        let (mut legal, mut admin) = read(&written, &region);
+        let mut jibun = written;
+        // `Some(true)`: 호를 부번으로도 호수로도 읽었다. `Some(false)`: 부번으로만 읽었다.
+        let mut ho_reading = None;
+        if let Some(as_sub) = as_sub {
+            let (sub_legal, sub_admin) = read(&as_sub, &region);
+            if !sub_legal.is_empty() || !sub_admin.is_empty() {
+                let both = !legal.is_empty() || !admin.is_empty();
+                // 부번으로 읽은 후보를 앞에 둔다. 주소DB 스키마에서 지번부번의 이름이 `호`다.
+                let room_legal = std::mem::replace(&mut legal, sub_legal);
+                let room_admin = std::mem::replace(&mut admin, sub_admin);
+                for (e, j) in room_legal.into_iter().chain(room_admin) {
+                    let seen = |list: &[(AddressEntry<'_>, JibunRef<'_>)]| {
+                        list.iter().any(|(l, _)| l.cmp_mgmt_no(&e).is_eq())
+                    };
+                    if !seen(&legal) && !seen(&admin) {
+                        if j.place() == jibun.place {
+                            legal.push((e, j));
+                        } else {
+                            admin.push((e, j));
+                        }
+                    }
+                }
+                ho_reading = Some(both);
+                jibun = as_sub;
+            }
+        }
+        let number = crate::format::building_number(jibun.main_no, jibun.sub_no);
+        let mountain = if jibun.mountain { "산 " } else { "" };
+        explanation.push(format!(
+            "도로명주소로 찾지 못해 지번으로 찾음: {} {mountain}{number}",
+            jibun.place
+        ));
+        let ho_text = || format!("{mountain}{}번지 {}호", jibun.main_no, jibun.sub_no);
+        match ho_reading {
+            Some(false) => {
+                explanation.push(format!("호를 부번으로 읽음: {} → {number}", ho_text()))
+            }
+            Some(true) => explanation.push(format!(
+                "두 가지로 읽음: {} → 지번 {number}, {}번지의 {}호",
+                ho_text(),
+                jibun.main_no,
+                jibun.sub_no
+            )),
+            None => {}
+        }
+        region.explain(
+            "법정읍면동",
+            |name| legal.iter().chain(&admin).any(|(e, _)| e.sigungu() == name),
+            explanation,
+        );
+        if !admin.is_empty() {
+            let mut legal_names: Vec<&str> = Vec::new();
+            for (_, j) in &admin {
+                if !legal_names.contains(&j.legal_emd) {
+                    legal_names.push(j.legal_emd);
+                }
+            }
+            explanation.push(format!(
+                "행정동으로{} 읽음: {} → 법정동 {}",
+                if legal.is_empty() { "" } else { "도" },
+                jibun.place,
+                legal_names.join(", ")
+            ));
+        }
+        // 법정동(법정리)으로 읽은 후보를 앞에 둔다. 지번주소는 법정동으로 적는 것이 공식 표기다.
+        // 짝의 `bool`은 행정동으로 읽은 후보인지.
+        let mut found_by: Vec<(AddressEntry<'_>, bool)> = legal
+            .into_iter()
+            .map(|(e, _)| (e, false))
+            .chain(admin.into_iter().map(|(e, _)| (e, true)))
+            .collect();
+        narrow_by_building_name(
+            &mut found_by,
+            |&(e, _)| e,
+            &[&tokens[jibun.next..], references],
+            explanation,
+        );
+        let both = found_by.iter().any(|&(_, by_admin)| by_admin)
+            && found_by.iter().any(|&(_, by_admin)| !by_admin);
+        let found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|(e, _)| e).collect();
+        region.explain_old_sigungu(&found, explanation);
+        Some(finish(
+            found,
+            std::mem::take(explanation),
+            &tokens[jibun.next..],
+            Code::Jibun,
+            || {
+                // 지역 조건 없이 다시 찾아 그 지번이 어딘가에 있는지 본다.
+                let anywhere = Region::default();
+                let exists = std::iter::once(written).chain(as_sub).any(|part| {
+                    let (legal, admin) = read(&part, &anywhere);
+                    !legal.is_empty() || !admin.is_empty()
+                });
+                if exists {
+                    let reason = "지번은 있지만 적은 지역에 없습니다";
+                    (Code::NotInRegion, reason.to_owned())
+                } else {
+                    let reason = "동·리 이름은 있지만 그 지번이 없습니다";
+                    (Code::NoSuchNumber, reason.to_owned())
+                }
+            },
+            |n| {
+                if ho_reading == Some(true) {
+                    format!("호를 부번으로 읽은 건물과 호수로 읽은 건물이 모두 있습니다 ({n}곳)")
+                } else if both {
+                    format!("법정동으로 읽은 건물과 행정동으로 읽은 건물이 모두 있습니다 ({n}곳)")
+                } else {
+                    format!("같은 지번에 건물이 {n}개 있습니다")
+                }
+            },
+        ))
+    }
+
+    /// 지번 색인에서 찾은 짝을 후보로 바꾼다. 지역이 맞는 것만 남기고, 입력한 지번이 그 건물의
+    /// 대표지번인 후보를 앞에 둔다. `by_admin`이면 장소 이름을 행정동으로 읽는다.
+    ///
+    /// 돌려주는 짝은 (후보, 입력한 지번과 맞은 지번).
+    fn jibun_candidates<'a>(
+        &'a self,
+        hits: &[(u32, u32)],
+        by_admin: bool,
+        jibun: &JibunPart<'_>,
+        region: &Region<'_>,
+    ) -> Vec<(AddressEntry<'a>, JibunRef<'a>)> {
+        let mut positions: Vec<u32> = hits.iter().map(|&(_, i)| i).collect();
+        // 한 건물에 같은 지번이 두 번 있어도 한 번만 센다 (주소 순으로 정렬되어 있다).
+        positions.dedup();
+        let mut found: Vec<(AddressEntry<'a>, JibunRef<'a>)> = positions
+            .into_iter()
+            .filter_map(|i| self.entry_at(i))
+            .filter_map(|e| {
+                let matched = e.jibuns().find(|j| {
+                    // 행정동으로 읽을 때는 그 행정동 안의 (이름이 다른) 법정동에서 찾는다.
+                    let place_ok = if by_admin {
+                        j.legal_ri.is_empty()
+                            && j.legal_emd != jibun.place
+                            && e.admin_dong_name() == jibun.place
+                    } else {
+                        j.place() == jibun.place
+                    };
+                    place_ok
+                        && j.is_mountain == jibun.mountain
+                        && j.main_no == jibun.main_no
+                        && j.sub_no == jibun.sub_no
+                        && region.matches(j.sido, j.sigungu)
+                        && region.emd_matches(j.legal_emd, j.sigungu)
+                })?;
+                Some((e, matched))
+            })
+            .collect();
+        // 같은 지번에 건물이 여럿이면, 그 지번이 대표지번인 건물을 앞에 둔다.
+        found.sort_by(|(a, a_jibun), (b, b_jibun)| {
+            (!a_jibun.is_representative)
+                .cmp(&!b_jibun.is_representative)
+                .then_with(|| region_order(a, b))
+        });
+        found
+    }
+
+    /// 법정읍면동·법정리(또는 행정동) 다음에 (산) 지번이 오는 첫 위치를 찾는다. `산 7`, `산7`, `7번지`,
+    /// `7 번지` 모두 읽는다. 부번 없는 번지 뒤의 `6호`는 [`JibunPart::ho`]에 둔다.
+    fn find_jibun_part<'t>(&self, tokens: &[&'t str]) -> Option<JibunPart<'t>> {
+        (0..tokens.len()).find_map(|at| {
+            let place = tokens[at];
+            if !self.has_name(place, PLACE | ADMIN) {
+                return None;
+            }
+            let next = *tokens.get(at + 1)?;
+            let (mountain, number, next_at) = if next == "산" {
+                (true, *tokens.get(at + 2)?, at + 3)
+            } else if let Some(number) = next.strip_prefix('산') {
+                (true, number, at + 2)
+            } else {
+                (false, next, at + 2)
+            };
+            let (number, glued) = strip_beonji(number);
+            let (main_no, sub_no) = parse_building_number(number)?;
+            let spaced = !glued && tokens.get(next_at) == Some(&"번지");
+            let next_at = next_at + usize::from(spaced);
+            let ho = (glued || spaced) && !number.contains('-');
+            Some(JibunPart {
+                at,
+                place,
+                mountain,
+                main_no,
+                sub_no,
+                next: next_at,
+                ho: tokens
+                    .get(next_at)
+                    .filter(|_| ho)
+                    .and_then(|t| ho_number(t)),
+            })
+        })
+    }
+}

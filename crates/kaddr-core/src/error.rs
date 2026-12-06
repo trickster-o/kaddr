@@ -32,6 +32,10 @@ pub enum Error {
     /// 파일 내용만으로 어떤 테이블인지 알 수 없음.
     #[error("{file}: 어떤 주소DB 파일인지 알 수 없습니다 (첫 줄 필드 {fields}개)")]
     UnknownFileKind { file: String, fields: usize },
+
+    /// 바이너리 캐시 파일이 손상되었거나 버전이 맞지 않음.
+    #[error("캐시 파일을 읽을 수 없습니다: {path}: {reason}")]
+    InvalidCache { path: PathBuf, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

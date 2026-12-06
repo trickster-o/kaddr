@@ -128,21 +128,21 @@ pub struct AddressDb {
     pub(crate) names: StrPool,
     pub(crate) roads: Vec<RoadRec>,
     /// [`road_key`] → `roads`의 번호
-    road_by_key: HashMap<u64, u32>,
+    pub(crate) road_by_key: HashMap<u64, u32>,
     /// 도로명주소 관리번호 ([`mgmt_key`]). `addrs`와 같은 순서다.
     pub(crate) addr_mgmt: Vec<u128>,
     pub(crate) addrs: Vec<AddrRec>,
     pub(crate) jibun_mgmt: Vec<u128>,
     pub(crate) jibuns: Vec<JibunRec>,
     pub(crate) jibun_places: Vec<JibunPlace>,
-    jibun_place_ids: HashMap<JibunPlace, u32>,
+    pub(crate) jibun_place_ids: HashMap<JibunPlace, u32>,
     pub(crate) extra_mgmt: Vec<u128>,
     pub(crate) extras: Vec<ExtraRec>,
     /// 건축물대장 건물명이 비어 있지 않고 시군구 건물명과 다른 부가정보의 (행 번호, 건축물대장 건물명).
     /// 전국 2.5만 건(부가정보의 0.4%)뿐이라 행마다 두지 않는다. 행 번호 순이다.
     pub(crate) registry_names: Vec<(u32, Sym)>,
     /// 처음 찾을 때 만든다. 데이터를 더하면 지운다.
-    index: OnceLock<Index>,
+    pub(crate) index: OnceLock<Index>,
 }
 
 /// 도로명주소 한 건. 주소DB 안의 값을 가리키기만 하므로 복사해도 싸다.
