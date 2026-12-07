@@ -14,8 +14,7 @@ use kaddr_eval::realset::{Quota, build_cases, read_license_rows};
 use kaddr_eval::report::{read_cases_with_lines, write_cases};
 use kaddr_eval::variants::Kind;
 use kaddr_eval::{
-    LabelAgreement, WRONG_HEADER, evaluate, evaluate_rows, generate, label_agreement,
-    write_wrong_confirmed,
+    LabelAgreement, WRONG_HEADER, evaluate_full, generate, label_agreement, write_wrong_confirmed,
 };
 
 #[derive(Parser)]
@@ -101,6 +100,9 @@ enum Command {
         /// 테스트 한 건마다 결과를 TSV로 기록할 파일 (입력 문자열은 기록하지 않음)
         #[arg(long)]
         rows: Option<PathBuf>,
+        /// 확정 오답을 기계적으로 분류해 유형별 집계 숫자만 출력합니다 (행 내용·주소는 출력하지 않음)
+        #[arg(long)]
+        classify_wrong: bool,
     },
     /// 테스트셋으로 신뢰도 보정 표를 생성하거나 교차 검증합니다.
     Calibrate {
@@ -202,7 +204,8 @@ fn main() -> Result<()> {
             set,
             examples,
             rows,
-        } => run_cmd(db, set, examples, rows),
+            classify_wrong,
+        } => run_cmd(db, set, examples, rows, classify_wrong),
         Command::Calibrate {
             db,
             sets,
@@ -332,7 +335,13 @@ fn build_real_cmd(
     Ok(())
 }
 
-fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize, rows: Option<PathBuf>) -> Result<()> {
+fn run_cmd(
+    dir: PathBuf,
+    set: PathBuf,
+    examples: usize,
+    rows: Option<PathBuf>,
+    classify_wrong: bool,
+) -> Result<()> {
     let file = File::open(&set)
         .with_context(|| format!("테스트셋을 열지 못했습니다: {}", set.display()))?;
     let numbered = read_cases_with_lines(BufReader::new(file))?;
@@ -344,7 +353,7 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize, rows: Option<PathBuf>) -
     let index_secs = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
-    let report = match rows {
+    let (report, wrong_tally) = match rows {
         Some(path) => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
@@ -353,14 +362,11 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize, rows: Option<PathBuf>) -
             let file = File::create(&path)
                 .with_context(|| format!("결과 파일을 만들지 못했습니다: {}", path.display()))?;
             let mut writer = BufWriter::new(file);
-            let report = evaluate_rows(&db, &numbered, examples, &mut writer)?;
+            let out = evaluate_full(&db, &numbered, examples, Some(&mut writer), classify_wrong)?;
             writer.flush()?;
-            report
+            out
         }
-        None => {
-            let cases: Vec<_> = numbered.iter().map(|(_, c)| c.clone()).collect();
-            evaluate(&db, &cases, examples)
-        }
+        None => evaluate_full(&db, &numbered, examples, None, classify_wrong)?,
     };
     let search_secs = started.elapsed().as_secs_f64();
 
@@ -377,6 +383,12 @@ fn run_cmd(dir: PathBuf, set: PathBuf, examples: usize, rows: Option<PathBuf>) -
     print!("{}", report.table());
     println!();
     println!("{}", report.wrong_confirmed_line());
+    if let Some(tally) = wrong_tally {
+        println!();
+        println!("확정 오답 자동 분류 (집계 전용)");
+        println!();
+        print!("{}", tally.format_markdown());
+    }
     println!();
     println!("처리 코드 (정답이 있는 테스트)");
     println!();

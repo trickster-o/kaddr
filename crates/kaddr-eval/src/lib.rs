@@ -7,6 +7,7 @@
 
 pub mod adversarial;
 pub mod calibrate;
+pub mod classify;
 pub mod realset;
 pub mod report;
 pub mod rng;
@@ -17,6 +18,7 @@ use std::io::Write;
 use anyhow::Result;
 use kaddr_core::{AddressDb, AddressEntry};
 
+use crate::classify::WrongClassTally;
 use crate::report::{Case, NO_ANSWER, Report, write_row, write_rows_header};
 use crate::rng::Rng;
 
@@ -89,14 +91,45 @@ pub fn evaluate_rows(
     keep_misses: usize,
     out: &mut impl Write,
 ) -> Result<Report> {
-    write_rows_header(out)?;
+    let (report, _) = evaluate_full(db, cases, keep_misses, Some(out), false)?;
+    Ok(report)
+}
+
+/// 테스트셋을 검색해 정확도를 집계하고, 선택적으로 행 단위 TSV와 확정 오답 자동 분류를 함께 만든다.
+pub fn evaluate_full(
+    db: &AddressDb,
+    cases: &[(usize, Case)],
+    keep_misses: usize,
+    mut rows_out: Option<&mut dyn Write>,
+    classify_wrong: bool,
+) -> Result<(Report, Option<WrongClassTally>)> {
+    if let Some(mut out) = rows_out.as_deref_mut() {
+        write_rows_header(&mut out)?;
+    }
     let mut report = Report::new(keep_misses);
+    let mut tally = classify_wrong.then(WrongClassTally::default);
     for (line, case) in cases {
         let result = db.search(&case.input);
         report.add(case, &result);
-        write_row(out, *line, case, &result)?;
+        if let Some(t) = tally.as_mut() {
+            let expected_entry = (case.expected != NO_ANSWER
+                && result.status == kaddr_core::Status::Confirmed
+                && result.best().is_some_and(|e| e.mgmt_no() != case.expected))
+            .then(|| db.get(&case.expected))
+            .flatten();
+            t.add(
+                &case.kind,
+                &case.expected,
+                &case.input,
+                &result,
+                expected_entry.as_ref(),
+            );
+        }
+        if let Some(mut out) = rows_out.as_deref_mut() {
+            write_row(&mut out, *line, case, &result)?;
+        }
     }
-    Ok(report)
+    Ok((report, tally))
 }
 
 /// 오답 사례집 TSV의 머리줄.
@@ -222,7 +255,7 @@ pub fn label_agreement(entry: &AddressEntry<'_>, input: &str) -> LabelAgreement 
 }
 
 /// 숫자열의 앞 0을 떼고, 뒤에 숫자가 이어지지 않는 `-0`을 지운다.
-fn normalize_numbers(text: &str) -> String {
+pub(crate) fn normalize_numbers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
