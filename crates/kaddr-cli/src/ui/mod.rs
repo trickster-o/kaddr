@@ -310,7 +310,7 @@ fn display_url(addr: SocketAddr) -> String {
     }
 }
 
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 
@@ -395,13 +395,15 @@ fn dispatch(req: &Request, state: &Arc<AppState>) -> Response {
         ("POST", "/api/db/apply") => api_db_apply(state),
         ("POST", "/api/db/cancel") => api_db_cancel(state),
         ("POST", "/api/db/rollback") => api_db_rollback(state),
+        ("GET", "/api/db/candidates") => api_db_candidates(),
         (
             _,
             "/api/info" | "/api/search" | "/api/autocomplete" | "/api/suggest" | "/api/decode"
             | "/api/batch" | "/api/export/xlsx" | "/api/sample/xlsx" | "/api/dict"
             | "/api/dict/delete" | "/api/dict/export" | "/api/db/status" | "/api/db/preview"
-            | "/api/db/apply" | "/api/db/cancel" | "/api/db/rollback" | "/api/audit" | "/"
-            | "/index.html" | "/assets/app.css" | "/assets/app.js" | "/assets/logic.js",
+            | "/api/db/apply" | "/api/db/cancel" | "/api/db/rollback" | "/api/db/candidates"
+            | "/api/audit" | "/" | "/index.html" | "/assets/app.css" | "/assets/app.js"
+            | "/assets/logic.js",
         ) => Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다"),
         _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
     }

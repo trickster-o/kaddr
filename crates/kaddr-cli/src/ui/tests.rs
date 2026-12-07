@@ -1981,3 +1981,50 @@ fn logic_script_exposes_what_the_page_uses() {
     assert!(LOGIC_JS.contains("root.KaddrLogic = api"));
     assert!(APP_JS.contains("window.KaddrLogic"));
 }
+
+#[test]
+fn empty_db_with_cache_path_opens_first_run_setup() {
+    let get = |path: &str| Request {
+        method: "GET".into(),
+        path: path.into(),
+        query: String::new(),
+        body: Vec::new(),
+    };
+    // 주소DB가 있는 평소 화면
+    let normal = String::from_utf8(dispatch(&get("/api/info"), &sample_state()).body).unwrap();
+    assert!(normal.contains("\"app\":\"kaddr\""), "{normal}");
+    assert!(normal.contains("\"needs_setup\":false"), "{normal}");
+
+    // 인자 없이 실행했는데 아직 주소DB가 없는 첫 설정 화면
+    let db = AddressDb::new();
+    db.build_index();
+    let stats = db.stats();
+    let state = Arc::new(AppState {
+        live: RwLock::new(LiveDb {
+            db: Arc::new(db),
+            stats,
+            load_ms: 0,
+            is_sample: true,
+        }),
+        dict: RwLock::new(UserDict::in_memory()),
+        source_label: "kaddr.idx".to_owned(),
+        cache_path: Some(std::env::temp_dir().join("kaddr-first-run-never-written.idx")),
+        from_cache: false,
+        allowed_host: "127.0.0.1".to_owned(),
+        updater: Mutex::new(UpdateManager::default()),
+        heavy_in_use: Mutex::new(0),
+        audit: None,
+    });
+    let info = String::from_utf8(dispatch(&get("/api/info"), &state).body).unwrap();
+    assert!(info.contains("\"needs_setup\":true"), "{info}");
+    assert!(info.contains("\"can_update\":true"), "{info}");
+    assert!(info.contains("\"from_cache\":false"), "{info}");
+
+    let found = dispatch(&get("/api/db/candidates"), &state);
+    assert_eq!(found.status, 200);
+    let body = String::from_utf8(found.body).unwrap();
+    assert!(
+        body.starts_with("{\"dirs\":[") && body.contains("\"zips\":["),
+        "{body}"
+    );
+}

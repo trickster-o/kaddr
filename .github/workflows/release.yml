@@ -54,7 +54,7 @@ jobs:
           NAME="kaddr-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/kaddr" "dist/${NAME}/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/getting-started.md "dist/${NAME}/"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           rm -rf "dist/${NAME}"
       - name: Package archive (Windows)
@@ -66,7 +66,7 @@ jobs:
           $dir = "dist/$name"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/kaddr.exe" $dir
-          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE $dir
+          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE, docs/getting-started.md $dir
           Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse -Force $dir
       - uses: actions/setup-python@v5

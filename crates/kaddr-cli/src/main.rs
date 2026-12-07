@@ -26,8 +26,10 @@ mod update;
     about = "인터넷 없이 동작하는 한국 도로명주소 엔진"
 )]
 struct Cli {
+    /// 생략하면(실행 파일을 더블클릭한 경우 등) 저장해 둔 주소DB로 웹 GUI를 열고,
+    /// 아직 없으면 브라우저에서 첫 설정 화면을 엽니다.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -185,7 +187,10 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let Some(command) = Cli::parse().command else {
+        start_app();
+    };
+    match command {
         Command::Stats { db } => stats(db),
         Command::Check { db } => check(db),
         Command::Build { db, out, force } => build_cache(db, out, force),
@@ -261,9 +266,42 @@ fn run_ui(
         db.build_index();
         eprintln!("색인: {:.2}초", idx_started.elapsed().as_secs_f64());
     }
-    let resolved_dict = dict_path.unwrap_or_else(|| default_dict_path(&db_path));
+    let cache_path = from_cache.then(|| db_path.clone());
+    launch_ui(
+        db,
+        &db_path,
+        cache_path,
+        UiLaunch {
+            host,
+            port,
+            open_browser,
+            dict_path,
+            audit_path,
+            started,
+        },
+    )
+}
+
+/// 웹 GUI 실행 옵션 중 주소DB와 상관없는 것.
+struct UiLaunch {
+    host: String,
+    port: u16,
+    open_browser: bool,
+    dict_path: Option<PathBuf>,
+    audit_path: Option<Option<PathBuf>>,
+    started: Instant,
+}
+
+/// 불러온 주소DB(첫 설정 화면이면 빈 DB)로 사전·작업 기록을 준비하고 웹 GUI 서버를 띄운다.
+fn launch_ui(
+    db: AddressDb,
+    db_path: &Path,
+    cache_path: Option<PathBuf>,
+    opts: UiLaunch,
+) -> Result<()> {
+    let resolved_dict = opts.dict_path.unwrap_or_else(|| default_dict_path(db_path));
     // 감사 기록은 따로 정하지 않으면 사용자 데이터 폴더(없으면 사전 파일 옆)에 둔다.
-    let audit_log = audit_path.map(|explicit| {
+    let audit_log = opts.audit_path.map(|explicit| {
         let path = explicit.unwrap_or_else(|| {
             dict::app_data_dir()
                 .or_else(|| resolved_dict.parent().map(Path::to_path_buf))
@@ -273,30 +311,171 @@ fn run_ui(
         audit::AuditLog::new(path)
     });
     let user_dict = dict::UserDict::load(resolved_dict)?;
-    if let Some(warning) = dict::inactive_warning(&db, &user_dict) {
-        eprintln!("{warning}");
+    let has_data = db.stats().road_addresses > 0;
+    if has_data {
+        if let Some(warning) = dict::inactive_warning(&db, &user_dict) {
+            eprintln!("{warning}");
+        }
     }
-    let load_ms = started.elapsed().as_millis() as u64;
+    let load_ms = opts.started.elapsed().as_millis() as u64;
     let source_label = db_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| db_path.display().to_string());
+    let from_cache = has_data && cache_path.is_some();
     ui::serve(
         db,
         user_dict,
         ui::UiConfig {
-            host,
-            port,
-            open_browser,
+            host: opts.host,
+            port: opts.port,
+            open_browser: opts.open_browser,
             source_label,
-            cache_path: from_cache.then_some(db_path),
+            cache_path,
             from_cache,
             load_ms,
             audit_log,
         },
     )
 }
+
+/// `kaddr ui`의 기본 포트.
+const DEFAULT_UI_PORT: u16 = 7878;
+
+/// 인자 없이 실행했을 때(실행 파일을 더블클릭한 경우 등)의 진입점.
+///
+/// 저장해 둔 주소DB 캐시가 있으면 바로 웹 GUI를 열고, 없으면 빈 DB로 서버를 띄워 브라우저에서
+/// 주소DB 폴더를 고르는 첫 설정 화면을 보여 준다. 실패하면 창이 바로 닫히지 않도록 Enter를 기다린다.
+fn start_app() -> ! {
+    match start_app_inner() {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            eprintln!("오류: {err:#}");
+            if io::stdin().is_terminal() {
+                eprintln!("Enter 키를 누르면 창을 닫습니다.");
+                let mut line = String::new();
+                let _ = io::stdin().read_line(&mut line);
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+fn start_app_inner() -> Result<()> {
+    let started = Instant::now();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cache = app_cache_path(exe_dir.as_deref(), dict::app_data_dir().as_deref())
+        .context("주소DB 캐시를 둘 사용자 데이터 폴더를 찾지 못했습니다. `kaddr ui <캐시 파일>`로 직접 실행해 주세요")?;
+
+    let mut port = DEFAULT_UI_PORT;
+    match probe_port(port) {
+        PortState::Free => {}
+        PortState::Kaddr => {
+            let url = format!("http://127.0.0.1:{port}");
+            eprintln!("kaddr가 이미 실행 중입니다. 브라우저에서 엽니다: {url}");
+            if std::env::var_os("KADDR_NO_OPEN").is_none() {
+                ui::open_in_browser(&url);
+            }
+            return Ok(());
+        }
+        PortState::Other => port = 0,
+    }
+
+    eprintln!("kaddr {} 시작", env!("CARGO_PKG_VERSION"));
+    eprintln!("이 창을 닫으면 kaddr가 종료됩니다.");
+    let opts = UiLaunch {
+        host: "127.0.0.1".to_owned(),
+        port,
+        // 자동 시험처럼 브라우저를 띄우지 않을 때는 KADDR_NO_OPEN=1을 준다.
+        open_browser: std::env::var_os("KADDR_NO_OPEN").is_none(),
+        dict_path: None,
+        audit_path: Some(None),
+        started,
+    };
+    if cache.is_file() {
+        let db = AddressDb::load_cache(&cache)
+            .with_context(|| format!("캐시 파일을 읽지 못했습니다: {}", cache.display()))?;
+        eprintln!("주소DB: {}", cache.display());
+        return launch_ui(db, &cache, Some(cache.clone()), opts);
+    }
+    if let Some(parent) = cache.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    }
+    eprintln!(
+        "아직 준비된 주소DB가 없습니다. 브라우저 화면에서 주소DB 폴더를 골라 주세요 (저장 위치: {})",
+        cache.display()
+    );
+    let db = AddressDb::new();
+    db.build_index();
+    launch_ui(db, &cache, Some(cache.clone()), opts)
+}
+
+/// 캐시 파일 이름. 실행 파일 옆이나 사용자 데이터 폴더에 둔다.
+const APP_CACHE_FILE: &str = "kaddr.idx";
+
+/// 인자 없이 실행할 때 쓸 캐시 경로.
+///
+/// 실행 파일 옆에 [`APP_CACHE_FILE`]이 있으면 그것을 쓰고(이동식 사용), 아니면 사용자 데이터 폴더의 것을 쓴다.
+fn app_cache_path(exe_dir: Option<&Path>, data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let beside = dir.join(APP_CACHE_FILE);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    data_dir.map(|d| d.join(APP_CACHE_FILE))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PortState {
+    /// 비어 있음
+    Free,
+    /// 다른 kaddr가 이미 쓰는 중
+    Kaddr,
+    /// 다른 프로그램이 쓰는 중
+    Other,
+}
+
+/// 로컬 포트를 누가 쓰고 있는지 확인한다. 이미 kaddr가 떠 있으면 새로 띄우지 않고 그 화면을 연다.
+fn probe_port(port: u16) -> PortState {
+    if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        return PortState::Free;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = std::time::Duration::from_secs(2);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return PortState::Other;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request =
+        format!("GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return PortState::Other;
+    }
+    let mut body = Vec::new();
+    let _ = stream.take(256 * 1024).read_to_end(&mut body);
+    if is_kaddr_info_response(&body) {
+        PortState::Kaddr
+    } else {
+        PortState::Other
+    }
+}
+
+/// `/api/info` 응답이 kaddr 서버의 것인지.
+fn is_kaddr_info_response(body: &[u8]) -> bool {
+    body.starts_with(b"HTTP/1.1 200")
+        && body
+            .windows(APP_MARKER.len())
+            .any(|w| w == APP_MARKER.as_bytes())
+}
+
+/// `/api/info` 응답에 들어 있는 kaddr 표식.
+const APP_MARKER: &str = "\"app\":\"kaddr\"";
 
 /// `--dict`를 주지 않았을 때의 사전 경로(사용자 데이터 폴더). 안내문이 있으면 표준 오류로 알린다.
 fn default_dict_path(db_path: &Path) -> PathBuf {
@@ -1922,5 +2101,42 @@ mod tests {
         let row: Vec<&str> = tsv.lines().nth(1).unwrap().split('\t').collect();
         assert_eq!(row[2], "road", "{row:?}");
         assert!(row[3].contains("가나다로 15-3"), "{row:?}");
+    }
+
+    #[test]
+    fn app_cache_prefers_file_beside_executable() {
+        let exe = scratch_dir("app-cache-exe");
+        let data = scratch_dir("app-cache-data");
+        // 실행 파일 옆에 캐시가 없으면 사용자 데이터 폴더를 쓴다.
+        assert_eq!(
+            super::app_cache_path(Some(&exe), Some(&data)),
+            Some(data.join(super::APP_CACHE_FILE))
+        );
+        // 실행 파일 옆에 있으면(이동식 사용) 그것을 쓴다.
+        std::fs::write(exe.join(super::APP_CACHE_FILE), b"").unwrap();
+        assert_eq!(
+            super::app_cache_path(Some(&exe), Some(&data)),
+            Some(exe.join(super::APP_CACHE_FILE))
+        );
+        assert_eq!(super::app_cache_path(None, None), None);
+        let _ = std::fs::remove_dir_all(&exe);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn recognizes_running_kaddr_by_info_response() {
+        let ok = b"HTTP/1.1 200 OK
+Content-Type: application/json
+
+{\"app\":\"kaddr\",\"version\":\"1.0.0\"}";
+        assert!(super::is_kaddr_info_response(ok));
+        let other = b"HTTP/1.1 200 OK
+
+{\"version\":\"1.0.0\"}";
+        assert!(!super::is_kaddr_info_response(other));
+        let error = b"HTTP/1.1 404 Not Found
+
+{\"app\":\"kaddr\"}";
+        assert!(!super::is_kaddr_info_response(error));
     }
 }

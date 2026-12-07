@@ -83,6 +83,22 @@
   }
 
   /**
+   * 모호한 행에서 후보 전부가 같은 값을 가지는 지번주소·우편번호.
+   * 한 지번에 건물이 여럿이라 도로명주소는 정하지 못해도, 후보가 모두 같은 지번·우편번호를 쓰면 그 값은 확실하다.
+   * 후보가 잘려(total보다 적게) 왔으면 나머지를 알 수 없으므로 채우지 않는다.
+   */
+  function sharedCandidateFields(row) {
+    const cands = (row && row.candidates) || [];
+    const none = { jibun: "", postal: "" };
+    if (cands.length < 2 || cands.length !== Number(row.total)) return none;
+    const same = (key) => {
+      const first = cands[0][key] || "";
+      return first && cands.every((c) => (c[key] || "") === first) ? first : "";
+    };
+    return { jibun: same("jibun_address"), postal: same("postal_code") };
+  }
+
+  /**
    * 화면·내보내기에 쓰는 행의 최종 결과.
    * override: 수동 확정한 후보 번호, 채택한 추천 객체, 또는 undefined
    * threshold: 자동 승인 신뢰도 임계값
@@ -162,7 +178,7 @@
       };
     }
     if (row.status_key === "ambiguous") {
-      return Object.assign(emptyFields(row), {
+      return Object.assign(emptyFields(row), sharedCandidateFields(row), {
         category: "review",
         badgeClass: "ambiguous",
         badgeText: `모호 (${row.total})`,
@@ -260,6 +276,7 @@
     approvalLabel,
     rowCandidates,
     effectiveRow,
+    sharedCandidateFields,
     groupDuplicates,
     sanitizeCell,
     neutralizeFormula,

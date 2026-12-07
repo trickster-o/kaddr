@@ -166,6 +166,10 @@
     const info = await res.json();
     state.info = info;
     $("appVersion").textContent = `v${info.version}`;
+    if (info.needs_setup) {
+      enterSetupMode(info);
+      return;
+    }
     $("dbStatusText").textContent = `오프라인 DB · ${fmtMan(info.stats.road_addresses)}`;
     $("dbBaseDateBadge").textContent = `기준일 ${info.base_date_label || "알 수 없음"}`;
     $("kpiAddresses").textContent = fmtNum(info.stats.road_addresses);
@@ -1301,6 +1305,8 @@ curl "${origin}/api/db/status"`;
       }
       state.batchMeta = data;
       state.batchRows = data.rows || [];
+      $("batchRestoreBox").style.display = "none";
+      $("batchNavBadge").style.display = "none";
       state.overrides.clear();
       state.dictChanges.clear();
       state.reviewDirty = false;
@@ -1319,6 +1325,7 @@ curl "${origin}/api/db/status"`;
   }
 
   function refreshBatchUi() {
+    scheduleBatchSave();
     recomputeDuplicateGroups();
     const c = batchCounts();
     const badge = $("reviewNavBadge");
@@ -1482,6 +1489,9 @@ curl "${origin}/api/db/status"`;
             <td>${escapeHtml(row.input)}</td>
             <td style="color:var(--text-secondary);">
               ${escapeHtml(eff.road || row.reason || "—")}
+              ${!eff.road && (eff.jibun || eff.postal)
+                ? `<div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">후보 공통: ${escapeHtml([eff.jibun ? `지번 ${eff.jibun}` : "", eff.postal ? `우편번호 ${eff.postal}` : ""].filter(Boolean).join(" · "))}</div>`
+                : ""}
               ${eff.english ? `<div class="mono-num" style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">${escapeHtml(eff.english)}</div>` : ""}
             </td>
             <td><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span>${bldgBadge}${delivBadge}</td>
@@ -1722,6 +1732,8 @@ curl "${origin}/api/db/status"`;
 
   window.addEventListener("beforeunload", (e) => {
     if (!state.reviewDirty) return;
+    // 자동 저장이 끝났으면 다시 열어 이어서 할 수 있으므로 막지 않는다.
+    if (batchSaveState === "saved") return;
     e.preventDefault();
     e.returnValue = "";
   });
@@ -2324,8 +2336,327 @@ curl "${origin}/api/db/status"`;
     }
   });
 
-  loadInfo().then(() => pollDbStatusOnce()).catch(() => {
-    $("dbStatusText").textContent = "서버 연결 실패";
-    showToast("로컬 서버와 통신하지 못했습니다");
+  // 일괄 작업 자동 저장: 이 PC 브라우저(IndexedDB)에만 보관하고 7일이 지나면 지운다.
+  const BATCH_STORE_DB = "kaddr";
+  const BATCH_STORE = "batch";
+  const BATCH_KEY = "current";
+  const BATCH_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+  let batchSaveTimer = null;
+  let batchSaveState = "none"; // none | pending | saved | failed
+
+  function openBatchStore() {
+    return new Promise((resolve, reject) => {
+      if (!window.indexedDB) {
+        reject(new Error("IndexedDB 없음"));
+        return;
+      }
+      const req = indexedDB.open(BATCH_STORE_DB, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(BATCH_STORE);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function batchStoreOp(mode, fn) {
+    const db = await openBatchStore();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(BATCH_STORE, mode);
+        const req = fn(tx.objectStore(BATCH_STORE));
+        tx.oncomplete = () => resolve(req ? req.result : undefined);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  function snapshotBatch() {
+    const meta = Object.assign({}, state.batchMeta || {});
+    delete meta.rows;
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      baseDate: state.info?.base_date || null,
+      name: state.uploadedName || "",
+      meta,
+      rows: state.batchRows,
+      overrides: [...state.overrides.entries()],
+      dictChanges: [...state.dictChanges.entries()],
+      threshold: state.threshold,
+      keepOrigCols: state.keepOrigCols,
+      exportCols: [...state.exportCols],
+      reviewDirty: Boolean(state.reviewDirty),
+    };
+  }
+
+  function scheduleBatchSave() {
+    if (state.batchRows.length === 0) return;
+    batchSaveState = "pending";
+    clearTimeout(batchSaveTimer);
+    batchSaveTimer = setTimeout(saveBatchNow, 600);
+  }
+
+  async function saveBatchNow() {
+    clearTimeout(batchSaveTimer);
+    if (state.batchRows.length === 0) return;
+    try {
+      await batchStoreOp("readwrite", (s) => s.put(snapshotBatch(), BATCH_KEY));
+      batchSaveState = "saved";
+    } catch {
+      batchSaveState = "failed";
+    }
+    renderBatchSaveNote();
+  }
+
+  async function loadSavedBatch() {
+    try {
+      return await batchStoreOp("readonly", (s) => s.get(BATCH_KEY));
+    } catch {
+      return null;
+    }
+  }
+
+  async function clearSavedBatch() {
+    try {
+      await batchStoreOp("readwrite", (s) => s.delete(BATCH_KEY));
+    } catch {
+      /* 저장소를 쓸 수 없으면 지울 것도 없다 */
+    }
+  }
+
+  function renderBatchSaveNote() {
+    const note = $("batchSaveNote");
+    if (batchSaveState === "saved") {
+      note.innerHTML =
+        `<span>작업 내용을 이 PC 브라우저에만 자동 저장했습니다. 창을 닫아도 7일 동안 이어서 할 수 있습니다.</span>` +
+        `<button type="button" class="btn sm" id="batchForgetBtn">저장본 지우기</button>`;
+      note.className = "batch-save-note";
+      note.style.display = "";
+      $("batchForgetBtn").addEventListener("click", async () => {
+        await clearSavedBatch();
+        batchSaveState = "none";
+        note.style.display = "none";
+        showToast("저장해 둔 작업을 지웠습니다. 다시 고치면 새로 저장됩니다");
+      });
+    } else if (batchSaveState === "failed") {
+      note.textContent = "자동 저장에 실패했습니다. 창을 닫기 전에 결과를 내보내 주세요.";
+      note.className = "batch-save-note warn";
+      note.style.display = "";
+    } else {
+      note.style.display = "none";
+    }
+  }
+
+  async function offerBatchRestore() {
+    const saved = await loadSavedBatch();
+    if (!saved || saved.version !== 1 || !Array.isArray(saved.rows) || saved.rows.length === 0) return;
+    if (Date.now() - Number(saved.savedAt || 0) > BATCH_KEEP_MS) {
+      await clearSavedBatch();
+      return;
+    }
+    if (state.batchRows.length > 0) return;
+    const box = $("batchRestoreBox");
+    const when = new Date(saved.savedAt).toLocaleString("ko-KR");
+    const manual = (saved.overrides || []).length;
+    const dbChanged = saved.baseDate && state.info?.base_date && saved.baseDate !== state.info.base_date;
+    box.innerHTML =
+      `<div>지난 일괄 작업이 이 PC에 남아 있습니다: <strong>${escapeHtml(saved.name || "붙여 넣은 주소")}</strong> · ` +
+      `${fmtNum(saved.rows.length)}행 · 직접 고른 행 ${fmtNum(manual)}개 · ${escapeHtml(when)} 저장` +
+      `${dbChanged ? " · 그 뒤 주소DB가 바뀌었으니 결과를 다시 확인해 주세요" : ""}</div>` +
+      `<div class="restore-actions">` +
+      `<button type="button" class="btn sm primary" id="batchRestoreBtn">이어서 하기</button>` +
+      `<button type="button" class="btn sm" id="batchDiscardBtn">지우기</button></div>`;
+    box.style.display = "";
+    $("batchNavBadge").style.display = "inline-flex";
+    $("batchRestoreBtn").addEventListener("click", () => {
+      box.style.display = "none";
+      $("batchNavBadge").style.display = "none";
+      restoreBatch(saved);
+    });
+    $("batchDiscardBtn").addEventListener("click", async () => {
+      await clearSavedBatch();
+      box.style.display = "none";
+      $("batchNavBadge").style.display = "none";
+      showToast("저장해 둔 지난 작업을 지웠습니다");
+    });
+    showToast("지난 일괄 작업을 이어서 할 수 있습니다 (일괄 정제 탭)");
+  }
+
+  function restoreBatch(saved) {
+    state.batchMeta = Object.assign({}, saved.meta || {});
+    state.batchRows = saved.rows;
+    state.overrides = new Map(saved.overrides || []);
+    state.dictChanges = new Map(saved.dictChanges || []);
+    state.uploadedName = saved.name || null;
+    state.uploadedBytes = null;
+    if (typeof saved.threshold === "number") {
+      state.threshold = saved.threshold;
+      $("thresholdPills").querySelectorAll("[data-th]").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.th) === state.threshold);
+      });
+    }
+    state.keepOrigCols = saved.keepOrigCols !== false;
+    $("keepOrigCols").checked = state.keepOrigCols;
+    if (Array.isArray(saved.exportCols) && saved.exportCols.length > 0) {
+      state.exportCols = new Set(saved.exportCols);
+      renderExportColChips();
+    }
+    state.reviewDirty = Boolean(saved.reviewDirty);
+    state.page = 0;
+    state.reviewRowIndex = null;
+    if (saved.name) $("dropzoneTitle").textContent = `${saved.name} (이어서 하는 작업)`;
+    refreshBatchUi();
+    switchTab("batch");
+    showToast(`${fmtNum(saved.rows.length)}행 작업을 이어서 엽니다`);
+  }
+
+  // First run: 주소DB 준비 (인자 없이 실행했는데 아직 주소DB가 없을 때)
+  let setupPollTimer = null;
+
+  function enterSetupMode(info) {
+    document.body.classList.add("needs-setup");
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.toggle("active", v.id === "view-setup");
+    });
+    document.querySelectorAll(".nav-btn").forEach((btn) => btn.classList.remove("active"));
+    $("dbStatusText").textContent = "주소DB 준비 전";
+    $("dbBaseDateBadge").textContent = "처음 설정 필요";
+    if (info.cache_path) $("setupCachePath").textContent = info.cache_path;
+    loadSetupCandidates();
+    pollSetupStatus();
+  }
+
+  async function loadSetupCandidates() {
+    const box = $("setupFound");
+    box.innerHTML = "";
+    let data;
+    try {
+      const res = await fetch("/api/db/candidates");
+      if (!res.ok) return;
+      data = await res.json();
+    } catch {
+      return;
+    }
+    const dirs = data.dirs || [];
+    const zips = data.zips || [];
+    if (dirs.length > 0) {
+      box.innerHTML =
+        `<div class="setup-found-title">이 PC에서 찾은 주소DB 폴더 (눌러서 고르기)</div>` +
+        dirs.map((d, i) => `<button type="button" class="btn sm" data-setup-dir="${i}">${escapeHtml(d)}</button>`).join("");
+      box.querySelectorAll("[data-setup-dir]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("setupDirInput").value = dirs[Number(btn.dataset.setupDir)];
+          $("setupDirInput").focus();
+        });
+      });
+      if (dirs.length === 1 && !$("setupDirInput").value) $("setupDirInput").value = dirs[0];
+    } else if (zips.length > 0) {
+      box.innerHTML =
+        `<div class="update-banner warn">아직 압축을 풀지 않은 주소DB 파일이 있습니다: ${escapeHtml(zips[0])}<br>` +
+        `압축을 푼 뒤 이 화면을 새로 고치면 폴더가 자동으로 나타납니다.</div>`;
+    }
+  }
+
+  function showSetupError(msg) {
+    $("setupErrorBox").textContent = msg;
+    $("setupErrorBox").style.display = msg ? "" : "none";
+    if (msg && msg.includes("자료건수")) $("setupForceLabel").style.display = "";
+  }
+
+  async function pollSetupStatus() {
+    clearTimeout(setupPollTimer);
+    let st;
+    try {
+      const res = await fetch("/api/db/status");
+      if (!res.ok) return;
+      st = await res.json();
+    } catch {
+      return;
+    }
+    const prog = $("setupProgressBox");
+    const btn = $("setupStartBtn");
+    if (st.phase === "running") {
+      prog.style.display = "";
+      $("setupProgressStep").textContent = st.step || "준비 중…";
+      $("setupProgressPct").textContent = `${st.percent || 0}%`;
+      $("setupProgressBar").style.width = `${Math.min(100, Math.max(2, st.percent || 0))}%`;
+      btn.disabled = true;
+      showSetupError("");
+      setupPollTimer = setTimeout(pollSetupStatus, 500);
+      return;
+    }
+    if (st.phase === "ready") {
+      prog.style.display = "";
+      $("setupProgressStep").textContent = "검증 완료 — 저장하는 중";
+      $("setupProgressPct").textContent = "99%";
+      $("setupProgressBar").style.width = "99%";
+      btn.disabled = true;
+      await applySetupDb();
+      return;
+    }
+    prog.style.display = "none";
+    btn.disabled = false;
+    showSetupError(st.phase === "error" ? st.error || "주소DB를 준비하지 못했습니다" : "");
+  }
+
+  async function applySetupDb() {
+    try {
+      const res = await fetch("/api/db/apply", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showSetupError(data.error || "주소DB를 저장하지 못했습니다");
+        $("setupStartBtn").disabled = false;
+        return;
+      }
+    } catch {
+      showSetupError("서버와 통신하지 못했습니다");
+      $("setupStartBtn").disabled = false;
+      return;
+    }
+    document.body.classList.remove("needs-setup");
+    await loadInfo(true);
+    switchTab("single");
+    showToast("주소DB 준비가 끝났습니다. 바로 사용할 수 있습니다");
+  }
+
+  $("setupForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const dir = $("setupDirInput").value.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) {
+      showSetupError("압축을 푼 주소DB 폴더 경로를 입력해 주세요");
+      return;
+    }
+    showSetupError("");
+    $("setupStartBtn").disabled = true;
+    try {
+      const res = await fetch("/api/db/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dir, force: $("setupForceCheck").checked }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showSetupError(data.error || "준비를 시작하지 못했습니다");
+        $("setupStartBtn").disabled = false;
+        return;
+      }
+    } catch {
+      showSetupError("서버와 통신하지 못했습니다");
+      $("setupStartBtn").disabled = false;
+      return;
+    }
+    pollSetupStatus();
   });
+
+  loadInfo()
+    .then(() => {
+      pollDbStatusOnce();
+      if (!state.info?.needs_setup) offerBatchRestore();
+    })
+    .catch(() => {
+      $("dbStatusText").textContent = "서버 연결 실패";
+      showToast("로컬 서버와 통신하지 못했습니다");
+    });
 })();

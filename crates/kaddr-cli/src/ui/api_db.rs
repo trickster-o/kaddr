@@ -94,6 +94,14 @@ pub(super) fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
         let dir_path = PathBuf::from(&dir);
         let ok = run_guarded(std::panic::AssertUnwindSafe(move || {
             let cur_db = state_for_run.current_db();
+            // 첫 설정(빈 DB)이면 비교할 이전 DB가 없다.
+            let has_current = state_for_run
+                .live
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .stats
+                .road_addresses
+                > 0;
             let dict_snap = state_for_run
                 .dict
                 .read()
@@ -103,7 +111,7 @@ pub(super) fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
             let result = update::prepare_update_cancellable(
                 &dir_path,
                 &cache_path,
-                Some(&cur_db),
+                has_current.then_some(&*cur_db),
                 Some(&dict_snap),
                 force,
                 &cancel,
@@ -460,4 +468,29 @@ pub(super) fn write_staged_preview_json(
         None => out.write_all(b"null")?,
     }
     out.write_all(b"}")
+}
+
+/// 첫 설정 화면용: 이 PC의 다운로드·바탕 화면·문서 폴더에서 주소DB 폴더와 풀지 않은 압축 파일을 찾는다.
+pub(super) fn api_db_candidates() -> Response {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let found = update::find_address_db_sources(&update::default_source_roots(exe_dir.as_deref()));
+    let mut out = Vec::with_capacity(512);
+    let write_list = |out: &mut Vec<u8>, list: &[PathBuf]| {
+        let _ = out.write_all(b"[");
+        for (i, p) in list.iter().enumerate() {
+            if i > 0 {
+                let _ = out.write_all(b",");
+            }
+            let _ = write_json_str(out, &p.display().to_string());
+        }
+        let _ = out.write_all(b"]");
+    };
+    let _ = out.write_all(b"{\"dirs\":");
+    write_list(&mut out, &found.dirs);
+    let _ = out.write_all(b",\"zips\":");
+    write_list(&mut out, &found.zips);
+    let _ = out.write_all(b"}");
+    Response::json(200, "OK", out)
 }

@@ -27,8 +27,12 @@ pub(super) fn api_info(state: &AppState) -> Response {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
+    // 첫 설정 화면: 캐시를 둘 위치는 정했지만 아직 주소DB를 넣지 않은 상태
+    let needs_setup = state.cache_path.is_some() && stats.road_addresses == 0;
+    let from_cache = state.from_cache || (state.cache_path.is_some() && !needs_setup);
+
     let mut out = Vec::with_capacity(512);
-    let _ = out.write_all(b"{\"version\":");
+    let _ = out.write_all(b"{\"app\":\"kaddr\",\"version\":");
     let _ = write_json_str(&mut out, env!("CARGO_PKG_VERSION"));
     let _ = out.write_all(b",\"source\":");
     let _ = write_json_str(&mut out, &state.source_label);
@@ -59,11 +63,10 @@ pub(super) fn api_info(state: &AppState) -> Response {
     let _ = write_json_opt_str(&mut out, backup.as_ref().map(|b| b.meta.base_date_label()));
     let _ = write!(
         out,
-        ",\"cache_version\":{},\"can_update\":{},\"has_backup\":{},\"dict_count\":{dict_count},\"from_cache\":{},\"load_ms\":{load_ms},\"is_sample\":{is_sample},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
+        ",\"cache_version\":{},\"can_update\":{},\"has_backup\":{},\"dict_count\":{dict_count},\"from_cache\":{from_cache},\"needs_setup\":{needs_setup},\"load_ms\":{load_ms},\"is_sample\":{is_sample},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
         meta.cache_version,
         state.cache_path.is_some(),
         backup.is_some(),
-        state.from_cache,
         stats.road_codes,
         stats.road_addresses,
         stats.jibuns,

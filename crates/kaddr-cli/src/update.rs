@@ -551,6 +551,111 @@ fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// 주소DB 폴더를 찾아볼 때 내려갈 하위 폴더 깊이 (시작 폴더 = 0).
+const SCAN_MAX_DEPTH: usize = 2;
+/// 주소DB 폴더를 찾을 때 열어 볼 폴더 수 상한.
+const SCAN_MAX_DIRS: usize = 4000;
+/// 돌려줄 후보 수 상한.
+const SCAN_MAX_RESULTS: usize = 20;
+
+/// 이 PC에서 찾은 주소DB 폴더 후보.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FoundSources {
+    /// 압축을 풀어 둔 주소DB 폴더
+    pub dirs: Vec<PathBuf>,
+    /// 아직 풀지 않은 주소DB 압축 파일 (이름에 `주소`가 들어간 `.zip`)
+    pub zips: Vec<PathBuf>,
+}
+
+/// 폴더가 주소DB를 담고 있는지: `[자료건수]` 파일이나 `주소_*.txt` 파일이 있으면 주소DB 폴더로 본다.
+fn looks_like_address_db(names: &[String]) -> bool {
+    names.iter().any(|n| {
+        n.starts_with("[자료건수]")
+            || (n.starts_with("주소_") && n.to_ascii_lowercase().ends_with(".txt"))
+    })
+}
+
+/// 첫 설정 화면에서 보여 줄 주소DB 폴더 후보를 찾는다.
+///
+/// 다운로드·바탕 화면·문서처럼 사용자가 내려받은 파일을 둘 만한 폴더(`roots`)에서
+/// 하위 [`SCAN_MAX_DEPTH`]단계까지만 살펴보며, 파일 내용은 읽지 않고 이름만 본다.
+pub fn find_address_db_sources(roots: &[PathBuf]) -> FoundSources {
+    let mut found = FoundSources::default();
+    let mut visited = 0usize;
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        roots.iter().map(|r| (r.clone(), 0)).collect();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    while let Some((dir, depth)) = queue.pop_front() {
+        if visited >= SCAN_MAX_DIRS || found.dirs.len() >= SCAN_MAX_RESULTS {
+            break;
+        }
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        visited += 1;
+        let mut names = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if !name.starts_with('.') {
+                    subdirs.push(entry.path());
+                }
+            } else if ft.is_file() {
+                if name.to_ascii_lowercase().ends_with(".zip")
+                    && name.contains("주소")
+                    && found.zips.len() < SCAN_MAX_RESULTS
+                {
+                    found.zips.push(entry.path());
+                }
+                names.push(name);
+            }
+        }
+        if looks_like_address_db(&names) {
+            found.dirs.push(dir);
+            continue;
+        }
+        if depth < SCAN_MAX_DEPTH {
+            subdirs.sort();
+            queue.extend(subdirs.into_iter().map(|d| (d, depth + 1)));
+        }
+    }
+    found
+}
+
+/// 이 PC에서 주소DB를 찾아볼 기본 폴더들 (있는 것만).
+pub fn default_source_roots(exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut roots = Vec::new();
+    if let Some(home) = home {
+        for sub in [
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "OneDrive/Desktop",
+            "OneDrive/바탕 화면",
+            "OneDrive/Documents",
+            "OneDrive/문서",
+        ] {
+            roots.push(home.join(sub));
+        }
+    }
+    if let Some(dir) = exe_dir {
+        roots.push(dir.to_path_buf());
+    }
+    roots.retain(|p| p.is_dir());
+    roots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,5 +1134,39 @@ mod tests {
     fn formats_unix_utc_correctly() {
         assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_unix_utc(1_764_547_200), "2025-12-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn finds_extracted_address_db_folders_and_unextracted_zips() {
+        let root = std::env::temp_dir().join(format!(
+            "kaddr-find-sources-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let downloads = root.join("Downloads");
+        // 하위 1단계: [자료건수] 파일이 있는 폴더
+        let a = downloads.join("202611_주소DB_전체분");
+        fs::create_dir_all(&a).unwrap();
+        fs::write(a.join("[자료건수]주소DB(2026년 11월 30일 기준).txt"), "").unwrap();
+        // 하위 2단계: 주소_*.txt만 있는 폴더
+        let b = downloads.join("자료").join("주소DB");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("주소_가상특별시.txt"), "").unwrap();
+        // 3단계 아래는 찾지 않는다.
+        let deep = downloads.join("x").join("y").join("z");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("주소_누리도.txt"), "").unwrap();
+        // 주소DB가 아닌 폴더와 풀지 않은 압축 파일
+        fs::create_dir_all(downloads.join("사진")).unwrap();
+        fs::write(downloads.join("202612_주소DB_전체분.zip"), "").unwrap();
+        fs::write(downloads.join("다른자료.zip"), "").unwrap();
+
+        let found = find_address_db_sources(&[downloads.clone(), root.join("없는 폴더")]);
+        assert_eq!(found.dirs, vec![a.clone(), b.clone()]);
+        assert_eq!(found.zips, vec![downloads.join("202612_주소DB_전체분.zip")]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

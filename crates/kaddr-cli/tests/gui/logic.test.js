@@ -69,6 +69,37 @@ test("모호 행은 주소를 채우지 않고 검토 대기로 남는다", () =
   assert.equal(eff.badgeText, "모호 (2)");
 });
 
+test("모호 행은 후보 전부가 같은 지번·우편번호만 채운다", () => {
+  const base = {
+    status_key: "ambiguous",
+    total: 2,
+    confidence: 0.5,
+    candidates: [
+      { road_address: "가상특별시 가상구 가나다로 10", jibun_address: "가상특별시 가상구 가상동 5", postal_code: "09901", mgmt_no: "a" },
+      { road_address: "가상특별시 가상구 라마바로 3", jibun_address: "가상특별시 가상구 가상동 5", postal_code: "09901", mgmt_no: "b" },
+    ],
+  };
+  const eff = L.effectiveRow(base, undefined, 0.95);
+  assert.equal(eff.category, "review");
+  assert.equal(eff.road, "");
+  assert.equal(eff.mgmt_no, "");
+  assert.equal(eff.jibun, "가상특별시 가상구 가상동 5");
+  assert.equal(eff.postal, "09901");
+
+  // 지번이 다르면 지번은 비우고, 우편번호만 같으면 우편번호만 채운다.
+  const diffLot = structuredClone(base);
+  diffLot.candidates[1].jibun_address = "가상특별시 가상구 가상동 6";
+  const eff2 = L.effectiveRow(diffLot, undefined, 0.95);
+  assert.equal(eff2.jibun, "");
+  assert.equal(eff2.postal, "09901");
+
+  // 후보가 잘려 왔으면(total보다 적으면) 나머지를 모르므로 채우지 않는다.
+  const truncated = Object.assign(structuredClone(base), { total: 12 });
+  const eff3 = L.effectiveRow(truncated, undefined, 0.95);
+  assert.equal(eff3.jibun, "");
+  assert.equal(eff3.postal, "");
+});
+
 test("수동 확정은 고른 후보의 값을 쓴다", () => {
   const row = {
     status_key: "ambiguous",
