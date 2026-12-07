@@ -1,13 +1,14 @@
 //! kaddr 명령줄 도구.
 
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
+use std::io::{self, BufRead, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use kaddr_core::parse::decode;
+use kaddr_core::parse::{TextEncoding, decode_checked};
 use kaddr_core::{
     AddressDb, DbDiff, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
 };
@@ -36,6 +37,27 @@ enum OutputFormat {
     Tsv,
     /// 한 줄에 JSON 객체 하나 (JSON Lines)
     Jsonl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+enum InputEncoding {
+    /// UTF-8(BOM 포함)을 먼저 시도하고, 아니면 CP949로 읽음
+    #[default]
+    Auto,
+    /// UTF-8로 고정
+    Utf8,
+    /// CP949로 고정
+    Cp949,
+}
+
+impl From<InputEncoding> for TextEncoding {
+    fn from(v: InputEncoding) -> Self {
+        match v {
+            InputEncoding::Auto => TextEncoding::Auto,
+            InputEncoding::Utf8 => TextEncoding::Utf8,
+            InputEncoding::Cp949 => TextEncoding::Cp949,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -109,6 +131,12 @@ enum Command {
         /// 내가 고친 주소·사내 약칭을 우선 적용할 로컬 사용자 사전 파일(TSV)
         #[arg(long)]
         dict: Option<PathBuf>,
+        /// 입력 파일 인코딩 지정 (auto, utf8, cp949)
+        #[arg(long, value_enum, default_value_t = InputEncoding::Auto)]
+        encoding: InputEncoding,
+        /// 인코딩 손상 행이 있어도 중단하지 않고 오류 사유를 표시한 채 계속 처리합니다
+        #[arg(long)]
+        allow_lossy: bool,
     },
     /// 도로명과 건물번호로 주소를 찾습니다.
     Lookup {
@@ -168,6 +196,8 @@ fn main() -> Result<()> {
             quiet,
             suggest,
             dict,
+            encoding,
+            allow_lossy,
         } => search(
             db,
             &address.join(" "),
@@ -177,6 +207,8 @@ fn main() -> Result<()> {
             quiet,
             suggest,
             dict,
+            encoding,
+            allow_lossy,
         ),
         Command::Lookup {
             db,
@@ -596,6 +628,8 @@ fn search(
     quiet: bool,
     with_suggest: bool,
     dict_path: Option<PathBuf>,
+    encoding: InputEncoding,
+    allow_lossy: bool,
 ) -> Result<()> {
     let has_address = !address.trim().is_empty();
     if has_address && input.is_some() {
@@ -607,6 +641,38 @@ fn search(
         None => None,
     };
 
+    // 입력을 먼저 열고 디코딩 오류까지 검사한다. 출력은 임시 파일에 쓰고 끝까지 성공했을 때만 교체하므로
+    // 입력을 못 열거나 인코딩 오류가 나면 기존 출력 파일과 입력 파일은 그대로 남는다.
+    let decoded_input: Option<(String, HashSet<usize>)> = match &input {
+        Some(in_path) => {
+            let mut file = File::open(in_path)
+                .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
+            if let Some(out_path) = &output {
+                ensure_distinct_files(in_path, out_path)?;
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .with_context(|| format!("입력 파일을 읽지 못했습니다: {}", in_path.display()))?;
+            let (text, report) = decode_checked(&bytes, encoding.into());
+            if report.has_errors() {
+                let msg = report
+                    .error_message()
+                    .unwrap_or_else(|| "인코딩 오류가 발생했습니다".to_owned());
+                if !allow_lossy {
+                    bail!(
+                        "{msg} (--allow-lossy 옵션으로 손상 행만 표시하고 계속 진행할 수 있습니다)"
+                    );
+                }
+                if !quiet {
+                    eprintln!("경고: {msg}");
+                }
+            }
+            let bad_set: HashSet<usize> = report.bad_lines.into_iter().collect();
+            Some((text, bad_set))
+        }
+        None => None,
+    };
+
     let (db, from_cache) = load(&db_path, quiet)?;
     if let Some(warning) = user_dict
         .as_ref()
@@ -614,19 +680,6 @@ fn search(
     {
         eprintln!("{warning}");
     }
-    // 입력을 먼저 연다. 출력은 임시 파일에 쓰고 끝까지 성공했을 때만 교체하므로
-    // 입력을 못 열거나 중간에 실패해도 기존 출력 파일과 입력 파일은 그대로 남는다.
-    let input_file = match &input {
-        Some(in_path) => {
-            let file = File::open(in_path)
-                .with_context(|| format!("입력 파일을 열지 못했습니다: {}", in_path.display()))?;
-            if let Some(out_path) = &output {
-                ensure_distinct_files(in_path, out_path)?;
-            }
-            Some(file)
-        }
-        None => None,
-    };
     let (mut out, pending): (Box<dyn Write>, Option<PendingOutput>) = match &output {
         Some(path) => {
             let pending = PendingOutput::create(path)?;
@@ -663,14 +716,13 @@ fn search(
         }
     }
 
-    if let Some(file) = input_file {
-        search_lines(
+    if let Some((text, bad_lines)) = decoded_input {
+        search_decoded_text(
             &db,
             user_dict.as_ref(),
-            BufReader::new(file),
+            &text,
+            &bad_lines,
             &mut out,
-            false,
-            false,
             format,
             with_suggest,
         )?;
@@ -684,7 +736,7 @@ fn search(
         if interactive_in && !quiet {
             eprintln!("찾을 주소를 입력하세요. 끝내려면 q를 입력하거나 Ctrl+C를 누르세요.");
         }
-        search_lines(
+        search_lines_with_encoding(
             &db,
             user_dict.as_ref(),
             stdin.lock(),
@@ -693,6 +745,8 @@ fn search(
             prompt,
             format,
             with_suggest,
+            encoding.into(),
+            !interactive_in && !allow_lossy,
         )?;
     }
     finish_output(out, pending)
@@ -768,11 +822,89 @@ fn finish_output(mut out: Box<dyn Write>, pending: Option<PendingOutput>) -> Res
     }
 }
 
+/// 이미 디코딩과 인코딩 검사를 마친 텍스트를 한 줄씩 처리한다 (`--input` 파일용).
+///
+/// `Tsv`·`Jsonl` 출력의 `input` 열에는 앞뒤 공백을 자르지 않은 원본 줄 값을 보존하고,
+/// 검색 질의만 공백을 정리해 실행한다. `bad_lines`에 포함된 행은 인코딩 손상 사유를 담아 `없음`으로 남긴다.
+fn search_decoded_text(
+    db: &AddressDb,
+    user_dict: Option<&dict::UserDict>,
+    text: &str,
+    bad_lines: &HashSet<usize>,
+    out: &mut impl Write,
+    format: OutputFormat,
+    with_suggest: bool,
+) -> Result<()> {
+    if format == OutputFormat::Tsv {
+        write_tsv_header(out)?;
+    }
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let orig = raw_line
+            .trim_end_matches('\r')
+            .trim_start_matches('\u{feff}');
+        let query = orig.trim();
+        if query.is_empty() {
+            continue;
+        }
+        let display_input = match format {
+            OutputFormat::Text => query,
+            OutputFormat::Tsv | OutputFormat::Jsonl => orig,
+        };
+        if bad_lines.contains(&line_no) {
+            let mut result = db.search("");
+            result.reason = Some(format!(
+                "인코딩 손상 행 ({line_no}행, 깨진 바이트 포함 — 인코딩 확인 필요)"
+            ));
+            write_formatted(out, display_input, &result, &[], format, true)?;
+            continue;
+        }
+        if let Some(hit) = user_dict.and_then(|d| d.find(db, query)) {
+            write_dict_formatted(out, display_input, &hit, format, true)?;
+            continue;
+        }
+        let result = db.search(query);
+        let sugs = if with_suggest && result.status == Status::NotFound {
+            db.suggest(query, 5)
+        } else {
+            Vec::new()
+        };
+        write_formatted(out, display_input, &result, &sugs, format, true)?;
+    }
+    Ok(())
+}
+
 /// 주소를 한 줄씩 읽어 찾는다. 빈 줄은 건너뛰며 UTF-8과 CP949를 모두 읽는다.
 /// `accept_quit`이면 터미널 입력으로 보고 종료 명령(`q`·`종료`)에서 멈춘다.
 /// `prompt`이면 출력도 터미널 텍스트 모드이므로 `주소>` 프롬프트와 검색 시간을 함께 출력한다.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn search_lines(
+    db: &AddressDb,
+    user_dict: Option<&dict::UserDict>,
+    input: impl BufRead,
+    out: &mut impl Write,
+    accept_quit: bool,
+    prompt: bool,
+    format: OutputFormat,
+    with_suggest: bool,
+) -> Result<()> {
+    search_lines_with_encoding(
+        db,
+        user_dict,
+        input,
+        out,
+        accept_quit,
+        prompt,
+        format,
+        with_suggest,
+        TextEncoding::Auto,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_lines_with_encoding(
     db: &AddressDb,
     user_dict: Option<&dict::UserDict>,
     mut input: impl BufRead,
@@ -781,11 +913,16 @@ fn search_lines(
     prompt: bool,
     format: OutputFormat,
     with_suggest: bool,
+    encoding: TextEncoding,
+    strict_encoding: bool,
 ) -> Result<()> {
     if format == OutputFormat::Tsv {
         write_tsv_header(out)?;
     }
     let mut line = Vec::new();
+    let mut line_no = 0usize;
+    let mut bad_count = 0usize;
+    let mut first_bad: Option<usize> = None;
     loop {
         if prompt {
             write!(out, "\n주소> ")?;
@@ -795,19 +932,49 @@ fn search_lines(
         if input.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let text = decode(&line);
-        // PowerShell 파이프와 BOM이 있는 UTF-8 파일은 앞에 U+FEFF가 붙는다.
-        let address = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        line_no += 1;
+        let (text, report) = decode_checked(&line, encoding);
+        let orig = text
+            .trim_end_matches(['\r', '\n'])
+            .trim_start_matches('\u{feff}');
+        let address = orig.trim();
         if address.is_empty() {
+            continue;
+        }
+        if report.has_errors() {
+            if strict_encoding {
+                bail!(
+                    "인코딩 오류({}): {line_no}행에서 깨진 바이트가 발견되었습니다 (--allow-lossy 옵션으로 손상 행만 표시하고 계속 진행할 수 있습니다)",
+                    report.encoding
+                );
+            }
+            bad_count += 1;
+            first_bad.get_or_insert(line_no);
+            let mut result = db.search("");
+            result.reason = Some(format!(
+                "인코딩 손상 행 ({line_no}행, 깨진 바이트 포함 — 인코딩 확인 필요)"
+            ));
+            let display_input = match format {
+                OutputFormat::Text => address,
+                OutputFormat::Tsv | OutputFormat::Jsonl => orig,
+            };
+            write_formatted(out, display_input, &result, &[], format, !prompt)?;
+            if accept_quit {
+                out.flush()?;
+            }
             continue;
         }
         if accept_quit && matches!(address, "q" | "quit" | "exit" | "종료") {
             break;
         }
+        let display_input = match format {
+            OutputFormat::Text => address,
+            OutputFormat::Tsv | OutputFormat::Jsonl => orig,
+        };
         let started = Instant::now();
         if let Some(hit) = user_dict.and_then(|d| d.find(db, address)) {
             let elapsed = started.elapsed();
-            write_dict_formatted(out, address, &hit, format, !prompt)?;
+            write_dict_formatted(out, display_input, &hit, format, !prompt)?;
             if prompt {
                 writeln!(out, "({:.2}ms)", elapsed.as_secs_f64() * 1000.0)?;
             }
@@ -823,12 +990,17 @@ fn search_lines(
             Vec::new()
         };
         let elapsed = started.elapsed();
-        write_formatted(out, address, &result, &sugs, format, !prompt)?;
+        write_formatted(out, display_input, &result, &sugs, format, !prompt)?;
         if prompt {
             writeln!(out, "({:.2}ms)", elapsed.as_secs_f64() * 1000.0)?;
         }
         if accept_quit {
             out.flush()?;
+        }
+    }
+    if bad_count > 0 {
+        if let Some(first) = first_bad {
+            eprintln!("경고: 인코딩 손상 행 {bad_count}건이 있었습니다 (첫 위치: {first}행)");
         }
     }
     Ok(())
@@ -943,8 +1115,8 @@ fn write_result(
     for line in &result.explanation {
         writeln!(out, "읽은 내용   {line}")?;
     }
-    // 상세주소(동·층·호)를 읽었으면 후보마다 공식 표기에 넣어 보여 준다.
-    let detail = result.detail.text();
+    // 상세주소(동·층·호 및 미해석 원문 꼬리)가 있으면 후보마다 공식 표기에 넣어 보여 준다.
+    let detail = result.detail.full_text();
     for (i, entry) in result.candidates.iter().enumerate() {
         writeln!(out)?;
         writeln!(
@@ -1005,9 +1177,10 @@ fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) ->
     let confirmed = (result.status == Status::Confirmed)
         .then(|| result.best())
         .flatten();
-    let detail = result.detail.text();
+    // 미해석 상세주소 꼬리(`별관 접수처` 등)도 정제 결과에 함께 보존한다.
+    let full_detail = result.detail.full_text();
     let road = confirmed
-        .map(|e| e.road_address_with_detail(&detail))
+        .map(|e| e.road_address_with_detail(&full_detail))
         .unwrap_or_default();
     let jibun = confirmed
         .and_then(|e| e.jibun_address())
@@ -1027,7 +1200,7 @@ fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) ->
         sanitize_tsv(&road),
         sanitize_tsv(&jibun),
         sanitize_tsv(postal),
-        sanitize_tsv(&detail),
+        sanitize_tsv(&full_detail),
         result.total,
         sanitize_tsv(reason),
         conf
@@ -1067,8 +1240,8 @@ fn write_jsonl_row(
     let confirmed = (result.status == Status::Confirmed)
         .then(|| result.best())
         .flatten();
-    let detail = result.detail.text();
-    let normalized = confirmed.map(|e| e.road_address_with_detail(&detail));
+    let full_detail = result.detail.full_text();
+    let normalized = confirmed.map(|e| e.road_address_with_detail(&full_detail));
     let jibun = confirmed.and_then(|e| e.jibun_address());
     let postal = confirmed.map(|e| e.postal_code());
 
@@ -1085,7 +1258,7 @@ fn write_jsonl_row(
     out.write_all(b",\"postal_code\":")?;
     write_json_opt_str(out, postal)?;
     out.write_all(b",\"detail\":")?;
-    write_json_str(out, &detail)?;
+    write_json_str(out, &full_detail)?;
     write!(out, ",\"total\":{}", result.total)?;
     out.write_all(b",\"reason\":")?;
     write_json_opt_str(out, result.reason.as_deref())?;
@@ -1099,7 +1272,7 @@ fn write_jsonl_row(
         if i > 0 {
             out.write_all(b",")?;
         }
-        let road = entry.road_address_with_detail(&detail);
+        let road = entry.road_address_with_detail(&full_detail);
         let j = entry.jibun_address();
         let mgmt = entry.mgmt_no();
         out.write_all(b"{\"road_address\":")?;
@@ -1181,7 +1354,7 @@ mod tests {
 
     use kaddr_core::AddressDb;
 
-    use super::{OutputFormat, parse_number, search, search_lines};
+    use super::{InputEncoding, OutputFormat, parse_number, search, search_lines};
 
     fn sample() -> AddressDb {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
@@ -1516,6 +1689,8 @@ mod tests {
             true,
             false,
             None,
+            InputEncoding::Auto,
+            false,
         );
         assert!(same.is_err());
         assert_eq!(std::fs::read_to_string(&input).unwrap(), "가나다로 15-3\n");
@@ -1532,6 +1707,8 @@ mod tests {
             true,
             false,
             None,
+            InputEncoding::Auto,
+            false,
         );
         assert!(missing.is_err());
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "이전 결과");
@@ -1546,6 +1723,8 @@ mod tests {
             true,
             false,
             None,
+            InputEncoding::Auto,
+            false,
         )
         .unwrap();
         let written = std::fs::read_to_string(&output).unwrap();
@@ -1561,6 +1740,75 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+
+        // 인코딩 손상 파일은 기본으로 거절하며 손상 행 수와 첫 위치를 알리고 기존 출력을 지우지 않는다.
+        let broken_in = dir.join("broken_cp949.txt");
+        let mut raw = Vec::new();
+        // 1행: 정상 CP949 "가나다로 12", 2행: UTF-8·CP949 모두 무효한 바이트
+        raw.extend_from_slice(b"\xb0\xa1\xb3\xaa\xb4\xd9\xb7\xce 12\n");
+        raw.extend_from_slice(b"\xff\xfe bad_line_2\n");
+        std::fs::write(&broken_in, &raw).unwrap();
+        std::fs::write(&output, "기존 결과 유지").unwrap();
+        let enc_err = search(
+            sample_dir(),
+            "",
+            Some(broken_in.clone()),
+            Some(output.clone()),
+            OutputFormat::Tsv,
+            true,
+            false,
+            None,
+            InputEncoding::Auto,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            enc_err.contains("1개 행") && enc_err.contains("2행"),
+            "{enc_err}"
+        );
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "기존 결과 유지");
+
+        // --allow-lossy 지정 시 손상 행은 인코딩 손상 사유와 함께 없음으로 기록하고 나머지 행을 처리한다.
+        search(
+            sample_dir(),
+            "",
+            Some(broken_in),
+            Some(output.clone()),
+            OutputFormat::Tsv,
+            true,
+            false,
+            None,
+            InputEncoding::Auto,
+            true,
+        )
+        .unwrap();
+        let lossy_out = std::fs::read_to_string(&output).unwrap();
+        assert!(lossy_out.contains("가나다로 12"), "{lossy_out}");
+        assert!(lossy_out.contains("인코딩 손상 행"), "{lossy_out}");
+
+        // 미해석 상세주소 꼬리(`별관 접수처`)와 원본 앞뒤 공백 보존 확인
+        let tail_in = dir.join("tail.txt");
+        std::fs::write(&tail_in, "  가나다로 15-3 별관 접수처  \n").unwrap();
+        search(
+            sample_dir(),
+            "",
+            Some(tail_in),
+            Some(output.clone()),
+            OutputFormat::Tsv,
+            true,
+            false,
+            None,
+            InputEncoding::Auto,
+            false,
+        )
+        .unwrap();
+        let tail_out = std::fs::read_to_string(&output).unwrap();
+        let cols: Vec<&str> = tail_out.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(cols[0], "  가나다로 15-3 별관 접수처  ");
+        assert!(cols[3].contains("가나다로 15-3, 별관 접수처"), "{cols:?}");
+        assert_eq!(cols[6], "별관 접수처");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -550,7 +550,7 @@ pub fn parse_hit_detail(
     if let Some(e) = entry {
         let probe = format!("{} {trimmed}", e.road_address());
         let detail = db.search(&probe).detail;
-        let text = detail.text();
+        let text = detail.full_text();
         if !text.is_empty() {
             return (text, Some(detail));
         }

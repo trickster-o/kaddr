@@ -78,6 +78,32 @@ impl Detail {
         out
     }
 
+    /// 동·층·호로 해석하지 못한 원문 꼬리 토큰을 공백으로 이어 돌려준다. 없으면 빈 문자열.
+    pub fn other_text(&self) -> String {
+        self.other.join(" ")
+    }
+
+    /// 해석하지 못한 상세주소 토큰([`Detail::other`])이 남아 있는지.
+    pub fn has_unparsed(&self) -> bool {
+        !self.other.is_empty()
+    }
+
+    /// 해석한 동·층·호와 미해석 원문 꼬리([`Detail::other`])를 모두 포함한 상세주소 문자열.
+    ///
+    /// 예: `1층 별관 접수처`, `별관 접수처`, `101동 1203호`. 둘 다 없으면 빈 문자열.
+    pub fn full_text(&self) -> String {
+        let parsed = self.text();
+        if self.other.is_empty() {
+            return parsed;
+        }
+        let tail = self.other_text();
+        if parsed.is_empty() {
+            tail
+        } else {
+            format!("{parsed} {tail}")
+        }
+    }
+
     /// 동·층·호 비교용 정규화 키.
     ///
     /// 빌라 등에서 `A동`과 `가동`, `B동`과 `나동`을 섞어 적는 경우를 같은 동으로 비교할 수 있도록
@@ -980,5 +1006,26 @@ mod tests {
             split_plain("A동").canonical_dong_key(),
             split_plain("나동").canonical_dong_key()
         );
+    }
+
+    #[test]
+    fn full_text_preserves_unparsed_tail_without_changing_text() {
+        let only_other = split_plain("별관 접수처");
+        assert_eq!(only_other.text(), "");
+        assert_eq!(only_other.other_text(), "별관 접수처");
+        assert_eq!(only_other.full_text(), "별관 접수처");
+        assert!(only_other.has_unparsed());
+
+        let mixed = split_plain("1층 별관 접수처");
+        assert_eq!(mixed.text(), "1층");
+        assert_eq!(mixed.other_text(), "별관 접수처");
+        assert_eq!(mixed.full_text(), "1층 별관 접수처");
+        assert!(mixed.has_unparsed());
+
+        let clean = split_plain("101동 1203호");
+        assert_eq!(clean.text(), "101동 1203호");
+        assert_eq!(clean.other_text(), "");
+        assert_eq!(clean.full_text(), "101동 1203호");
+        assert!(!clean.has_unparsed());
     }
 }

@@ -4,7 +4,7 @@
 //! 주소 파싱·매칭은 모두 `kaddr-core`에 위임하고, 이 모듈은 정적 HTML 서빙과
 //! JSON 직렬화, UTF-8/CP949 일괄 파일 디코딩·열 추출만 담당한다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kaddr_core::format::building_number;
-use kaddr_core::parse::decode;
+use kaddr_core::parse::{DecodeReport, TextEncoding, decode, decode_checked};
 use kaddr_core::{AddressDb, AddressEntry, Detail, MatchResult, Stats, Status, Suggestion};
 
 use crate::dict::{self, DictEntry, UserDict};
@@ -680,11 +680,13 @@ fn api_search(raw: &str, state: &AppState) -> Response {
     let mut out = Vec::with_capacity(1024);
     let _ = write_rich_result_json(
         &mut out,
+        &db,
         query,
         &result,
         &suggestions,
         Some(elapsed_us),
         None,
+        false,
     );
     Response::json(200, "OK", out)
 }
@@ -748,7 +750,7 @@ fn api_suggest(raw: &str, limit: usize, state: &AppState) -> Response {
     let _ = out.write_all(b"{\"query\":");
     let _ = write_json_str(&mut out, query);
     let _ = write!(out, ",\"elapsed_us\":{elapsed_us},\"suggestions\":[");
-    let _ = write_suggestions_json(&mut out, &suggestions);
+    let _ = write_suggestions_json(&mut out, &db, query, &suggestions);
     let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
 }
@@ -1387,6 +1389,57 @@ impl DelimMode {
     }
 }
 
+fn parse_encoding_param(s: Option<&str>) -> TextEncoding {
+    match s.map(|v| v.to_ascii_lowercase()).as_deref() {
+        Some("utf8" | "utf-8") => TextEncoding::Utf8,
+        Some("cp949" | "euc-kr" | "euckr") => TextEncoding::Cp949,
+        _ => TextEncoding::Auto,
+    }
+}
+
+fn parse_bool_param(s: Option<&str>) -> bool {
+    matches!(s, Some("1" | "true" | "yes"))
+}
+
+fn write_encoding_errors_json(
+    out: &mut impl Write,
+    report: Option<&DecodeReport>,
+) -> io::Result<()> {
+    match report {
+        Some(r) if r.has_errors() => {
+            write!(out, "{{\"count\":{},\"first_line\":", r.bad_line_count)?;
+            match r.first_bad_line {
+                Some(n) => write!(out, "{n}")?,
+                None => out.write_all(b"null")?,
+            }
+            out.write_all(b",\"lines\":[")?;
+            for (i, line_no) in r.bad_lines.iter().take(20).enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                write!(out, "{line_no}")?;
+            }
+            out.write_all(b"],\"message\":")?;
+            let msg = r.error_message().unwrap_or_default();
+            write_json_str(out, &msg)?;
+            out.write_all(b"}")
+        }
+        _ => out.write_all(b"null"),
+    }
+}
+
+/// 검색 질의만 정리한다. 원본 열 값(앞뒤 공백·셀 내부 줄바꿈)은 건드리지 않는다.
+fn normalize_search_query(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if !trimmed.contains(['\r', '\n']) {
+        return trimmed.to_owned();
+    }
+    trimmed
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect()
+}
+
 /// 업로드된 바이트를 엑셀(`.xlsx`) 또는 UTF-8/CP949 텍스트로 자동 디코딩하고, 미리보기(최대 8행)와 열 목록을 돌려준다.
 fn api_decode(body: &[u8], query: &str) -> Response {
     if excel::is_legacy_xls_bytes(body) {
@@ -1404,6 +1457,7 @@ fn api_decode(body: &[u8], query: &str) -> Response {
     let total_rows: usize;
     let max_cols: usize;
     let preview: Vec<Vec<String>>;
+    let mut decode_report: Option<DecodeReport> = None;
 
     if excel::is_xlsx_bytes(body) {
         let req_sheet = query_param(query, "sheet");
@@ -1419,8 +1473,10 @@ fn api_decode(body: &[u8], query: &str) -> Response {
         max_cols = table.max_cols;
         preview = table.rows;
     } else {
-        encoding = detect_encoding(body);
-        let text = decode(body);
+        let enc_mode = parse_encoding_param(query_param(query, "encoding").as_deref());
+        let (text, report) = decode_checked(body, enc_mode);
+        encoding = report.encoding;
+        decode_report = Some(report);
         let requested_mode = query_param(query, "mode");
         let mode = match requested_mode.as_deref() {
             Some("lines" | "tsv" | "csv") => DelimMode::from_param(requested_mode.as_deref()),
@@ -1431,7 +1487,7 @@ fn api_decode(body: &[u8], query: &str) -> Response {
         let mut tr = 0usize;
         let mut mc = 0usize;
         let mut pv: Vec<Vec<String>> = Vec::new();
-        visit_table_rows(&text, mode, |row_cells| {
+        if let Err(msg) = visit_table_rows(&text, mode, |_, _, row_cells| {
             if row_cells.iter().all(|c| c.trim().is_empty()) {
                 return true;
             }
@@ -1443,7 +1499,9 @@ fn api_decode(body: &[u8], query: &str) -> Response {
                 pv.push(row_cells.iter().map(|s| (*s).to_owned()).collect());
             }
             true
-        });
+        }) {
+            return Response::error(400, "Bad Request", &msg);
+        }
         total_rows = tr;
         max_cols = mc;
         preview = pv;
@@ -1452,6 +1510,8 @@ fn api_decode(body: &[u8], query: &str) -> Response {
     let mut out = Vec::with_capacity(1024);
     let _ = out.write_all(b"{\"encoding\":");
     let _ = write_json_str(&mut out, encoding);
+    let _ = out.write_all(b",\"encoding_errors\":");
+    let _ = write_encoding_errors_json(&mut out, decode_report.as_ref());
     let _ = out.write_all(b",\"mode\":");
     let _ = write_json_str(&mut out, mode_str);
     let _ = out.write_all(b",\"active_sheet\":");
@@ -1496,10 +1556,8 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let col = query_param(query, "col")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let has_header = matches!(
-        query_param(query, "header").as_deref(),
-        Some("1" | "true" | "yes")
-    );
+    let has_header = parse_bool_param(query_param(query, "header").as_deref());
+    let allow_lossy = parse_bool_param(query_param(query, "allow_lossy").as_deref());
     let threshold = query_param(query, "threshold")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite())
@@ -1524,10 +1582,32 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         None
     };
 
+    let (decoded_text, decode_report) = if is_xlsx {
+        (None, None)
+    } else {
+        let enc_mode = parse_encoding_param(query_param(query, "encoding").as_deref());
+        let (text, report) = decode_checked(body, enc_mode);
+        if report.has_errors() && !allow_lossy {
+            let msg = report
+                .error_message()
+                .unwrap_or_else(|| "입력 파일에 인코딩 손상이 있습니다".to_owned());
+            return Response::error(400, "Bad Request", &msg);
+        }
+        (Some(text), Some(report))
+    };
+
+    let bad_lines: HashSet<usize> = decode_report
+        .as_ref()
+        .map(|r| r.bad_lines.iter().copied().collect())
+        .unwrap_or_default();
+
     let encoding = if is_xlsx {
         "Excel (.xlsx)"
     } else {
-        detect_encoding(body)
+        decode_report
+            .as_ref()
+            .map(|r| r.encoding)
+            .unwrap_or("UTF-8")
     };
 
     let started = Instant::now();
@@ -1543,49 +1623,88 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut ambiguous = 0usize;
     let mut not_found = 0usize;
     let mut empty_inputs = 0usize;
+    let mut encoding_error_rows = 0usize;
     let mut truncated = excel_table.as_ref().is_some_and(|t| t.truncated);
     let mut skipped_header = false;
     let mut orig_headers: Vec<String> = Vec::new();
-    let mut dup_counts: HashMap<String, usize> = HashMap::new();
+    let mut building_counts: HashMap<String, usize> = HashMap::new();
+    let mut delivery_counts: HashMap<String, usize> = HashMap::new();
+    // 배송 지점 판정을 보류한 행 수(건물별). 같은 건물에 2건 이상일 때만 확인 대상으로 센다.
+    let mut needs_check_by_building: HashMap<String, usize> = HashMap::new();
     let db = state.current_db();
     let dict_snapshot = state.dict.read().unwrap_or_else(|e| e.into_inner()).clone();
 
-    // `src_row`: 원본 표의 행 번호(1부터, 헤더·빈 행 포함). 결과를 원본과 맞춰 볼 때 쓴다.
-    let mut process_row = |src_row: usize, cells: &[&str]| -> bool {
+    // `src_row`..=`end_row`: 원본 표의 물리 행 번호(1부터, 헤더·빈 행·멀티라인 셀 포함).
+    let mut process_row = |src_row: usize, end_row: usize, cells: &[&str]| -> bool {
         if cells.iter().all(|c| c.trim().is_empty()) {
             return true;
         }
         if has_header && !skipped_header {
             skipped_header = true;
-            orig_headers = cells.iter().map(|s| s.trim().to_owned()).collect();
+            // 원본 헤더의 앞뒤 공백·줄바꿈도 내보내기에서 그대로 보존한다.
+            orig_headers = cells.iter().map(|s| (*s).to_owned()).collect();
             return true;
         }
         if total >= MAX_BATCH_ROWS {
             truncated = true;
             return false;
         }
-        let input = cells
-            .get(col)
-            .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
-            .unwrap_or("");
+        let raw_input = cells.get(col).copied().unwrap_or("");
+        let search_input = normalize_search_query(raw_input);
         if total > 0 {
             let _ = out.write_all(b",");
         }
         let row_start = out.len();
-        if input.is_empty() {
+
+        let bad_line_hit = (!bad_lines.is_empty())
+            .then(|| (src_row..=end_row).find(|ln| bad_lines.contains(ln)))
+            .flatten();
+        if let Some(bad_line) = bad_line_hit {
+            // 손상된 바이트가 섞인 행은 잘못된 주소로 자동 승인하지 않고 오류 사유와 함께 `없음`으로 분리한다.
+            let mut result = db.search("");
+            result.reason = Some(format!(
+                "인코딩 손상 행 ({bad_line}행, 깨진 바이트 포함 — 인코딩 확인 필요)"
+            ));
+            not_found += 1;
+            encoding_error_rows += 1;
+            let _ = write_rich_result_json(
+                &mut out,
+                &db,
+                raw_input,
+                &result,
+                &[],
+                None,
+                Some(cells),
+                true,
+            );
+            tag_src_row(&mut out, row_start, src_row);
+            total += 1;
+            return true;
+        }
+
+        if search_input.is_empty() {
             // 다른 열에 고객 데이터가 있는 행이므로 결과에서 빼지 않고 `없음`으로 남긴다.
             let mut result = db.search("");
             result.reason = Some("주소 칸이 비어 있습니다".to_owned());
             not_found += 1;
             empty_inputs += 1;
-            let _ = write_rich_result_json(&mut out, input, &result, &[], None, Some(cells));
+            let _ = write_rich_result_json(
+                &mut out,
+                &db,
+                raw_input,
+                &result,
+                &[],
+                None,
+                Some(cells),
+                false,
+            );
             tag_src_row(&mut out, row_start, src_row);
             total += 1;
             return true;
         }
 
         if !dict_snapshot.is_empty() {
-            if let Some(hit) = dict_snapshot.find(&db, input) {
+            if let Some(hit) = dict_snapshot.find(&db, &search_input) {
                 let resolved = Some(hit.address);
                 let detail_text = hit.detail_text.clone();
                 let detail_parsed = hit.detail.clone();
@@ -1598,13 +1717,20 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                     .map(|e| e.mgmt_no())
                     .or_else(|| (!hit.entry.mgmt_no.is_empty()).then(|| hit.entry.mgmt_no.clone()))
                     .unwrap_or_else(|| hit.entry.road_address.clone());
-                if !key_id.is_empty() {
-                    let key = make_dup_key_opt(&key_id, detail_parsed.as_ref(), &detail_text);
-                    *dup_counts.entry(key).or_insert(0) += 1;
-                }
+                let keys = compute_group_keys(
+                    (!key_id.is_empty()).then_some(key_id.as_str()),
+                    detail_parsed.as_ref(),
+                    &detail_text,
+                );
+                tally_group_keys(
+                    keys,
+                    &mut building_counts,
+                    &mut delivery_counts,
+                    &mut needs_check_by_building,
+                );
                 let _ = write_dict_hit_json(
                     &mut out,
-                    input,
+                    raw_input,
                     hit.entry,
                     resolved,
                     &detail_text,
@@ -1619,7 +1745,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
             }
         }
 
-        let result = db.search(input);
+        let result = db.search(&search_input);
         match result.status {
             Status::Confirmed => {
                 confirmed += 1;
@@ -1627,15 +1753,31 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                     auto_approved += 1;
                 }
                 if let Some(best) = result.best() {
-                    let key = make_dup_key_detail(&best.mgmt_no(), &result.detail);
-                    *dup_counts.entry(key).or_insert(0) += 1;
+                    let mgmt = best.mgmt_no();
+                    let detail_full = result.detail.full_text();
+                    let keys = compute_group_keys(Some(&mgmt), Some(&result.detail), &detail_full);
+                    tally_group_keys(
+                        keys,
+                        &mut building_counts,
+                        &mut delivery_counts,
+                        &mut needs_check_by_building,
+                    );
                 }
             }
             Status::Ambiguous => ambiguous += 1,
             Status::NotFound => not_found += 1,
         }
 
-        let _ = write_rich_result_json(&mut out, input, &result, &[], None, Some(cells));
+        let _ = write_rich_result_json(
+            &mut out,
+            &db,
+            raw_input,
+            &result,
+            &[],
+            None,
+            Some(cells),
+            false,
+        );
         tag_src_row(&mut out, row_start, src_row);
         total += 1;
         true
@@ -1644,22 +1786,39 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     if let Some(table) = excel_table {
         for (row, &row_no) in table.rows.iter().zip(&table.row_numbers) {
             let refs: Vec<&str> = row.iter().map(String::as_str).collect();
-            if !process_row(row_no, &refs) {
+            if !process_row(row_no, row_no, &refs) {
                 break;
             }
         }
-    } else {
-        let text = decode(body);
-        let mut line_no = 0usize;
-        visit_table_rows(&text, text_mode, |cells| {
-            line_no += 1;
-            process_row(line_no, cells)
-        });
+    } else if let Some(text) = decoded_text.as_deref() {
+        if let Err(msg) = visit_table_rows(text, text_mode, |start_line, end_line, cells| {
+            process_row(start_line, end_line, cells)
+        }) {
+            return Response::error(400, "Bad Request", &msg);
+        }
     }
+
+    let mut bldg_groups = 0usize;
+    let mut bldg_rows = 0usize;
+    let mut bldg_pairs: Vec<(&str, usize)> = building_counts
+        .iter()
+        .filter(|&(_, &c)| c >= 2)
+        .map(|(k, &c)| {
+            bldg_groups += 1;
+            bldg_rows += c;
+            (k.as_str(), c)
+        })
+        .collect();
+    bldg_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let delivery_needs_check: usize = needs_check_by_building
+        .iter()
+        .filter(|(k, _)| building_counts.get(*k).is_some_and(|&c| c >= 2))
+        .map(|(_, &c)| c)
+        .sum();
 
     let mut dup_groups = 0usize;
     let mut dup_rows = 0usize;
-    let mut dup_pairs: Vec<(&str, usize)> = dup_counts
+    let mut dup_pairs: Vec<(&str, usize)> = delivery_counts
         .iter()
         .filter(|&(_, &c)| c >= 2)
         .map(|(k, &c)| {
@@ -1673,15 +1832,25 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let _ = write!(
         out,
-        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"empty_inputs\":{empty_inputs},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"truncated\":{truncated},\"orig_headers\":["
+        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"empty_inputs\":{empty_inputs},\"encoding_error_rows\":{encoding_error_rows},\"building_groups\":{bldg_groups},\"building_rows\":{bldg_rows},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"delivery_needs_check\":{delivery_needs_check},\"truncated\":{truncated},\"encoding_errors\":"
     );
+    let _ = write_encoding_errors_json(&mut out, decode_report.as_ref());
+    let _ = out.write_all(b",\"orig_headers\":[");
     for (i, h) in orig_headers.iter().enumerate() {
         if i > 0 {
             let _ = out.write_all(b",");
         }
         let _ = write_json_str(&mut out, h);
     }
-    let _ = out.write_all(b"],\"duplicate_keys\":{");
+    let _ = out.write_all(b"],\"building_keys\":{");
+    for (i, &(k, c)) in bldg_pairs.iter().enumerate() {
+        if i > 0 {
+            let _ = out.write_all(b",");
+        }
+        let _ = write_json_str(&mut out, k);
+        let _ = write!(out, ":{c}");
+    }
+    let _ = out.write_all(b"},\"duplicate_keys\":{");
     for (i, &(k, c)) in dup_pairs.iter().enumerate() {
         if i > 0 {
             let _ = out.write_all(b",");
@@ -1693,27 +1862,46 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     Response::json(200, "OK", out)
 }
 
-/// TSV 본문(1행 헤더, 2행~ 데이터)을 받아 서식이 적용된 `.xlsx` 파일로 내려준다.
+/// JSON(`{"headers":[...],"rows":[[...]]}`) 또는 레거시 TSV 본문을 받아 서식이 적용된 `.xlsx` 파일로 내려준다.
+///
+/// JSON 형식은 원본 열의 앞뒤 공백·탭·셀 내부 줄바꿈을 그대로 보존한다.
 fn api_export_xlsx(body: &[u8], query: &str) -> Response {
-    let text = decode(body);
-    let mut lines = text.lines();
-    let Some(header_line) = lines.next() else {
-        return Response::error(400, "Bad Request", "내보낼 데이터가 비어 있습니다");
-    };
-    let headers: Vec<String> = header_line
-        .trim_end_matches('\r')
-        .trim_start_matches('\u{feff}')
-        .split('\t')
-        .map(str::to_owned)
-        .collect();
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    for line in lines {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            continue;
+    let first_non_ws = body.iter().find(|b| !b.is_ascii_whitespace()).copied();
+    let (headers, rows) = if first_non_ws == Some(b'{') {
+        let Ok(text) = std::str::from_utf8(body) else {
+            return Response::error(
+                400,
+                "Bad Request",
+                "내보내기 JSON이 올바른 UTF-8이 아닙니다",
+            );
+        };
+        match parse_export_table_json(text) {
+            Ok((h, r)) if !h.is_empty() => (h, r),
+            Ok(_) => return Response::error(400, "Bad Request", "내보낼 열 정보가 비어 있습니다"),
+            Err(msg) => return Response::error(400, "Bad Request", &msg),
         }
-        rows.push(trimmed.split('\t').map(str::to_owned).collect());
-    }
+    } else {
+        let text = decode(body);
+        let mut lines = text.lines();
+        let Some(header_line) = lines.next() else {
+            return Response::error(400, "Bad Request", "내보낼 데이터가 비어 있습니다");
+        };
+        let headers: Vec<String> = header_line
+            .trim_end_matches('\r')
+            .trim_start_matches('\u{feff}')
+            .split('\t')
+            .map(str::to_owned)
+            .collect();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for line in lines {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.is_empty() {
+                continue;
+            }
+            rows.push(trimmed.split('\t').map(str::to_owned).collect());
+        }
+        (headers, rows)
+    };
     let sheet = query_param(query, "sheet").unwrap_or_else(|| "정제결과".to_owned());
     match excel::write_xlsx_bytes(&sheet, &headers, &rows) {
         Ok(bytes) => Response::xlsx("kaddr-result.xlsx", bytes),
@@ -1728,7 +1916,87 @@ fn api_sample_xlsx() -> Response {
     }
 }
 
-/// 같은 건물·같은 상세 동/층/호를 가리키는 중복 그룹 비교 키 (`A동`↔`가동` 동일 처리).
+/// 한 행 또는 후보가 가리키는 "같은 건물" 키와 "같은 배송 지점" 키.
+///
+/// - `building_key`: 건물 식별자(보통 25자리 건물관리번호). 같은 건물에 속하는 주문을 묶는다.
+/// - `delivery_key`: 건물 + 구조화된 상세주소(동·층·호, `A동`↔`가동` 동일 처리).
+///   동·층·호로 해석되지 못한 원문 꼬리(`Detail::other`, 예: `별관 접수처`)가 남아 있으면
+///   서로 다른 배송 지점을 하나로 합치지 않도록 `None`으로 비워 두고 판정을 보류한다.
+/// - `delivery_state`: `"exact"`(배송 지점 비교 가능) · `"needs_check"`(미해석 상세로 확인 필요) · `"none"`(건물 미확정).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupKeys {
+    building_key: Option<String>,
+    delivery_key: Option<String>,
+    delivery_state: &'static str,
+}
+
+/// 한 행의 키를 건물·배송 지점 집계에 더한다.
+fn tally_group_keys(
+    keys: GroupKeys,
+    building_counts: &mut HashMap<String, usize>,
+    delivery_counts: &mut HashMap<String, usize>,
+    needs_check_by_building: &mut HashMap<String, usize>,
+) {
+    let Some(bk) = keys.building_key else {
+        return;
+    };
+    if let Some(dk) = keys.delivery_key {
+        *delivery_counts.entry(dk).or_insert(0) += 1;
+    } else if keys.delivery_state == "needs_check" {
+        *needs_check_by_building.entry(bk.clone()).or_insert(0) += 1;
+    }
+    *building_counts.entry(bk).or_insert(0) += 1;
+}
+
+fn compute_group_keys(
+    building_id: Option<&str>,
+    parsed_detail: Option<&Detail>,
+    raw_detail: &str,
+) -> GroupKeys {
+    let Some(id) = building_id.filter(|s| !s.is_empty()) else {
+        return GroupKeys {
+            building_key: None,
+            delivery_key: None,
+            delivery_state: "none",
+        };
+    };
+    let building_key = Some(id.to_owned());
+    match parsed_detail {
+        Some(detail) => {
+            if detail.has_unparsed() {
+                GroupKeys {
+                    building_key,
+                    delivery_key: None,
+                    delivery_state: "needs_check",
+                }
+            } else {
+                GroupKeys {
+                    building_key,
+                    delivery_key: Some(make_dup_key_detail(id, detail)),
+                    delivery_state: "exact",
+                }
+            }
+        }
+        None => {
+            if raw_detail.trim().is_empty() {
+                GroupKeys {
+                    building_key,
+                    delivery_key: Some(format!("{id}|")),
+                    delivery_state: "exact",
+                }
+            } else {
+                // 구조화 파싱 결과가 없는 임의 상세 문자열은 배송 지점 동일성을 보류한다.
+                GroupKeys {
+                    building_key,
+                    delivery_key: None,
+                    delivery_state: "needs_check",
+                }
+            }
+        }
+    }
+}
+
+/// 같은 건물·같은 구조화 상세(동/층/호)를 가리키는 배송 지점 비교 키 (`A동`↔`가동` 동일 처리).
 fn make_dup_key_detail(mgmt_no: &str, detail: &Detail) -> String {
     if detail.dong.is_none() && detail.floor.is_none() && detail.ho.is_none() {
         return format!("{mgmt_no}|");
@@ -1757,25 +2025,50 @@ fn make_dup_key_detail(mgmt_no: &str, detail: &Detail) -> String {
     out
 }
 
-fn make_dup_key_str(mgmt_no: &str, detail: &str) -> String {
-    let mut out = String::with_capacity(mgmt_no.len() + 1 + detail.len());
-    out.push_str(mgmt_no);
-    out.push('|');
-    for c in detail.chars() {
-        if !c.is_whitespace() {
-            for lc in c.to_lowercase() {
-                out.push(lc);
+/// 2층 추천 후보(`entry`)에 대해 원본 입력(`query`)의 건물번호 뒤에 붙은 상세주소를 추출·해석한다.
+///
+/// 자동 승인·후보 선택·2층 추천 채택 모두 서버의 같은 [`compute_group_keys`]를 타게 하기 위함이다.
+fn extract_suggestion_detail(
+    db: &AddressDb,
+    entry: AddressEntry<'_>,
+    query: &str,
+) -> (Option<Detail>, String) {
+    let bno = building_number(entry.main_no(), entry.sub_no());
+    if bno.is_empty() || query.trim().is_empty() {
+        return (Some(Detail::default()), String::new());
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let matched_idx = tokens.iter().position(|tok| {
+        let cleaned = tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
+            .trim_end_matches("번지")
+            .trim_end_matches('번');
+        if cleaned == bno {
+            return true;
+        }
+        if let Some(prefix) = cleaned.strip_suffix(&bno) {
+            if let Some(last) = prefix.chars().last() {
+                return !last.is_ascii_digit() && last != '-';
             }
         }
+        false
+    });
+    let Some(idx) = matched_idx else {
+        return (Some(Detail::default()), String::new());
+    };
+    let tail = tokens[idx + 1..].join(" ");
+    let tail = tail.trim_matches(|c: char| c.is_whitespace() || c == ',');
+    if tail.is_empty() {
+        return (Some(Detail::default()), String::new());
     }
-    out
-}
-
-fn make_dup_key_opt(mgmt_no: &str, parsed: Option<&Detail>, raw_detail: &str) -> String {
-    match parsed {
-        Some(d) => make_dup_key_detail(mgmt_no, d),
-        None => make_dup_key_str(mgmt_no, raw_detail),
+    let probe = db.search(&format!("{} {tail}", entry.road_address()));
+    if probe.status == Status::Confirmed
+        && probe.best().is_some_and(|e| e.mgmt_no() == entry.mgmt_no())
+    {
+        let full = probe.detail.full_text();
+        return (Some(probe.detail), full);
     }
+    (None, tail.to_owned())
 }
 
 fn status_key(status: Status) -> &'static str {
@@ -1826,17 +2119,16 @@ fn write_dict_hit_json(
         }
     });
     let admin_dong = resolved.map(|e| e.admin_dong_name());
-    let dup_key = mgmt
-        .as_deref()
-        .or_else(|| {
-            (!dict_entry.road_address.is_empty()).then_some(dict_entry.road_address.as_str())
-        })
-        .map(|id| make_dup_key_opt(id, detail_parsed, detail));
+    let key_id = mgmt.as_deref().or_else(|| {
+        (!dict_entry.road_address.is_empty()).then_some(dict_entry.road_address.as_str())
+    });
+    let keys = compute_group_keys(key_id, detail_parsed, detail);
+    let detail_other = detail_parsed.map(Detail::other_text).unwrap_or_default();
 
     out.write_all(b"{\"input\":")?;
     write_json_str(out, input)?;
     out.write_all(
-        ",\"status\":\"확정\",\"status_key\":\"confirmed\",\"code\":\"user_dict\",\"code_label\":\"내 사전으로 찾음\",\"from_dict\":true,\"dict_pattern\":"
+        ",\"status\":\"확정\",\"status_key\":\"confirmed\",\"code\":\"user_dict\",\"code_label\":\"내 사전으로 찾음\",\"from_dict\":true,\"encoding_error\":false,\"dict_pattern\":"
             .as_bytes(),
     )?;
     write_json_str(out, &dict_entry.pattern)?;
@@ -1864,10 +2156,18 @@ fn write_dict_hit_json(
     write_json_opt_str(out, bldg_confirmed.filter(|s| !s.is_empty()))?;
     out.write_all(b",\"admin_dong\":")?;
     write_json_opt_str(out, admin_dong.filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"building_key\":")?;
+    write_json_opt_str(out, keys.building_key.as_deref())?;
+    out.write_all(b",\"delivery_key\":")?;
+    write_json_opt_str(out, keys.delivery_key.as_deref())?;
+    out.write_all(b",\"delivery_state\":")?;
+    write_json_str(out, keys.delivery_state)?;
     out.write_all(b",\"dup_key\":")?;
-    write_json_opt_str(out, dup_key.as_deref())?;
+    write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"detail\":")?;
     write_json_str(out, detail)?;
+    out.write_all(b",\"detail_other\":")?;
+    write_json_str(out, &detail_other)?;
     out.write_all(b",\"total\":1,\"reason\":null")?;
     if let Some(us) = elapsed_us {
         write!(out, ",\"elapsed_us\":{us}")?;
@@ -1878,7 +2178,8 @@ fn write_dict_hit_json(
             if i > 0 {
                 out.write_all(b",")?;
             }
-            write_json_str(out, cell.trim())?;
+            // 원본 열 값은 앞뒤 공백·셀 내부 줄바꿈을 그대로 보존한다.
+            write_json_str(out, cell)?;
         }
         out.write_all(b"]")?;
     }
@@ -1906,7 +2207,7 @@ fn write_dict_hit_json(
     }
     out.write_all(b"],\"candidates\":[")?;
     if let Some(entry) = resolved {
-        write_candidate_json(out, entry, detail)?;
+        write_candidate_json(out, entry, detail_parsed, detail)?;
     }
     out.write_all(b"],\"suggestions\":[]}")
 }
@@ -1919,19 +2220,24 @@ fn tag_src_row(out: &mut Vec<u8>, start: usize, src_row: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_rich_result_json(
     out: &mut impl Write,
+    db: &AddressDb,
     input: &str,
     result: &MatchResult<'_>,
     suggestions: &[Suggestion<'_>],
     elapsed_us: Option<u128>,
     orig_cells: Option<&[&str]>,
+    encoding_error: bool,
 ) -> io::Result<()> {
     let confirmed = (result.status == Status::Confirmed)
         .then(|| result.best())
         .flatten();
-    let detail = result.detail.text();
-    let normalized = confirmed.map(|e| e.road_address_with_detail(&detail));
+    // 동·층·호로 해석되지 못한 원문 꼬리(`Detail::other`, 예: `별관 접수처`)도 정제 상세주소에 보존한다.
+    let detail_full = result.detail.full_text();
+    let detail_other = result.detail.other_text();
+    let normalized = confirmed.map(|e| e.road_address_with_detail(&detail_full));
     let english = confirmed.map(|e| e.english_road_address());
     let jibun = confirmed.and_then(|e| e.jibun_address());
     let postal = confirmed.map(|e| e.postal_code());
@@ -1948,9 +2254,7 @@ fn write_rich_result_json(
         }
     });
     let admin_dong = confirmed.map(|e| e.admin_dong_name());
-    let dup_key = mgmt
-        .as_deref()
-        .map(|m| make_dup_key_detail(m, &result.detail));
+    let keys = compute_group_keys(mgmt.as_deref(), Some(&result.detail), &detail_full);
 
     out.write_all(b"{\"input\":")?;
     write_json_str(out, input)?;
@@ -1962,7 +2266,10 @@ fn write_rich_result_json(
     write_json_str(out, result.code.code())?;
     out.write_all(b",\"code_label\":")?;
     write_json_str(out, result.code.label())?;
-    out.write_all(b",\"from_dict\":false,\"confidence\":")?;
+    write!(
+        out,
+        ",\"from_dict\":false,\"encoding_error\":{encoding_error},\"confidence\":"
+    )?;
     match result.confidence {
         Some(p) => write!(out, "{p:.4}")?,
         None => out.write_all(b"null")?,
@@ -1989,10 +2296,18 @@ fn write_rich_result_json(
     write_json_opt_str(out, bldg_confirmed.filter(|s| !s.is_empty()))?;
     out.write_all(b",\"admin_dong\":")?;
     write_json_opt_str(out, admin_dong.filter(|s| !s.is_empty()))?;
+    out.write_all(b",\"building_key\":")?;
+    write_json_opt_str(out, keys.building_key.as_deref())?;
+    out.write_all(b",\"delivery_key\":")?;
+    write_json_opt_str(out, keys.delivery_key.as_deref())?;
+    out.write_all(b",\"delivery_state\":")?;
+    write_json_str(out, keys.delivery_state)?;
     out.write_all(b",\"dup_key\":")?;
-    write_json_opt_str(out, dup_key.as_deref())?;
+    write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"detail\":")?;
-    write_json_str(out, &detail)?;
+    write_json_str(out, &detail_full)?;
+    out.write_all(b",\"detail_other\":")?;
+    write_json_str(out, &detail_other)?;
     write!(out, ",\"total\":{}", result.total)?;
     out.write_all(b",\"reason\":")?;
     write_json_opt_str(out, result.reason.as_deref())?;
@@ -2005,7 +2320,8 @@ fn write_rich_result_json(
             if i > 0 {
                 out.write_all(b",")?;
             }
-            write_json_str(out, cell.trim())?;
+            // 원본 열 값은 앞뒤 공백·셀 내부 줄바꿈을 그대로 보존한다.
+            write_json_str(out, cell)?;
         }
         out.write_all(b"]")?;
     }
@@ -2021,19 +2337,20 @@ fn write_rich_result_json(
         if i > 0 {
             out.write_all(b",")?;
         }
-        write_candidate_json(out, *entry, &detail)?;
+        write_candidate_json(out, *entry, Some(&result.detail), &detail_full)?;
     }
     out.write_all(b"],\"suggestions\":[")?;
-    write_suggestions_json(out, suggestions)?;
+    write_suggestions_json(out, db, input, suggestions)?;
     out.write_all(b"]}")
 }
 
 fn write_candidate_json(
     out: &mut impl Write,
     entry: AddressEntry<'_>,
-    detail: &str,
+    detail_parsed: Option<&Detail>,
+    detail_full: &str,
 ) -> io::Result<()> {
-    let road = entry.road_address_with_detail(detail);
+    let road = entry.road_address_with_detail(detail_full);
     let eng = entry.english_road_address();
     let j = entry.jibun_address();
     let mgmt = entry.mgmt_no();
@@ -2047,6 +2364,7 @@ fn write_candidate_json(
     } else {
         entry.building_name_registry()
     };
+    let keys = compute_group_keys(Some(&mgmt), detail_parsed, detail_full);
     out.write_all(b"{\"road_address\":")?;
     write_json_str(out, &road)?;
     out.write_all(b",\"english_address\":")?;
@@ -2083,6 +2401,14 @@ fn write_candidate_json(
     write_json_str(out, bldg)?;
     out.write_all(b",\"building_name_registry\":")?;
     write_json_str(out, entry.building_name_registry())?;
+    out.write_all(b",\"building_key\":")?;
+    write_json_opt_str(out, keys.building_key.as_deref())?;
+    out.write_all(b",\"delivery_key\":")?;
+    write_json_opt_str(out, keys.delivery_key.as_deref())?;
+    out.write_all(b",\"delivery_state\":")?;
+    write_json_str(out, keys.delivery_state)?;
+    out.write_all(b",\"dup_key\":")?;
+    write_json_opt_str(out, keys.delivery_key.as_deref())?;
     write!(
         out,
         ",\"is_apartment\":{},\"jibuns\":[",
@@ -2097,12 +2423,22 @@ fn write_candidate_json(
     out.write_all(b"]}")
 }
 
-fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) -> io::Result<()> {
+fn write_suggestions_json(
+    out: &mut impl Write,
+    db: &AddressDb,
+    query: &str,
+    suggestions: &[Suggestion<'_>],
+) -> io::Result<()> {
     for (i, sug) in suggestions.iter().enumerate() {
         if i > 0 {
             out.write_all(b",")?;
         }
-        let road = sug.entry.road_address();
+        let (detail_parsed, detail_full) = extract_suggestion_detail(db, sug.entry, query);
+        let detail_other = detail_parsed
+            .as_ref()
+            .map(Detail::other_text)
+            .unwrap_or_else(|| detail_full.clone());
+        let road = sug.entry.road_address_with_detail(&detail_full);
         let eng = sug.entry.english_road_address();
         let j = sug.entry.jibun_address();
         let mgmt = sug.entry.mgmt_no();
@@ -2114,6 +2450,7 @@ fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) 
         } else {
             sug.entry.building_name_registry()
         };
+        let keys = compute_group_keys(Some(&mgmt), detail_parsed.as_ref(), &detail_full);
         out.write_all(b"{\"road_address\":")?;
         write_json_str(out, &road)?;
         out.write_all(b",\"english_address\":")?;
@@ -2134,6 +2471,18 @@ fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) 
         write_json_str(out, sug.entry.admin_dong_name())?;
         out.write_all(b",\"building_name\":")?;
         write_json_str(out, bldg)?;
+        out.write_all(b",\"detail\":")?;
+        write_json_str(out, &detail_full)?;
+        out.write_all(b",\"detail_other\":")?;
+        write_json_str(out, &detail_other)?;
+        out.write_all(b",\"building_key\":")?;
+        write_json_opt_str(out, keys.building_key.as_deref())?;
+        out.write_all(b",\"delivery_key\":")?;
+        write_json_opt_str(out, keys.delivery_key.as_deref())?;
+        out.write_all(b",\"delivery_state\":")?;
+        write_json_str(out, keys.delivery_state)?;
+        out.write_all(b",\"dup_key\":")?;
+        write_json_opt_str(out, keys.delivery_key.as_deref())?;
         write!(out, ",\"score\":{:.4},\"reasons\":[", sug.score)?;
         for (ri, r) in sug.reasons.iter().enumerate() {
             if ri > 0 {
@@ -2146,30 +2495,22 @@ fn write_suggestions_json(out: &mut impl Write, suggestions: &[Suggestion<'_>]) 
     Ok(())
 }
 
-fn detect_encoding(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\xef\xbb\xbf") {
-        "UTF-8 (BOM)"
-    } else if std::str::from_utf8(bytes).is_ok() {
-        "UTF-8"
-    } else {
-        "CP949"
-    }
-}
-
 fn guess_delim_mode(text: &str) -> DelimMode {
     let mut non_empty = 0usize;
     let mut tab_lines = 0usize;
-    let mut comma_cols = Vec::new();
+    let mut first_line_has_comma = false;
     for line in text.lines() {
         let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
+        if non_empty == 0 && trimmed.contains(',') {
+            first_line_has_comma = true;
+        }
         non_empty += 1;
         if trimmed.contains('\t') {
             tab_lines += 1;
         }
-        comma_cols.push(parse_csv_line(trimmed).len());
         if non_empty >= 10 {
             break;
         }
@@ -2180,56 +2521,108 @@ fn guess_delim_mode(text: &str) -> DelimMode {
     if tab_lines * 2 >= non_empty {
         return DelimMode::Tsv;
     }
-    if let Some(&first) = comma_cols.first() {
-        if first >= 2 && comma_cols.iter().all(|&c| c == first) {
-            return DelimMode::Csv;
+    // 셀 내부 줄바꿈이 있는 정상 CSV도 정확히 판별하도록 CSV 레코드 단위로 앞 10행을 시험한다.
+    let mut comma_cols = Vec::new();
+    let probe = visit_table_rows(text, DelimMode::Csv, |_, _, cells| {
+        if cells.iter().all(|c| c.trim().is_empty()) {
+            return true;
+        }
+        comma_cols.push(cells.len());
+        comma_cols.len() < 10
+    });
+    match probe {
+        Ok(()) => {
+            if let Some(&first) = comma_cols.first() {
+                if first >= 2 && comma_cols.iter().all(|&c| c == first) {
+                    return DelimMode::Csv;
+                }
+            }
+        }
+        Err(_) => {
+            // 쉼표 구분 표로 보이지만 따옴표가 닫히지 않았거나 열 한도를 넘은 경우:
+            // 호출부가 CSV 오류를 바로 알릴 수 있게 Csv로 돌려준다.
+            if comma_cols.first().is_some_and(|&c| c >= 2) || first_line_has_comma {
+                return DelimMode::Csv;
+            }
         }
     }
     DelimMode::Lines
 }
 
 /// 전체 행 벡터를 메모리에 복제하지 않고 행 단위로 스트리밍 방문한다.
-/// 콜백이 `false`를 돌려주면 즉시 순회를 멈춘다.
-fn visit_table_rows(text: &str, mode: DelimMode, mut on_row: impl FnMut(&[&str]) -> bool) {
+///
+/// 콜백은 `(시작_물리_행, 끝_물리_행, 열_슬라이스)`를 받으며 `false`를 돌려주면 즉시 순회를 멈춘다.
+/// CSV에서 따옴표가 닫히지 않은 채 끝나거나, TSV·CSV의 열 수가 [`excel::MAX_COLS`]를 넘으면
+/// 시작 행 번호와 함께 `Err`를 돌려준다.
+fn visit_table_rows(
+    text: &str,
+    mode: DelimMode,
+    mut on_row: impl FnMut(usize, usize, &[&str]) -> bool,
+) -> std::result::Result<(), String> {
     match mode {
         DelimMode::Lines => {
-            for line in text.lines() {
-                let cell = line.trim_end_matches('\r').trim_start_matches('\u{feff}');
-                if !on_row(&[cell]) {
+            for (idx, line) in text.lines().enumerate() {
+                let line_no = idx + 1;
+                let mut cell = line.trim_end_matches('\r');
+                if idx == 0 {
+                    cell = cell.strip_prefix('\u{feff}').unwrap_or(cell);
+                }
+                if !on_row(line_no, line_no, &[cell]) {
                     break;
                 }
             }
+            Ok(())
         }
         DelimMode::Tsv => {
             let mut cells: Vec<&str> = Vec::new();
-            for line in text.lines() {
+            for (idx, line) in text.lines().enumerate() {
+                let line_no = idx + 1;
+                let mut clean = line.trim_end_matches('\r');
+                if idx == 0 {
+                    clean = clean.strip_prefix('\u{feff}').unwrap_or(clean);
+                }
                 cells.clear();
-                cells.extend(
-                    line.trim_end_matches('\r')
-                        .trim_start_matches('\u{feff}')
-                        .split('\t'),
-                );
-                if !on_row(&cells) {
+                cells.extend(clean.split('\t'));
+                if !fit_column_limit(&mut cells) {
+                    return Err(format!(
+                        "TSV {line_no}행의 열 수({}열)가 지원 한도({}열)를 넘었습니다",
+                        cells.len(),
+                        excel::MAX_COLS
+                    ));
+                }
+                if !on_row(line_no, line_no, &cells) {
                     break;
                 }
             }
+            Ok(())
         }
         DelimMode::Csv => {
             let text = text.strip_prefix('\u{feff}').unwrap_or(text);
             let mut row: Vec<String> = Vec::new();
             let mut field = String::new();
             let mut in_quotes = false;
+            let mut phys_line = 1usize;
+            let mut record_start_line = 1usize;
+            let mut quote_start_line = 1usize;
+            let mut at_record_start = true;
             let mut chars = text.chars().peekable();
 
-            let flush_row =
-                |row: &mut Vec<String>, on_row: &mut dyn FnMut(&[&str]) -> bool| -> bool {
-                    let refs: Vec<&str> = row.iter().map(String::as_str).collect();
-                    let cont = on_row(&refs);
-                    row.clear();
-                    cont
-                };
+            let flush_row = |start_line: usize,
+                             end_line: usize,
+                             row: &mut Vec<String>,
+                             on_row: &mut dyn FnMut(usize, usize, &[&str]) -> bool|
+             -> bool {
+                let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+                let cont = on_row(start_line, end_line, &refs);
+                row.clear();
+                cont
+            };
 
             while let Some(c) = chars.next() {
+                if at_record_start {
+                    record_start_line = phys_line;
+                    at_record_start = false;
+                }
                 if in_quotes {
                     match c {
                         '"' => {
@@ -2240,11 +2633,26 @@ fn visit_table_rows(text: &str, mode: DelimMode, mut on_row: impl FnMut(&[&str])
                                 in_quotes = false;
                             }
                         }
+                        '\r' => {
+                            field.push('\r');
+                            if chars.peek() == Some(&'\n') {
+                                chars.next();
+                                field.push('\n');
+                            }
+                            phys_line += 1;
+                        }
+                        '\n' => {
+                            field.push('\n');
+                            phys_line += 1;
+                        }
                         _ => field.push(c),
                     }
                 } else {
                     match c {
-                        '"' if field.is_empty() => in_quotes = true,
+                        '"' if field.is_empty() => {
+                            in_quotes = true;
+                            quote_start_line = phys_line;
+                        }
                         ',' => {
                             row.push(std::mem::take(&mut field));
                         }
@@ -2253,40 +2661,81 @@ fn visit_table_rows(text: &str, mode: DelimMode, mut on_row: impl FnMut(&[&str])
                                 chars.next();
                             }
                             row.push(std::mem::take(&mut field));
-                            if !flush_row(&mut row, &mut on_row) {
-                                return;
+                            let end_line = phys_line;
+                            phys_line += 1;
+                            at_record_start = true;
+                            if !fit_column_limit(&mut row) {
+                                return Err(csv_column_limit_error(record_start_line));
+                            }
+                            if !flush_row(record_start_line, end_line, &mut row, &mut on_row) {
+                                return Ok(());
                             }
                         }
                         '\n' => {
                             row.push(std::mem::take(&mut field));
-                            if !flush_row(&mut row, &mut on_row) {
-                                return;
+                            let end_line = phys_line;
+                            phys_line += 1;
+                            at_record_start = true;
+                            if !fit_column_limit(&mut row) {
+                                return Err(csv_column_limit_error(record_start_line));
+                            }
+                            if !flush_row(record_start_line, end_line, &mut row, &mut on_row) {
+                                return Ok(());
                             }
                         }
                         _ => field.push(c),
                     }
                 }
             }
+            if in_quotes {
+                return Err(format!(
+                    "CSV {quote_start_line}행에서 열린 따옴표(\")가 파일 끝까지 닫히지 않았습니다"
+                ));
+            }
             if !field.is_empty() || !row.is_empty() {
                 row.push(field);
-                let _ = flush_row(&mut row, &mut on_row);
+                if !fit_column_limit(&mut row) {
+                    return Err(csv_column_limit_error(record_start_line));
+                }
+                let _ = flush_row(record_start_line, phys_line, &mut row, &mut on_row);
             }
+            Ok(())
         }
     }
 }
 
-/// RFC 4180 스타일 CSV 파서 (단일 줄 검사·테스트용).
-fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    visit_table_rows(text, DelimMode::Csv, |cells| {
-        rows.push(cells.iter().map(|s| (*s).to_owned()).collect());
-        true
-    });
-    rows
+/// 열 수를 [`excel::MAX_COLS`] 안으로 맞춘다. 한도 밖 칸이 모두 비어 있으면 잘라 내고
+/// `true`를, 값이 있는 칸이 남아 있으면(잘라 내면 값을 잃으므로) `false`를 돌려준다.
+fn fit_column_limit<T: AsRef<str>>(cells: &mut Vec<T>) -> bool {
+    if cells.len() <= excel::MAX_COLS {
+        return true;
+    }
+    if cells[excel::MAX_COLS..]
+        .iter()
+        .any(|c| !c.as_ref().is_empty())
+    {
+        return false;
+    }
+    cells.truncate(excel::MAX_COLS);
+    true
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
-    parse_csv_rows(line).into_iter().next().unwrap_or_default()
+fn csv_column_limit_error(record_start_line: usize) -> String {
+    format!(
+        "CSV {record_start_line}행의 열 수가 지원 한도({}열)를 넘었습니다",
+        excel::MAX_COLS
+    )
+}
+
+/// RFC 4180 스타일 CSV 파서 (테스트용).
+#[cfg(test)]
+fn parse_csv_rows(text: &str) -> std::result::Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    visit_table_rows(text, DelimMode::Csv, |_, _, cells| {
+        rows.push(cells.iter().map(|s| (*s).to_owned()).collect());
+        true
+    })?;
+    Ok(rows)
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -2431,16 +2880,24 @@ fn parse_json_string_iter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) 
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
-                    }
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    if let Some(ch) = char::from_u32(code) {
+                    let code = parse_json_hex4(chars)?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if chars.next() == Some('\\') && chars.next() == Some('u') {
+                            let low = parse_json_hex4(chars)?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                            }
+                        }
+                    } else if let Some(ch) = char::from_u32(code) {
                         out.push(ch);
                     }
                 }
@@ -2450,6 +2907,139 @@ fn parse_json_string_iter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) 
         }
     }
     None
+}
+
+fn parse_json_hex4(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
+    let mut hex = String::with_capacity(4);
+    for _ in 0..4 {
+        hex.push(chars.next()?);
+    }
+    u32::from_str_radix(&hex, 16).ok()
+}
+
+/// `/api/export/xlsx` JSON 본문(`{"headers":[...],"rows":[[...]]}`)을 파싱한다.
+fn parse_export_table_json(
+    s: &str,
+) -> std::result::Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let mut chars = s.chars().peekable();
+    skip_json_ws(&mut chars);
+    if chars.next() != Some('{') {
+        return Err("내보내기 JSON 형식이 올바르지 않습니다".to_owned());
+    }
+    let mut headers: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    loop {
+        skip_json_ws(&mut chars);
+        match chars.peek().copied() {
+            Some('}') => {
+                chars.next();
+                break;
+            }
+            None => return Err("내보내기 JSON이 닫히지 않았습니다".to_owned()),
+            _ => {}
+        }
+        let key = parse_json_string_iter(&mut chars)
+            .ok_or_else(|| "내보내기 JSON 키를 읽지 못했습니다".to_owned())?;
+        skip_json_ws(&mut chars);
+        if chars.next() != Some(':') {
+            return Err("내보내기 JSON 콜론(:)이 빠졌습니다".to_owned());
+        }
+        skip_json_ws(&mut chars);
+        match key.as_str() {
+            "headers" => {
+                headers = parse_json_string_array(&mut chars)?;
+            }
+            "rows" => {
+                if chars.next() != Some('[') {
+                    return Err("내보내기 rows가 배열이 아닙니다".to_owned());
+                }
+                loop {
+                    skip_json_ws(&mut chars);
+                    match chars.peek().copied() {
+                        Some(']') => {
+                            chars.next();
+                            break;
+                        }
+                        None => return Err("내보내기 rows 배열이 닫히지 않았습니다".to_owned()),
+                        _ => {}
+                    }
+                    rows.push(parse_json_string_array(&mut chars)?);
+                    skip_json_ws(&mut chars);
+                    match chars.peek().copied() {
+                        Some(',') => {
+                            chars.next();
+                        }
+                        Some(']') => {
+                            chars.next();
+                            break;
+                        }
+                        _ => return Err("내보내기 rows 배열 구분자가 잘못되었습니다".to_owned()),
+                    }
+                }
+            }
+            _ => {
+                return Err(format!("내보내기 JSON에 알 수 없는 필드가 있습니다: {key}"));
+            }
+        }
+        skip_json_ws(&mut chars);
+        match chars.peek().copied() {
+            Some(',') => {
+                chars.next();
+            }
+            Some('}') => {
+                chars.next();
+                break;
+            }
+            _ => return Err("내보내기 JSON 객체 구분자가 잘못되었습니다".to_owned()),
+        }
+    }
+    Ok((headers, rows))
+}
+
+fn parse_json_string_array(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> std::result::Result<Vec<String>, String> {
+    if chars.next() != Some('[') {
+        return Err("내보내기 JSON 문자열 배열이 아닙니다".to_owned());
+    }
+    let mut out = Vec::new();
+    loop {
+        skip_json_ws(chars);
+        match chars.peek().copied() {
+            Some(']') => {
+                chars.next();
+                break;
+            }
+            None => return Err("내보내기 JSON 배열이 닫히지 않았습니다".to_owned()),
+            Some('"') => {
+                let val = parse_json_string_iter(chars)
+                    .ok_or_else(|| "내보내기 JSON 문자열을 읽지 못했습니다".to_owned())?;
+                out.push(val);
+            }
+            Some('n') => {
+                // null 셀은 빈 문자열로 받는다.
+                for expected in ['n', 'u', 'l', 'l'] {
+                    if chars.next() != Some(expected) {
+                        return Err("내보내기 JSON 값이 올바르지 않습니다".to_owned());
+                    }
+                }
+                out.push(String::new());
+            }
+            _ => return Err("내보내기 JSON 셀 값이 문자열이 아닙니다".to_owned()),
+        }
+        skip_json_ws(chars);
+        match chars.peek().copied() {
+            Some(',') => {
+                chars.next();
+            }
+            Some(']') => {
+                chars.next();
+                break;
+            }
+            _ => return Err("내보내기 JSON 배열 구분자가 잘못되었습니다".to_owned()),
+        }
+    }
+    Ok(out)
 }
 
 /// 평탄한 JSON 객체에서 지정한 불리언 필드(`true` 또는 `"true"`)를 읽는다.
@@ -2602,7 +3192,7 @@ C003,가나다로 15-3
     #[test]
     fn csv_parser_keeps_commas_inside_quotes() {
         let csv = "id,address,memo\n1,\"서울특별시 가상구 가나다로 15-3, 101동\",메모\n2,\"가나다로 12\",ok\n";
-        let rows = parse_csv_rows(csv);
+        let rows = parse_csv_rows(csv).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1][1], "서울특별시 가상구 가나다로 15-3, 101동");
         assert_eq!(rows[1][2], "메모");
@@ -3710,6 +4300,375 @@ Sec-Fetch-Site: same-origin
         eprintln!(
             "사전: 이어진 항목 1개 → {}행 적용, DB에 없는 항목 1개 → 적용 0행",
             same_input_rows.len()
+        );
+    }
+
+    #[test]
+    fn rejects_unclosed_csv_quote_and_column_limit_while_preserving_multiline_originals() {
+        let state = sample_state();
+
+        // 1. 닫히지 않은 CSV 따옴표는 시작 행 번호와 함께 400 오류를 낸다.
+        let unclosed_csv = "고객번호,주소,메모\nC001,가나다로 12,정상\nC002,\"가나다로 15-3\nC003,가나다로 12,다음행\n";
+        let err_parse = parse_csv_rows(unclosed_csv).unwrap_err();
+        assert!(err_parse.contains("3행"), "{err_parse}");
+        assert_eq!(guess_delim_mode(unclosed_csv), DelimMode::Csv);
+
+        for ep in ["/api/decode", "/api/batch"] {
+            let resp = dispatch(
+                &Request {
+                    method: "POST".into(),
+                    path: ep.into(),
+                    query: if ep == "/api/batch" {
+                        "mode=csv&col=1&header=1".into()
+                    } else {
+                        String::new()
+                    },
+                    body: unclosed_csv.as_bytes().to_vec(),
+                },
+                &state,
+            );
+            assert_eq!(resp.status, 400, "{ep}");
+            let body = String::from_utf8(resp.body).unwrap();
+            assert!(body.contains("3행") && body.contains("따옴표"), "{body}");
+        }
+
+        // 2. CSV·TSV 열 한도(512열) 밖 칸이 모두 비어 있으면 값을 잃지 않으므로 그대로 읽는다.
+        let trailing_csv = format!("가나다로 12{}\n", ",".repeat(excel::MAX_COLS + 20));
+        let trailing_rows = parse_csv_rows(&trailing_csv).unwrap();
+        assert_eq!(trailing_rows[0].len(), excel::MAX_COLS);
+        assert_eq!(trailing_rows[0][0], "가나다로 12");
+        let mut trailing_tsv: Vec<&str> = vec!["가나다로 12"];
+        trailing_tsv.extend(std::iter::repeat_n("", excel::MAX_COLS + 20));
+        assert!(fit_column_limit(&mut trailing_tsv));
+        assert_eq!(trailing_tsv.len(), excel::MAX_COLS);
+
+        // 한도 밖 칸에 값이 있으면 행 번호와 함께 400 오류를 낸다.
+        let over_csv = format!("{}\n", vec!["x"; excel::MAX_COLS + 1].join(","));
+        let over_csv_resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=csv&col=0".into(),
+                body: over_csv.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(over_csv_resp.status, 400);
+        let over_csv_body = String::from_utf8(over_csv_resp.body).unwrap();
+        assert!(
+            over_csv_body.contains("1행") && over_csv_body.contains("512"),
+            "{over_csv_body}"
+        );
+
+        let over_tsv = format!("a\tb\n{}\n", vec!["x"; excel::MAX_COLS + 1].join("\t"));
+        let over_tsv_resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/decode".into(),
+                query: "mode=tsv".into(),
+                body: over_tsv.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(over_tsv_resp.status, 400);
+        let over_tsv_body = String::from_utf8(over_tsv_resp.body).unwrap();
+        assert!(
+            over_tsv_body.contains("2행") && over_tsv_body.contains("512"),
+            "{over_tsv_body}"
+        );
+
+        // 3. 정상 셀 내부 줄바꿈(\n), 이스케이프 따옴표(""), 앞뒤 공백은 원본 그대로 보존된다.
+        let valid_csv = " 고객번호 ,주소,메모\n\
+            \" C001 \",\"  서울특별시 가상구\n가나다로 15-3, 3층  \",\"문 앞 \"\"안전\"\"\n배송\"\n\
+            C002,가나다로 12,단일행\n";
+        assert_eq!(guess_delim_mode(valid_csv), DelimMode::Csv);
+
+        let batch = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=csv&col=1&header=1".into(),
+                body: valid_csv.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(batch.status, 200);
+        let b_str = String::from_utf8(batch.body).unwrap();
+        assert!(b_str.contains("\"total\":2"), "{b_str}");
+        assert!(b_str.contains("\"confirmed\":2"), "{b_str}");
+        // 원본 헤더·원본 셀 앞뒤 공백·줄바꿈·따옴표 보존 및 물리 행 번호(2행·4행) 확인
+        assert!(
+            b_str.contains("\"orig_headers\":[\" 고객번호 \",\"주소\",\"메모\"]"),
+            "{b_str}"
+        );
+        assert!(
+            b_str.contains("\"orig\":[\" C001 \",\"  서울특별시 가상구\\n가나다로 15-3, 3층  \",\"문 앞 \\\"안전\\\"\\n배송\"]"),
+            "{b_str}"
+        );
+        assert!(b_str.contains("{\"src_row\":2,"), "{b_str}");
+        assert!(b_str.contains("{\"src_row\":5,"), "{b_str}");
+
+        // 4. JSON 형식 /api/export/xlsx 왕복에서도 앞뒤 공백과 셀 내부 줄바꿈이 그대로 살아 남는다.
+        let export_json =
+            r#"{"headers":[" 고객번호 ","메모"],"rows":[[" C001 ","첫째줄\n둘째줄  "]]}"#;
+        let exp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/export/xlsx".into(),
+                query: "sheet=보존확인".into(),
+                body: export_json.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(exp.status, 200);
+        let round = excel::read_xlsx_rows(&exp.body, Some("보존확인"), 10).unwrap();
+        assert_eq!(round.rows[0], vec![" 고객번호 ", "메모"]);
+        assert_eq!(round.rows[1], vec![" C001 ", "첫째줄\n둘째줄  "]);
+    }
+
+    #[test]
+    fn rejects_missing_xlsx_sheet_and_reports_corrupted_cp949_in_api() {
+        let state = sample_state();
+
+        // 1. 없는 시트 이름 요청 시 첫 시트로 대체하지 않고 있는 시트 목록과 함께 400 오류를 낸다.
+        let headers = vec!["주문번호".to_owned(), "주소".to_owned()];
+        let rows = vec![vec!["ORD-1".to_owned(), "가나다로 12".to_owned()]];
+        let xlsx = excel::write_xlsx_bytes("고객_12월", &headers, &rows).unwrap();
+        for ep in ["/api/decode", "/api/batch"] {
+            let resp = dispatch(
+                &Request {
+                    method: "POST".into(),
+                    path: ep.into(),
+                    query: "sheet=%EC%97%86%EB%8A%94%EC%8B%9C%ED%8A%B8&col=1&header=1".into(),
+                    body: xlsx.clone(),
+                },
+                &state,
+            );
+            assert_eq!(resp.status, 400, "{ep}");
+            let body = String::from_utf8(resp.body).unwrap();
+            assert!(
+                body.contains("없는시트") && body.contains("고객_12월"),
+                "{body}"
+            );
+        }
+
+        // 2. 손상된 CP949 바이트:
+        //    1행: 정상 CP949 "가나다로 12"
+        //    2행: 0xFF 0xFE (UTF-8·CP949 모두 무효)
+        let mut broken = Vec::new();
+        broken.extend_from_slice(b"\xb0\xa1\xb3\xaa\xb4\xd9\xb7\xce 12\n");
+        broken.extend_from_slice(b"\xff\xfe bad\n");
+
+        // /api/decode는 미리보기와 함께 손상 행 수·첫 위치를 알린다.
+        let dec = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/decode".into(),
+                query: "mode=lines".into(),
+                body: broken.clone(),
+            },
+            &state,
+        );
+        assert_eq!(dec.status, 200);
+        let dec_str = String::from_utf8(dec.body).unwrap();
+        assert!(dec_str.contains("\"encoding\":\"CP949\""), "{dec_str}");
+        assert!(
+            dec_str.contains("\"encoding_errors\":{\"count\":1,\"first_line\":2"),
+            "{dec_str}"
+        );
+
+        // /api/batch는 기본으로 400 오류를 내고 손상 행 수·첫 위치를 알린다.
+        let batch_strict = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines".into(),
+                body: broken.clone(),
+            },
+            &state,
+        );
+        assert_eq!(batch_strict.status, 400);
+        let strict_str = String::from_utf8(batch_strict.body).unwrap();
+        assert!(
+            strict_str.contains("1개 행") && strict_str.contains("2행"),
+            "{strict_str}"
+        );
+
+        // allow_lossy=1이면 손상 행만 인코딩 오류 표시로 분리하고 정상 행은 계속 처리한다.
+        let batch_lossy = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines&allow_lossy=1".into(),
+                body: broken,
+            },
+            &state,
+        );
+        assert_eq!(batch_lossy.status, 200);
+        let lossy_str = String::from_utf8(batch_lossy.body).unwrap();
+        assert!(lossy_str.contains("\"confirmed\":1"), "{lossy_str}");
+        assert!(
+            lossy_str.contains("\"encoding_error_rows\":1"),
+            "{lossy_str}"
+        );
+        assert!(lossy_str.contains("\"encoding_error\":true"), "{lossy_str}");
+        assert!(lossy_str.contains("인코딩 손상 행 (2행"), "{lossy_str}");
+    }
+
+    #[test]
+    fn separates_unparsed_delivery_points_and_matches_auto_and_manual_keys() {
+        // 1. 미해석 상세(`별관 접수처` vs `본관 접수처`):
+        //    정제 상세주소에 원문 꼬리를 보존하고, 같은 건물 그룹으로는 묶이되 같은 배송 지점으로는 묶지 않는다.
+        let state = sample_state();
+        let body = "서울특별시 가상구 가나다로 15-3 별관 접수처\n\
+                    서울특별시 가상구 가나다로 15-3 본관 접수처\n\
+                    서울특별시 가상구 가나다로 15-3 1층 별관 접수처\n\
+                    서울특별시 가상구 가나다로 15-3 1층 본관 접수처\n";
+        let resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines".into(),
+                body: body.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(resp.status, 200);
+        let json = String::from_utf8(resp.body).unwrap();
+        assert!(json.contains("\"detail\":\"별관 접수처\""), "{json}");
+        assert!(json.contains("\"detail\":\"본관 접수처\""), "{json}");
+        assert!(json.contains("\"detail\":\"1층 별관 접수처\""), "{json}");
+        assert!(json.contains("\"detail\":\"1층 본관 접수처\""), "{json}");
+        assert!(json.contains("\"building_groups\":1"), "{json}");
+        assert!(json.contains("\"building_rows\":4"), "{json}");
+        assert!(json.contains("\"duplicate_groups\":0"), "{json}");
+        assert!(json.contains("\"duplicate_rows\":0"), "{json}");
+        assert!(json.contains("\"delivery_needs_check\":4"), "{json}");
+
+        // 같은 건물에 다른 주문이 없으면 미해석 상세가 있어도 확인 대상으로 세지 않는다.
+        let single = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines".into(),
+                body:
+                    "서울특별시 가상구 가나다로 15-3 별관 접수처\n서울특별시 가상구 가나다로 12\n"
+                        .as_bytes()
+                        .to_vec(),
+            },
+            &state,
+        );
+        let single_json = String::from_utf8(single.body).unwrap();
+        assert!(
+            single_json.contains("\"delivery_state\":\"needs_check\""),
+            "{single_json}"
+        );
+        assert!(
+            single_json.contains("\"delivery_needs_check\":0"),
+            "{single_json}"
+        );
+        assert!(
+            json.contains("\"delivery_state\":\"needs_check\""),
+            "{json}"
+        );
+        assert!(json.contains("\"delivery_key\":null"), "{json}");
+
+        // 2. 자동 승인 행, 모호 수동 후보 선택 행, 2층 추천 채택 행이 모두 서버의 같은 키를 공유한다.
+        let mut db = AddressDb::new();
+        db.add_text(
+            "119902000001|중앙로|Jungang-ro|01|서울특별시|Seoul|가상구|Gasang-gu|가상동|Gasang-dong|1|101|0||||\n\
+             119903000001|중앙로|Jungang-ro|01|서울특별시|Seoul|누리구|Nuri-gu|누리동|Nuri-dong|1|101|0||||\n",
+            "road_code.txt",
+        )
+        .unwrap();
+        db.add_text(
+            "1199020100100010000000001|119902000001|01|0|10|0|09801||||0\n\
+             1199030100100010000000001|119903000001|01|0|10|0|09802||||0\n",
+            "address.txt",
+        )
+        .unwrap();
+        db.build_index();
+        let stats = db.stats();
+        let multi_state = Arc::new(AppState {
+            live: RwLock::new(LiveDb {
+                db: Arc::new(db),
+                stats,
+                load_ms: 1,
+                is_sample: true,
+            }),
+            dict: RwLock::new(UserDict::in_memory()),
+            source_label: "multi".to_owned(),
+            cache_path: None,
+            from_cache: false,
+            allowed_host: "127.0.0.1".to_owned(),
+            updater: Mutex::new(UpdateManager::default()),
+        });
+
+        let expected_bkey = "1199020100100010000000001";
+        let expected_dkey = "1199020100100010000000001|h:101";
+
+        // (a) 자동 승인(확정) 행
+        let auto_resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/search".into(),
+                query: String::new(),
+                body: r#"{"query":"서울특별시 가상구 중앙로 10 101호"}"#.as_bytes().to_vec(),
+            },
+            &multi_state,
+        );
+        let auto_json = String::from_utf8(auto_resp.body).unwrap();
+        assert!(
+            auto_json.contains("\"status_key\":\"confirmed\""),
+            "{auto_json}"
+        );
+        assert!(
+            auto_json.contains(&format!("\"building_key\":\"{expected_bkey}\"")),
+            "{auto_json}"
+        );
+        assert!(
+            auto_json.contains(&format!("\"delivery_key\":\"{expected_dkey}\"")),
+            "{auto_json}"
+        );
+
+        // (b) 모호 행의 후보 객체(수동 선택용)
+        let amb_resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/search".into(),
+                query: String::new(),
+                body: r#"{"query":"중앙로 10 101호"}"#.as_bytes().to_vec(),
+            },
+            &multi_state,
+        );
+        let amb_json = String::from_utf8(amb_resp.body).unwrap();
+        assert!(
+            amb_json.contains("\"status_key\":\"ambiguous\""),
+            "{amb_json}"
+        );
+        assert!(
+            amb_json.contains(&format!(
+                "\"building_key\":\"{expected_bkey}\",\"delivery_key\":\"{expected_dkey}\",\"delivery_state\":\"exact\""
+            )),
+            "{amb_json}"
+        );
+
+        // (c) 2층 유연 추천 객체(`/api/suggest`)
+        let sug_resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/suggest".into(),
+                query: "limit=5".into(),
+                body: r#"{"query":"서울특별시 가상구 증앙로 10 101호"}"#.as_bytes().to_vec(),
+            },
+            &multi_state,
+        );
+        let sug_json = String::from_utf8(sug_resp.body).unwrap();
+        assert!(
+            sug_json.contains(&format!(
+                "\"detail\":\"101호\",\"detail_other\":\"\",\"building_key\":\"{expected_bkey}\",\"delivery_key\":\"{expected_dkey}\",\"delivery_state\":\"exact\""
+            )),
+            "{sug_json}"
         );
     }
 }

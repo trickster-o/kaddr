@@ -49,5 +49,5 @@ pub use manifest::{
     is_older_base_date, load_manifest_from_dir, parse_manifest_text, verify_counts,
 };
 pub use model::{BuildingLevel, ChangeCode, EmdKind, ExtraInfo, Jibun, RoadAddress, RoadCode};
-pub use parse::FileKind;
+pub use parse::{DecodeReport, FileKind, TextEncoding, decode_checked};
 pub use search::{Code, MAX_CANDIDATES, MatchResult, Status, Suggestion, parse_building_number};

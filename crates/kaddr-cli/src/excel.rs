@@ -12,7 +12,10 @@ use flate2::write::DeflateEncoder;
 
 const MAX_ZIP_ENTRIES: usize = 256;
 const MAX_ENTRY_UNCOMPRESSED: usize = 32 * 1024 * 1024;
-const MAX_SHARED_STRINGS: usize = 500_000;
+/// 시트 하나에서 허용하는 최대 열 수.
+pub const MAX_COLS: usize = 512;
+/// `xl/sharedStrings.xml`에서 허용하는 최대 공유 문자열 수.
+pub const MAX_SHARED_STRINGS: usize = 500_000;
 
 /// 업로드된 바이트가 `.xlsx`(ZIP) 파일인지 판별한다.
 pub fn is_xlsx_bytes(bytes: &[u8]) -> bool {
@@ -36,11 +39,30 @@ pub struct ExcelTable {
     pub truncated: bool,
 }
 
-/// `.xlsx` 바이트에서 지정한 시트(없으면 첫 번째 시트)의 행을 최대 `max_rows`건 읽는다.
+/// `.xlsx` 바이트에서 지정한 시트(지정하지 않으면 첫 번째 시트)의 행을 최대 `max_rows`건 읽는다.
+///
+/// 시트 이름을 지정했는데 해당 시트가 없으면 사용 가능한 시트 목록과 함께 오류를 반환한다.
+/// 열 수([`MAX_COLS`])나 공유 문자열 수([`MAX_SHARED_STRINGS`]) 한도를 넘겨도 빈 값으로 넘기지 않고 오류를 반환한다.
 pub fn read_xlsx_rows(
     bytes: &[u8],
     requested_sheet: Option<&str>,
     max_rows: usize,
+) -> Result<ExcelTable, String> {
+    read_xlsx_rows_with_limits(
+        bytes,
+        requested_sheet,
+        max_rows,
+        MAX_COLS,
+        MAX_SHARED_STRINGS,
+    )
+}
+
+fn read_xlsx_rows_with_limits(
+    bytes: &[u8],
+    requested_sheet: Option<&str>,
+    max_rows: usize,
+    max_cols_limit: usize,
+    max_shared_strings: usize,
 ) -> Result<ExcelTable, String> {
     let entries = parse_zip_entries(bytes)?;
 
@@ -55,22 +77,30 @@ pub fn read_xlsx_rows(
     }
 
     let sheet_names: Vec<String> = sheets.iter().map(|(name, _)| name.clone()).collect();
-    let (active_sheet, sheet_path) = requested_sheet
-        .filter(|s| !s.is_empty())
-        .and_then(|req| sheets.iter().find(|(n, _)| n == req))
-        .unwrap_or(&sheets[0])
-        .clone();
+    let (active_sheet, sheet_path) = match requested_sheet.filter(|s| !s.is_empty()) {
+        Some(req) => sheets
+            .iter()
+            .find(|(n, _)| n == req)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "요청한 시트 `{req}`를 찾을 수 없습니다 (사용 가능한 시트: {})",
+                    sheet_names.join(", ")
+                )
+            })?,
+        None => sheets[0].clone(),
+    };
 
     let shared_strings = match read_zip_text(&entries, bytes, "xl/sharedStrings.xml")? {
-        Some(xml) => parse_shared_strings(&xml),
-        None => Vec::new(),
+        Some(xml) => parse_shared_strings(&xml, max_shared_strings),
+        None => SharedStrings::default(),
     };
 
     let sheet_xml = read_zip_text(&entries, bytes, &sheet_path)?
         .ok_or_else(|| format!("시트 파일 `{sheet_path}`를 찾을 수 없습니다"))?;
 
     let (rows, row_numbers, total_non_empty_rows, max_cols, truncated) =
-        parse_worksheet(&sheet_xml, &shared_strings, max_rows);
+        parse_worksheet(&sheet_xml, &shared_strings, max_rows, max_cols_limit)?;
 
     Ok(ExcelTable {
         sheet_names,
@@ -774,8 +804,21 @@ fn collect_t_runs(fragment: &str) -> String {
     out
 }
 
-fn parse_shared_strings(xml: &str) -> Vec<String> {
+/// `xl/sharedStrings.xml`에서 읽은 공유 문자열. 한도를 넘는 항목은 담지 않고 `overflow`로 표시한다.
+#[derive(Debug, Default)]
+struct SharedStrings {
+    items: Vec<String>,
+    /// 한도를 넘어 담지 못한 항목이 있는지
+    overflow: bool,
+    /// 담을 수 있는 최대 개수
+    limit: usize,
+}
+
+/// 공유 문자열을 한도(`max_shared_strings`)까지만 담는다. 한도를 넘는 항목은 버리지 않고
+/// 표시만 해 두었다가, 셀이 그 항목을 참조하면 [`parse_worksheet`]가 위치와 함께 오류를 낸다.
+fn parse_shared_strings(xml: &str, max_shared_strings: usize) -> SharedStrings {
     let mut out = Vec::new();
+    let mut overflow = false;
     let mut rest = xml;
     while let Some(pos) = rest.find("<si") {
         let after = &rest[pos + 3..];
@@ -794,13 +837,18 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
         let Some(close) = body.find("</si>") else {
             break;
         };
-        out.push(collect_t_runs(&body[..close]));
-        rest = &body[close + 5..];
-        if out.len() >= MAX_SHARED_STRINGS {
+        if out.len() >= max_shared_strings {
+            overflow = true;
             break;
         }
+        out.push(collect_t_runs(&body[..close]));
+        rest = &body[close + 5..];
     }
-    out
+    SharedStrings {
+        items: out,
+        overflow,
+        limit: max_shared_strings,
+    }
 }
 
 fn extract_tag_text<'a>(fragment: &'a str, tag: &str) -> Option<&'a str> {
@@ -817,11 +865,13 @@ fn extract_tag_text<'a>(fragment: &'a str, tag: &str) -> Option<&'a str> {
     Some(&body[..end])
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_worksheet(
     xml: &str,
-    shared_strings: &[String],
+    shared_strings: &SharedStrings,
     max_rows: usize,
-) -> (Vec<Vec<String>>, Vec<usize>, usize, usize, bool) {
+    max_cols_limit: usize,
+) -> Result<(Vec<Vec<String>>, Vec<usize>, usize, usize, bool), String> {
     let mut rows = Vec::new();
     let mut row_numbers = Vec::new();
     let mut last_row_no = 0usize;
@@ -858,6 +908,8 @@ fn parse_worksheet(
         };
         let row_body = &body[..close];
         rest = &body[close + 6..];
+        // `max_rows`를 넘은 행은 결과에 담지 않고 개수만 센다(처리 한도 초과 경고용).
+        let beyond_max_rows = rows.len() >= max_rows;
 
         let mut cells: Vec<String> = Vec::new();
         let mut crest = row_body;
@@ -887,23 +939,38 @@ fn parse_worksheet(
             };
             crest = next;
 
-            let col_idx = extract_attr(ctag, "r")
-                .and_then(cell_ref_col)
-                .unwrap_or(cells.len());
-            if col_idx >= 512 {
-                continue;
-            }
-            if cells.len() <= col_idx {
-                cells.resize(col_idx + 1, String::new());
-            }
+            let cell_ref = extract_attr(ctag, "r");
+            let col_idx = cell_ref.and_then(cell_ref_col).unwrap_or(cells.len());
 
             let cell_type = extract_attr(ctag, "t").unwrap_or("");
             let value = match cell_type {
-                "s" => extract_tag_text(cbody, "v")
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .and_then(|i| shared_strings.get(i))
-                    .cloned()
-                    .unwrap_or_default(),
+                "s" => {
+                    let raw_v = extract_tag_text(cbody, "v").unwrap_or("").trim();
+                    let idx = raw_v.parse::<usize>().map_err(|_| {
+                        let loc = cell_ref.unwrap_or("?");
+                        format!("엑셀 {row_no}행 {loc} 셀의 공유 문자열 인덱스가 올바르지 않습니다 ({raw_v:?})")
+                    })?;
+                    match shared_strings.items.get(idx) {
+                        Some(v) => v.clone(),
+                        // 결과에 담지 않는 행이면 비어 있지 않다는 것만 남긴다.
+                        None if shared_strings.overflow && beyond_max_rows => "?".to_owned(),
+                        None if shared_strings.overflow => {
+                            let loc = cell_ref.unwrap_or("?");
+                            return Err(format!(
+                                "엑셀 {row_no}행 {loc} 셀이 공유 문자열 지원 한도({}개)를 넘는 항목({}번째)을 참조합니다",
+                                shared_strings.limit,
+                                idx + 1
+                            ));
+                        }
+                        None => {
+                            let loc = cell_ref.unwrap_or("?");
+                            return Err(format!(
+                                "엑셀 {row_no}행 {loc} 셀의 공유 문자열 인덱스({idx})가 범위를 벗어났습니다 (전체 {}개)",
+                                shared_strings.items.len()
+                            ));
+                        }
+                    }
+                }
                 "inlineStr" => collect_t_runs(cbody),
                 "str" | "e" => extract_tag_text(cbody, "v")
                     .map(xml_unescape)
@@ -924,13 +991,30 @@ fn parse_worksheet(
                     }
                 }
             };
-            cells[col_idx] = value.trim().to_owned();
+            if col_idx >= max_cols_limit {
+                // 서식만 있는 빈 셀은 한도 밖이어도 잃는 값이 없으므로 건너뛴다.
+                if value.is_empty() {
+                    continue;
+                }
+                let loc = cell_ref
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{}{row_no}", col_index_to_letters(col_idx)));
+                return Err(format!(
+                    "엑셀 {row_no}행 {loc} 셀이 지원 열 한도({max_cols_limit}열)를 넘었습니다 ({}번째 열)",
+                    col_idx + 1
+                ));
+            }
+            if cells.len() <= col_idx {
+                cells.resize(col_idx + 1, String::new());
+            }
+            // 원본 셀 값의 앞뒤 공백과 줄바꿈은 내보내기 보존을 위해 그대로 유지한다.
+            cells[col_idx] = value;
         }
 
-        while cells.last().is_some_and(|s| s.trim().is_empty()) {
+        while cells.last().is_some_and(String::is_empty) {
             cells.pop();
         }
-        if cells.is_empty() {
+        if cells.iter().all(|s| s.trim().is_empty()) {
             continue;
         }
         total_non_empty += 1;
@@ -945,7 +1029,7 @@ fn parse_worksheet(
         }
     }
 
-    (rows, row_numbers, total_non_empty, max_cols, truncated)
+    Ok((rows, row_numbers, total_non_empty, max_cols, truncated))
 }
 
 #[cfg(test)]
@@ -991,5 +1075,152 @@ mod tests {
         let table = read_xlsx_rows(&bytes, None, 100).unwrap();
         assert_eq!(table.active_sheet, "예제주소");
         assert_eq!(table.rows.len(), 9);
+    }
+
+    fn build_custom_xlsx(sheets: &[(&str, &str)], shared_strings_xml: Option<&str>) -> Vec<u8> {
+        let mut sheet_entries_xml = String::new();
+        let mut rel_entries_xml = String::new();
+        let mut ct_overrides = String::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+
+        for (idx, (name, xml)) in sheets.iter().enumerate() {
+            let n = idx + 1;
+            let rid = format!("rId{n}");
+            sheet_entries_xml.push_str(&format!(
+                r#"<sheet name="{}" sheetId="{n}" r:id="{rid}"/>"#,
+                xml_escape(name)
+            ));
+            rel_entries_xml.push_str(&format!(
+                r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#
+            ));
+            ct_overrides.push_str(&format!(
+                r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+            ));
+            files.push((
+                format!("xl/worksheets/sheet{n}.xml"),
+                xml.as_bytes().to_vec(),
+            ));
+        }
+
+        let wb = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheet_entries_xml}</sheets></workbook>"#
+        );
+        let rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel_entries_xml}</Relationships>"#
+        );
+        let ct = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{ct_overrides}</Types>"#
+        );
+
+        files.push(("[Content_Types].xml".to_owned(), ct.into_bytes()));
+        files.push(("xl/workbook.xml".to_owned(), wb.into_bytes()));
+        files.push(("xl/_rels/workbook.xml.rels".to_owned(), rels.into_bytes()));
+        if let Some(ss) = shared_strings_xml {
+            files.push(("xl/sharedStrings.xml".to_owned(), ss.as_bytes().to_vec()));
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        build_zip(&refs).unwrap()
+    }
+
+    #[test]
+    fn rejects_missing_requested_sheet_and_lists_available_sheets() {
+        let s1 = r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>안내문</t></is></c></row></sheetData></worksheet>"#;
+        let s2 = r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>가나다로 12</t></is></c></row></sheetData></worksheet>"#;
+        let bytes = build_custom_xlsx(&[("안내", s1), ("고객_12월", s2)], None);
+
+        // 시트를 지정하지 않으면 기존대로 첫 시트를 읽는다.
+        let default_sheet = read_xlsx_rows(&bytes, None, 10).unwrap();
+        assert_eq!(default_sheet.active_sheet, "안내");
+
+        // 없는 시트 이름을 지정하면 첫 시트로 대체하지 않고 사용 가능한 시트 목록과 함께 오류를 낸다.
+        let err = read_xlsx_rows(&bytes, Some("고객"), 10)
+            .err()
+            .expect("missing sheet must fail");
+        assert!(err.contains("고객"), "{err}");
+        assert!(err.contains("안내") && err.contains("고객_12월"), "{err}");
+
+        // 정확한 시트 이름을 지정하면 해당 시트를 읽는다.
+        let ok = read_xlsx_rows(&bytes, Some("고객_12월"), 10).unwrap();
+        assert_eq!(ok.active_sheet, "고객_12월");
+        assert_eq!(ok.rows[0][0], "가나다로 12");
+    }
+
+    #[test]
+    fn rejects_column_limit_and_shared_string_limit_with_location() {
+        // 513번째 열 (col_idx = 512, 열 문자 "SR") → 행·셀 위치와 함께 오류
+        let col513 = col_index_to_letters(MAX_COLS);
+        let wide_sheet = format!(
+            r#"<worksheet><sheetData><row r="2"><c r="{col513}2" t="inlineStr"><is><t>초과셀</t></is></c></row></sheetData></worksheet>"#
+        );
+        let wide_xlsx = build_custom_xlsx(&[("넓은시트", &wide_sheet)], None);
+        let err = read_xlsx_rows(&wide_xlsx, None, 10)
+            .err()
+            .expect("col 513 must fail");
+        assert!(err.contains("2행") && err.contains(&col513), "{err}");
+        assert!(err.contains("512열"), "{err}");
+
+        // 서식만 있는 빈 셀은 한도 밖에 있어도 잃는 값이 없으므로 읽기를 막지 않는다.
+        let styled_sheet = format!(
+            r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>가나다로 12</t></is></c><c r="{col513}1" s="3"/></row></sheetData></worksheet>"#
+        );
+        let styled_xlsx = build_custom_xlsx(&[("서식", &styled_sheet)], None);
+        let styled = read_xlsx_rows(&styled_xlsx, None, 10).unwrap();
+        assert_eq!(styled.rows, vec![vec!["가나다로 12".to_owned()]]);
+
+        // 공유 문자열 한도 초과: 한도 안의 항목만 참조하면 그대로 읽는다.
+        let ss_xml = r#"<sst><si><t>A</t></si><si><t>B</t></si><si><t>C</t></si></sst>"#;
+        let simple_sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#;
+        let ss_xlsx = build_custom_xlsx(&[("시트1", simple_sheet)], Some(ss_xml));
+        let within = read_xlsx_rows_with_limits(&ss_xlsx, None, 10, MAX_COLS, 2).unwrap();
+        assert_eq!(within.rows[0][0], "A");
+
+        // 한도 밖 항목을 참조하는 셀은 빈 값으로 넘기지 않고 위치·한도·순번과 함께 오류를 낸다.
+        let over_sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="B2" t="s"><v>2</v></c></row></sheetData></worksheet>"#;
+        let over_xlsx = build_custom_xlsx(&[("시트1", over_sheet)], Some(ss_xml));
+        let ss_err = read_xlsx_rows_with_limits(&over_xlsx, None, 10, MAX_COLS, 2)
+            .err()
+            .expect("shared string limit must fail");
+        assert!(
+            ss_err.contains("지원 한도(2개)") && ss_err.contains("3번째") && ss_err.contains("B2"),
+            "{ss_err}"
+        );
+
+        // 결과에 담지 않는 행(`max_rows` 초과)은 개수만 세므로 한도 밖 참조로 실패하지 않는다.
+        let counted = read_xlsx_rows_with_limits(&over_xlsx, None, 1, MAX_COLS, 2).unwrap();
+        assert_eq!(counted.rows.len(), 1);
+        assert_eq!(counted.total_non_empty_rows, 2);
+        assert!(counted.truncated);
+
+        // 존재하지 않는 공유 문자열 인덱스 참조 → 빈 값으로 넘기지 않고 오류
+        let bad_idx_sheet = r#"<worksheet><sheetData><row r="3"><c r="B3" t="s"><v>9</v></c></row></sheetData></worksheet>"#;
+        let bad_idx_xlsx = build_custom_xlsx(&[("시트1", bad_idx_sheet)], Some(ss_xml));
+        let idx_err = read_xlsx_rows(&bad_idx_xlsx, None, 10)
+            .err()
+            .expect("out-of-range shared string index must fail");
+        assert!(
+            idx_err.contains("3행") && idx_err.contains("B3"),
+            "{idx_err}"
+        );
+    }
+
+    #[test]
+    fn preserves_leading_trailing_spaces_and_embedded_newlines_in_xlsx() {
+        let headers = vec![
+            " 고객명 ".to_owned(),
+            "메모\n(줄바꿈)".to_owned(),
+            "주소".to_owned(),
+        ];
+        let rows = vec![vec![
+            "  가상상점  ".to_owned(),
+            "1줄 메모\n2줄 메모".to_owned(),
+            "  서울특별시 가상구 가나다로 15-3  ".to_owned(),
+        ]];
+        let bytes = write_xlsx_bytes("원본보존", &headers, &rows).unwrap();
+        let table = read_xlsx_rows(&bytes, None, 100).unwrap();
+        assert_eq!(table.rows[0], headers);
+        assert_eq!(table.rows[1], rows[0]);
     }
 }

@@ -77,6 +77,47 @@ impl ParsedFile {
     }
 }
 
+/// 텍스트 파일 인코딩 해석 방식.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextEncoding {
+    /// UTF-8(BOM 포함)을 먼저 시도하고, 아니면 CP949로 읽는다.
+    #[default]
+    Auto,
+    /// UTF-8로 고정해 읽는다.
+    Utf8,
+    /// CP949(EUC-KR 확장)로 고정해 읽는다.
+    Cp949,
+}
+
+/// 텍스트 디코딩 결과 요약(사용한 인코딩과 손상 행 위치).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecodeReport {
+    /// 실제 사용한 인코딩 표시 이름 (`UTF-8`, `UTF-8 (BOM)`, `CP949`)
+    pub encoding: &'static str,
+    /// 대체 문자(U+FFFD)가 발생한 손상 행 수 (0이면 손상 없음)
+    pub bad_line_count: usize,
+    /// 손상이 처음 발생한 1-기반 행 번호
+    pub first_bad_line: Option<usize>,
+    /// 손상이 발생한 모든 1-기반 행 번호 (오름차순)
+    pub bad_lines: Vec<usize>,
+}
+
+impl DecodeReport {
+    /// 디코딩 손상이 하나라도 있었는지.
+    pub fn has_errors(&self) -> bool {
+        self.bad_line_count > 0
+    }
+
+    /// 손상이 있으면 위치와 사유를 담은 한국어 오류 문장을 돌려준다.
+    pub fn error_message(&self) -> Option<String> {
+        let first = self.first_bad_line?;
+        Some(format!(
+            "인코딩 오류({}): {}개 행에서 깨진 바이트가 발견되었습니다 (첫 위치: {first}행). 인코딩을 직접 선택(UTF-8/CP949)하거나 원본 파일을 확인해 주세요",
+            self.encoding, self.bad_line_count
+        ))
+    }
+}
+
 /// 파일 바이트를 문자열로 바꾼다. UTF-8 BOM은 떼어 내고, UTF-8이 아니면 CP949로 해석한다.
 pub fn decode(bytes: &[u8]) -> Cow<'_, str> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
@@ -88,6 +129,109 @@ pub fn decode(bytes: &[u8]) -> Cow<'_, str> {
             text
         }
     }
+}
+
+/// 지정한 인코딩 정책으로 바이트를 디코딩하고, 대체 문자가 발생한 손상 행 수와 위치를 함께 돌려준다.
+pub fn decode_checked(bytes: &[u8], mode: TextEncoding) -> (String, DecodeReport) {
+    let (has_bom, body) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+
+    match mode {
+        TextEncoding::Utf8 => decode_utf8_checked(body, has_bom),
+        TextEncoding::Cp949 => decode_cp949_checked(bytes),
+        TextEncoding::Auto => {
+            if has_bom {
+                // UTF-8 BOM이 명시된 파일은 UTF-8로 해석하고 깨진 바이트가 있으면 오류로 보고한다.
+                decode_utf8_checked(body, true)
+            } else if let Ok(text) = std::str::from_utf8(bytes) {
+                (
+                    text.to_owned(),
+                    DecodeReport {
+                        encoding: "UTF-8",
+                        ..DecodeReport::default()
+                    },
+                )
+            } else {
+                decode_cp949_checked(bytes)
+            }
+        }
+    }
+}
+
+fn decode_utf8_checked(body: &[u8], has_bom: bool) -> (String, DecodeReport) {
+    let label = if has_bom { "UTF-8 (BOM)" } else { "UTF-8" };
+    if let Ok(text) = std::str::from_utf8(body) {
+        return (
+            text.to_owned(),
+            DecodeReport {
+                encoding: label,
+                ..DecodeReport::default()
+            },
+        );
+    }
+    let (decoded, _had_errors) = encoding_rs::UTF_8.decode_without_bom_handling(body);
+    let bad_lines = collect_bad_lines(body, |line| std::str::from_utf8(line).is_err());
+    let report = DecodeReport {
+        encoding: label,
+        bad_line_count: bad_lines.len(),
+        first_bad_line: bad_lines.first().copied(),
+        bad_lines,
+    };
+    (decoded.into_owned(), report)
+}
+
+fn decode_cp949_checked(bytes: &[u8]) -> (String, DecodeReport) {
+    let (decoded, had_errors) = encoding_rs::EUC_KR.decode_without_bom_handling(bytes);
+    if !had_errors {
+        return (
+            decoded.into_owned(),
+            DecodeReport {
+                encoding: "CP949",
+                ..DecodeReport::default()
+            },
+        );
+    }
+    let bad_lines = collect_bad_lines(bytes, |line| {
+        encoding_rs::EUC_KR.decode_without_bom_handling(line).1
+    });
+    let report = DecodeReport {
+        encoding: "CP949",
+        bad_line_count: bad_lines.len(),
+        first_bad_line: bad_lines.first().copied(),
+        bad_lines,
+    };
+    (decoded.into_owned(), report)
+}
+
+fn collect_bad_lines(bytes: &[u8], mut is_bad: impl FnMut(&[u8]) -> bool) -> Vec<usize> {
+    let mut bad = Vec::new();
+    let mut line_no = 1usize;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let mut slice = &bytes[start..i];
+            if slice.ends_with(b"\r") {
+                slice = &slice[..slice.len() - 1];
+            }
+            if is_bad(slice) {
+                bad.push(line_no);
+            }
+            line_no += 1;
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        let mut slice = &bytes[start..];
+        if slice.ends_with(b"\r") {
+            slice = &slice[..slice.len() - 1];
+        }
+        if is_bad(slice) {
+            bad.push(line_no);
+        }
+    }
+    bad
 }
 
 /// [`decode`]와 같지만 바이트를 넘겨받는다. 큰 파일을 읽을 때 원본 바이트와 디코딩한 문자열을
@@ -634,5 +778,47 @@ mod tests {
         };
         assert!(!rows[0].is_apartment);
         assert_eq!(rows[0].postal_code, "09901");
+    }
+
+    #[test]
+    fn decode_checked_reports_corrupted_cp949_and_utf8_lines() {
+        // 정상 CP949는 오류 0건
+        let (ok_cp949, _, _) =
+            encoding_rs::EUC_KR.encode("가상구 가나다로 12\n가상구 가나다로 15-3\n");
+        let (text, report) = decode_checked(&ok_cp949, TextEncoding::Auto);
+        assert_eq!(report.encoding, "CP949");
+        assert!(!report.has_errors());
+        assert_eq!(report.bad_line_count, 0);
+        assert_eq!(report.first_bad_line, None);
+        assert!(text.contains("가나다로 15-3"));
+
+        // 2행과 4행에 CP949·UTF-8 모두 깨지는 바이트(\xFF\xFE) 포함 → 정확한 행 수와 첫 위치 보고
+        let mut broken = Vec::new();
+        broken.extend_from_slice(&encoding_rs::EUC_KR.encode("가상구 가나다로 12\n").0);
+        broken.extend_from_slice(b"\xff\xfe bad_line_2\n");
+        broken.extend_from_slice(&encoding_rs::EUC_KR.encode("가상구 가나다로 15-3\n").0);
+        broken.extend_from_slice(b"\x80 bad_line_4\n");
+        let (_text, rep) = decode_checked(&broken, TextEncoding::Auto);
+        assert_eq!(rep.encoding, "CP949");
+        assert!(rep.has_errors());
+        assert_eq!(rep.bad_line_count, 2);
+        assert_eq!(rep.first_bad_line, Some(2));
+        assert_eq!(rep.bad_lines, vec![2, 4]);
+        let msg = rep.error_message().expect("error message");
+        assert!(msg.contains("2개 행") && msg.contains("2행"), "{msg}");
+
+        // UTF-8 BOM이 있는데 깨진 바이트가 섞이면 UTF-8 오류로 보고한다.
+        let mut bad_bom = b"\xEF\xBB\xBFline1\n".to_vec();
+        bad_bom.extend_from_slice(b"\xffline2\n");
+        let (_t, bom_rep) = decode_checked(&bad_bom, TextEncoding::Auto);
+        assert_eq!(bom_rep.encoding, "UTF-8 (BOM)");
+        assert_eq!(bom_rep.bad_line_count, 1);
+        assert_eq!(bom_rep.first_bad_line, Some(2));
+
+        // 명시적 UTF-8 지정 시 CP949 바이트는 오류로 잡힌다.
+        let (_t, forced_utf8) = decode_checked(&ok_cp949, TextEncoding::Utf8);
+        assert_eq!(forced_utf8.encoding, "UTF-8");
+        assert_eq!(forced_utf8.bad_line_count, 2);
+        assert_eq!(forced_utf8.first_bad_line, Some(1));
     }
 }
