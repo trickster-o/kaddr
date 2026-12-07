@@ -239,7 +239,7 @@ impl AddressDb {
     #[doc(hidden)]
     pub fn search_with_signals(&self, input: &str) -> (MatchResult<'_>, Option<ConfidenceKey>) {
         let mut explanation = Vec::new();
-        let cleaned = noise::clean_input(input, &mut explanation);
+        let (cleaned, postal_code) = noise::clean_input_with_postal(input, &mut explanation);
         let source = cleaned.as_deref().unwrap_or(input);
         let (text, references) = strip_parentheses(source);
         for reference in references.iter().filter(|r| !r.is_empty()) {
@@ -310,7 +310,13 @@ impl AddressDb {
             alias_or_admin: admin_ri,
             ..SearchSignals::default()
         };
-        let (res, key) = self.search_tokens(&tokens, &references, &explanation, base_signals);
+        let (res, key) = self.search_tokens(
+            &tokens,
+            &references,
+            postal_code.as_deref(),
+            &explanation,
+            base_signals,
+        );
         if matches!(
             res.code,
             Code::UnknownRoad | Code::MissingRegion | Code::MultipleRegions | Code::RegionOnly
@@ -335,8 +341,13 @@ impl AddressDb {
                 if retry_signals.correction == Correction::None {
                     retry_signals.correction = worst_corr;
                 }
-                let (retry_res, retry_key) =
-                    self.search_tokens(&fixed_tokens, &references, &fixed_exp, retry_signals);
+                let (retry_res, retry_key) = self.search_tokens(
+                    &fixed_tokens,
+                    &references,
+                    postal_code.as_deref(),
+                    &fixed_exp,
+                    retry_signals,
+                );
                 let improved = match (res.status, retry_res.status) {
                     (Status::NotFound, Status::Confirmed | Status::Ambiguous) => true,
                     (Status::Ambiguous, Status::Confirmed) => true,
@@ -355,6 +366,7 @@ impl AddressDb {
         &'a self,
         tokens: &[&'t str],
         references: &[&str],
+        postal_code: Option<&str>,
         base_explanation: &[String],
         base_signals: SearchSignals,
     ) -> (MatchResult<'a>, Option<ConfidenceKey>)
@@ -364,7 +376,14 @@ impl AddressDb {
         let mut explanation = base_explanation.to_vec();
         let base_len = explanation.len();
         if let Some(road) = self.find_road_part(tokens) {
-            let mut draft = self.search_by_road(&road, tokens, references, explanation, base_len);
+            let mut draft = self.search_by_road(
+                &road,
+                tokens,
+                references,
+                postal_code,
+                explanation,
+                base_len,
+            );
             if draft.status() == Status::NotFound {
                 let is_no_such_number = draft
                     .not_found
@@ -385,6 +404,17 @@ impl AddressDb {
                     }
                 }
             }
+            if !draft.force_ambiguous
+                && !draft.signals.dual_reading
+                && narrow_by_postal_code(
+                    &mut draft.found,
+                    |e| *e,
+                    postal_code,
+                    &mut draft.explanation,
+                )
+            {
+                draft.recount_ambiguous_reason();
+            }
             draft.signals.split_or_joined |= base_signals.split_or_joined;
             draft.signals.alias_or_admin |= base_signals.alias_or_admin;
             if draft.signals.correction == Correction::None {
@@ -394,11 +424,16 @@ impl AddressDb {
             return draft.finish_with_key();
         }
         // 도로명·건물번호가 없으면 지번, 한자 없는 동명 법정리, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
-        if let Some(mut by_jibun) = self.search_jibun(tokens, references, &mut explanation) {
+        if let Some(mut by_jibun) =
+            self.search_jibun(tokens, references, postal_code, &mut explanation)
+        {
             if by_jibun.status() == Status::NotFound {
-                if let Some(hanja_draft) =
-                    self.search_jibun_without_hanja(tokens, references, base_explanation)
-                {
+                if let Some(hanja_draft) = self.search_jibun_without_hanja(
+                    tokens,
+                    references,
+                    postal_code,
+                    base_explanation,
+                ) {
                     by_jibun = hanja_draft;
                 }
             }
@@ -412,7 +447,7 @@ impl AddressDb {
         }
         explanation.truncate(base_len);
         if let Some(mut by_hanja) =
-            self.search_jibun_without_hanja(tokens, references, base_explanation)
+            self.search_jibun_without_hanja(tokens, references, postal_code, base_explanation)
         {
             by_hanja.signals.split_or_joined |= base_signals.split_or_joined;
             by_hanja.signals.alias_or_admin |= base_signals.alias_or_admin;
@@ -422,7 +457,7 @@ impl AddressDb {
             self.check_second_address(&mut by_hanja, tokens);
             return by_hanja.finish_with_key();
         }
-        if let Some(by_name) = self.search_name(tokens, &explanation, base_signals) {
+        if let Some(by_name) = self.search_name(tokens, postal_code, &explanation, base_signals) {
             if by_name.0.status != Status::NotFound {
                 return by_name;
             }
@@ -464,8 +499,14 @@ impl AddressDb {
                 ));
                 working[typo.at] = road;
                 if let Some(road) = self.road_part_at(&working, typo.at, road) {
-                    let mut draft =
-                        self.search_by_road(&road, &working, references, explanation, base_len);
+                    let mut draft = self.search_by_road(
+                        &road,
+                        &working,
+                        references,
+                        postal_code,
+                        explanation,
+                        base_len,
+                    );
                     if draft.matched == Code::Road {
                         draft.matched = Code::CorrectedRoad;
                     }
@@ -533,7 +574,7 @@ impl AddressDb {
                     explanation.push(format!("동·리 오타로 보고 고쳐 읽음: {written} → {place}"));
                     jibun_tokens[tp.at] = place;
                     if let Some(mut draft) =
-                        self.search_jibun(&jibun_tokens, references, &mut explanation)
+                        self.search_jibun(&jibun_tokens, references, postal_code, &mut explanation)
                     {
                         draft.signals.correction = Correction::from_typo(tp.kind);
                         draft.signals.split_or_joined |= base_signals.split_or_joined;
@@ -552,7 +593,7 @@ impl AddressDb {
                     for place in tp.places {
                         jibun_tokens[tp.at] = place;
                         if let Some(d) =
-                            self.search_jibun(&jibun_tokens, references, &mut Vec::new())
+                            self.search_jibun(&jibun_tokens, references, None, &mut Vec::new())
                         {
                             region_depth = d.signals.region_depth;
                             rest_len = d.rest.len();
@@ -603,6 +644,7 @@ impl AddressDb {
         &'a self,
         tokens: &'r [&'r str],
         references: &[&str],
+        postal_code: Option<&str>,
         base_explanation: &[String],
     ) -> Option<Draft<'a, 'r>>
     where
@@ -629,7 +671,7 @@ impl AddressDb {
             let mut trial = tokens.to_vec();
             for &variant in &variants {
                 trial[at] = variant;
-                if let Some(d) = self.search_jibun(&trial, references, &mut Vec::new()) {
+                if let Some(d) = self.search_jibun(&trial, references, None, &mut Vec::new()) {
                     if !d.found.is_empty() {
                         matched_names.push(variant);
                         region_depth = d.signals.region_depth;
@@ -655,6 +697,7 @@ impl AddressDb {
                 "한자 없이 적은 동명 법정리에서 찾음: {token} → {}",
                 matched_names.join(", ")
             ));
+            narrow_by_postal_code(&mut found, |e| *e, postal_code, &mut explanation);
             let rest = &tokens[tokens.len().saturating_sub(rest_len)..];
             let mut draft = Draft::new(
                 found,
@@ -851,6 +894,7 @@ impl AddressDb {
         road: &RoadPart<'_>,
         tokens: &'r [&'r str],
         references: &[&str],
+        postal_code: Option<&str>,
         explanation: Vec<String>,
         base_len: usize,
     ) -> Draft<'a, 'r> {
@@ -871,7 +915,8 @@ impl AddressDb {
                 return by_road;
             };
             let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
-            return match self.search_jibun(tokens, references, &mut jibun_explanation) {
+            return match self.search_jibun(tokens, references, postal_code, &mut jibun_explanation)
+            {
                 Some(by_jibun) if by_jibun.status() != Status::NotFound => {
                     reconcile(by_road, &by_jibun, &jibun.text(), jibun.at == road.at)
                 }
@@ -880,7 +925,7 @@ impl AddressDb {
         }
         // 지번으로도 못 찾으면 도로명 쪽 이유를 알린다.
         let mut jibun_explanation = by_road.explanation[..base_len].to_vec();
-        match self.search_jibun(tokens, references, &mut jibun_explanation) {
+        match self.search_jibun(tokens, references, postal_code, &mut jibun_explanation) {
             Some(by_jibun) if by_jibun.status() != Status::NotFound => by_jibun,
             _ => by_road,
         }
@@ -1020,7 +1065,7 @@ impl AddressDb {
         if self.find_road_part(&chunk).is_none() && self.find_jibun_part(&chunk).is_none() {
             return;
         }
-        let (second, _) = self.search_tokens(&chunk, &[], &[], SearchSignals::default());
+        let (second, _) = self.search_tokens(&chunk, &[], None, &[], SearchSignals::default());
         if second.status == Status::NotFound {
             return;
         }
@@ -1181,6 +1226,35 @@ fn replace_token<'t>(tokens: &[&'t str], at: usize, parts: &[&'t str]) -> Vec<&'
     expanded
 }
 
+/// 후보가 여럿일 때 입력 앞쪽에 적혀 있던 5자리 우편번호(기초구역번호)와 일치하는 후보만 남긴다.
+/// 일치하는 후보가 없거나(옛 우편번호·오입력) 모든 후보가 같으면 그대로 둔다.
+pub(super) fn narrow_by_postal_code<'a, T>(
+    found: &mut Vec<T>,
+    entry: impl Fn(&T) -> AddressEntry<'a>,
+    postal_code: Option<&str>,
+    explanation: &mut Vec<String>,
+) -> bool {
+    let Some(zip) = postal_code else {
+        return false;
+    };
+    if found.len() < 2 {
+        return false;
+    }
+    let kept = found
+        .iter()
+        .filter(|item| entry(item).postal_code() == zip)
+        .count();
+    if kept == 0 || kept == found.len() {
+        return false;
+    }
+    explanation.push(format!(
+        "우편번호로 좁힘: {zip} ({}곳 → {kept}곳)",
+        found.len()
+    ));
+    found.retain(|item| entry(item).postal_code() == zip);
+    true
+}
+
 /// 후보 정렬 기준: 시도, 시군구, 관리번호.
 pub(super) fn region_order(a: &AddressEntry<'_>, b: &AddressEntry<'_>) -> Ordering {
     (a.sido(), a.sigungu())
@@ -1316,6 +1390,30 @@ impl<'a, 'r> Draft<'a, 'r> {
     fn set_ambiguous_reason(&mut self, reason: &str) {
         let n = self.found.len();
         self.ambiguous_reason = (n > 1).then(|| format!("{reason} ({n}곳)"));
+    }
+
+    /// 후보를 좁힌 뒤 모호 사유는 그대로 두고 사유 속 마지막 후보 수(`N곳`)만 새 후보 수로 고친다.
+    /// 후보가 하나만 남으면 사유를 지운다.
+    fn recount_ambiguous_reason(&mut self) {
+        let n = self.found.len();
+        if n < 2 {
+            self.ambiguous_reason = None;
+            return;
+        }
+        let Some(reason) = self.ambiguous_reason.as_mut() else {
+            return;
+        };
+        let Some(unit) = reason.rfind('곳') else {
+            return;
+        };
+        let digits = reason[..unit]
+            .bytes()
+            .rev()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if digits > 0 {
+            reason.replace_range(unit - digits..unit, &n.to_string());
+        }
     }
 
     /// 상태·처리 코드를 정하고 후보를 [`MAX_CANDIDATES`]개로 자른 뒤 상세주소와 신뢰도를 채운다.

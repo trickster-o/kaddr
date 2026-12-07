@@ -23,8 +23,8 @@ pub const ENTRIES: &[TableEntry] = &[
     },
     TableEntry {
         key: BucketKey::Code(OutcomeCode::Jibun),
-        n: 35923,
-        k: 35913,
+        n: 35934,
+        k: 35924,
         p: 0.999716,
     },
     TableEntry {
@@ -43,13 +43,13 @@ pub const ENTRIES: &[TableEntry] = &[
         key: BucketKey::Code(OutcomeCode::MultipleRegions),
         n: 2,
         k: 2,
-        p: 0.625668,
+        p: 0.621962,
     },
     TableEntry {
         key: BucketKey::Code(OutcomeCode::MultipleBuildings),
-        n: 2621,
-        k: 1565,
-        p: 0.597606,
+        n: 2610,
+        k: 1554,
+        p: 0.595923,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -102,9 +102,9 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Two,
             correction: Correction::None,
         },
-        n: 69,
-        k: 39,
-        p: 0.570390,
+        n: 68,
+        k: 38,
+        p: 0.564581,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -115,7 +115,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 11,
         k: 3,
-        p: 0.476281,
+        p: 0.473651,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -126,7 +126,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 0,
-        p: 0.511509,
+        p: 0.507964,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -137,7 +137,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 7,
         k: 7,
-        p: 0.694989,
+        p: 0.691969,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -148,7 +148,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 6,
         k: 6,
-        p: 0.683258,
+        p: 0.680122,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -159,7 +159,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 3,
-        p: 0.641944,
+        p: 0.638399,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -170,7 +170,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 1,
-        p: 0.607843,
+        p: 0.603960,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -181,7 +181,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 1,
-        p: 0.563136,
+        p: 0.561672,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -192,7 +192,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 0,
-        p: 0.569149,
+        p: 0.567546,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -201,9 +201,9 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Two,
             correction: Correction::None,
         },
-        n: 1916,
-        k: 1280,
-        p: 0.667331,
+        n: 1905,
+        k: 1269,
+        p: 0.665412,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -214,7 +214,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 585,
         k: 254,
-        p: 0.439590,
+        p: 0.439535,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -225,7 +225,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 114,
         k: 29,
-        p: 0.305613,
+        p: 0.305362,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -236,7 +236,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 2,
         k: 1,
-        p: 0.588733,
+        p: 0.587203,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -389,8 +389,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 6,
-        k: 6,
+        n: 7,
+        k: 7,
         p: 0.990000,
     },
     TableEntry {
@@ -403,8 +403,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 30958,
-        k: 30954,
+        n: 30961,
+        k: 30957,
         p: 0.999871,
     },
     TableEntry {
@@ -417,8 +417,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: true,
         },
-        n: 4642,
-        k: 4642,
+        n: 4643,
+        k: 4643,
         p: 0.999858,
     },
     TableEntry {
@@ -445,9 +445,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 293,
-        k: 287,
-        p: 0.980813,
+        n: 299,
+        k: 293,
+        p: 0.981173,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -459,9 +459,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: true,
         },
-        n: 27,
-        k: 27,
-        p: 0.999879,
+        n: 28,
+        k: 28,
+        p: 0.999882,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -571,9 +571,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 69,
-        k: 39,
-        p: 0.570390,
+        n: 68,
+        k: 38,
+        p: 0.564581,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -587,7 +587,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 11,
         k: 3,
-        p: 0.476281,
+        p: 0.473651,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -601,7 +601,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 0,
-        p: 0.511509,
+        p: 0.507964,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -615,7 +615,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 7,
         k: 7,
-        p: 0.694989,
+        p: 0.691969,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -629,7 +629,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 6,
         k: 6,
-        p: 0.683258,
+        p: 0.680122,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -643,7 +643,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 3,
-        p: 0.641944,
+        p: 0.638399,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -657,7 +657,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 1,
-        p: 0.607843,
+        p: 0.603960,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -683,9 +683,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 1459,
-        k: 972,
-        p: 0.666225,
+        n: 1458,
+        k: 971,
+        p: 0.665973,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -699,7 +699,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 291,
         k: 153,
-        p: 0.534877,
+        p: 0.534753,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -711,8 +711,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: true,
             has_other_detail: false,
         },
-        n: 110,
-        k: 109,
+        n: 102,
+        k: 101,
         p: 0.850000,
     },
     TableEntry {
@@ -725,8 +725,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: true,
             has_other_detail: true,
         },
-        n: 40,
-        k: 40,
+        n: 38,
+        k: 38,
         p: 0.850000,
     },
     TableEntry {
@@ -741,7 +741,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 14,
         k: 6,
-        p: 0.569018,
+        p: 0.567890,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -755,7 +755,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 2,
         k: 0,
-        p: 0.606664,
+        p: 0.604920,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -769,7 +769,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 414,
         k: 179,
-        p: 0.432700,
+        p: 0.432697,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -783,7 +783,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 139,
         k: 53,
-        p: 0.388628,
+        p: 0.388621,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -797,7 +797,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 20,
         k: 18,
-        p: 0.669795,
+        p: 0.669767,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -811,7 +811,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 2,
-        p: 0.469209,
+        p: 0.469161,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -825,7 +825,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 8,
         k: 2,
-        p: 0.385422,
+        p: 0.385382,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -839,7 +839,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 0,
-        p: 0.418657,
+        p: 0.418604,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -853,7 +853,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 84,
         k: 17,
-        p: 0.222233,
+        p: 0.222185,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -867,7 +867,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 26,
         k: 8,
-        p: 0.306788,
+        p: 0.306679,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -881,7 +881,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 4,
         k: 4,
-        p: 0.421344,
+        p: 0.421135,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -1294,8 +1294,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 6,
-        k: 6,
+        n: 7,
+        k: 7,
         p: 0.990000,
     },
     TableEntry {
@@ -1328,8 +1328,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 22425,
-        k: 22423,
+        n: 22426,
+        k: 22424,
         p: 0.999891,
     },
     TableEntry {
@@ -1362,9 +1362,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 1405,
-        k: 1404,
-        p: 0.999296,
+        n: 1407,
+        k: 1406,
+        p: 0.999297,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1447,8 +1447,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 138,
-        k: 138,
+        n: 139,
+        k: 139,
         p: 0.999900,
     },
     TableEntry {
@@ -1500,7 +1500,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 5,
         k: 5,
-        p: 0.984650,
+        p: 0.984939,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1517,7 +1517,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.981726,
+        p: 0.982070,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1534,7 +1534,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 199,
         k: 193,
-        p: 0.970850,
+        p: 0.970883,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1549,9 +1549,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 35,
-        k: 35,
-        p: 0.993023,
+        n: 41,
+        k: 41,
+        p: 0.993827,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1568,7 +1568,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 53,
         k: 53,
-        p: 0.994743,
+        p: 0.994842,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1600,8 +1600,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 10,
-        k: 10,
+        n: 11,
+        k: 11,
         p: 0.999900,
     },
     TableEntry {
@@ -2059,9 +2059,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 30,
-        k: 17,
-        p: 0.568156,
+        n: 29,
+        k: 16,
+        p: 0.556972,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2078,7 +2078,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 38,
         k: 21,
-        p: 0.558755,
+        p: 0.556752,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2095,7 +2095,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.590848,
+        p: 0.585316,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2112,7 +2112,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 4,
         k: 1,
-        p: 0.438567,
+        p: 0.436375,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2129,7 +2129,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 7,
         k: 2,
-        p: 0.426875,
+        p: 0.424926,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2146,7 +2146,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.487151,
+        p: 0.483775,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2163,7 +2163,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 0,
-        p: 0.465008,
+        p: 0.461785,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2180,7 +2180,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 7,
         k: 7,
-        p: 0.694989,
+        p: 0.691969,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2197,7 +2197,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 6,
         k: 6,
-        p: 0.683258,
+        p: 0.680122,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2214,7 +2214,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 3,
-        p: 0.641944,
+        p: 0.638399,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2231,7 +2231,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.607843,
+        p: 0.603960,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2248,7 +2248,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.557396,
+        p: 0.556066,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2265,7 +2265,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.536320,
+        p: 0.534926,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2299,7 +2299,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 23,
         k: 13,
-        p: 0.612198,
+        p: 0.612081,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2314,9 +2314,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 771,
-        k: 489,
-        p: 0.635050,
+        n: 770,
+        k: 488,
+        p: 0.634582,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2333,7 +2333,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 46,
         k: 20,
-        p: 0.504917,
+        p: 0.504840,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2350,7 +2350,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 619,
         k: 450,
-        p: 0.725077,
+        p: 0.725070,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2367,7 +2367,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 4,
         k: 1,
-        p: 0.487397,
+        p: 0.487294,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2384,7 +2384,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 216,
         k: 109,
-        p: 0.507193,
+        p: 0.507182,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2401,7 +2401,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 11,
         k: 5,
-        p: 0.506372,
+        p: 0.506292,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2418,7 +2418,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 60,
         k: 38,
-        p: 0.608719,
+        p: 0.608688,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2450,8 +2450,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 108,
-        k: 107,
+        n: 100,
+        k: 99,
         p: 0.850000,
     },
     TableEntry {
@@ -2501,8 +2501,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 29,
-        k: 29,
+        n: 27,
+        k: 27,
         p: 0.850000,
     },
     TableEntry {
@@ -2537,7 +2537,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 9,
         k: 4,
-        p: 0.530357,
+        p: 0.529579,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2554,7 +2554,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 1,
-        p: 0.538277,
+        p: 0.537295,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2571,7 +2571,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.562744,
+        p: 0.561718,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2588,7 +2588,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.577775,
+        p: 0.576114,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2605,7 +2605,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.577775,
+        p: 0.576114,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2622,7 +2622,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 0,
-        p: 0.393364,
+        p: 0.393361,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2656,7 +2656,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 24,
         k: 6,
-        p: 0.333045,
+        p: 0.333044,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2673,7 +2673,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 160,
         k: 81,
-        p: 0.498078,
+        p: 0.498077,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2690,7 +2690,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 119,
         k: 49,
-        p: 0.408436,
+        p: 0.408435,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2707,7 +2707,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.398752,
+        p: 0.398746,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2724,7 +2724,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 5,
         k: 0,
-        p: 0.310902,
+        p: 0.310897,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2741,7 +2741,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 13,
         k: 3,
-        p: 0.326441,
+        p: 0.326437,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2792,7 +2792,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 6,
         k: 1,
-        p: 0.334940,
+        p: 0.334909,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2809,7 +2809,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.367068,
+        p: 0.367030,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2826,7 +2826,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.414687,
+        p: 0.414649,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2843,7 +2843,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 41,
         k: 10,
-        p: 0.236798,
+        p: 0.236782,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2860,7 +2860,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.247485,
+        p: 0.247441,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2877,7 +2877,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 41,
         k: 6,
-        p: 0.171224,
+        p: 0.171208,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2894,7 +2894,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 21,
         k: 6,
-        p: 0.295994,
+        p: 0.295941,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2911,7 +2911,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.324353,
+        p: 0.324254,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2928,7 +2928,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 1,
-        p: 0.310251,
+        p: 0.310156,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {

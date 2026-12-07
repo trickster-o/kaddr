@@ -9,12 +9,49 @@
 ///
 /// 입력에 제거할 잡음이 전혀 없으면 `None`을 돌려주어 일반 경로의 추가 할당을 피한다.
 pub(super) fn clean_input(input: &str, explanation: &mut Vec<String>) -> Option<String> {
+    clean_input_with_postal(input, explanation).0
+}
+
+/// [`clean_input`]과 같되, 입력 앞쪽에서 떼어 낸 5자리 우편번호(기초구역번호)가 있으면 함께 돌려준다.
+/// 모호 후보를 좁히는 보조 단서로만 쓰며, 후보와 맞지 않으면 무시한다.
+pub(super) fn clean_input_with_postal(
+    input: &str,
+    explanation: &mut Vec<String>,
+) -> (Option<String>, Option<String>) {
     if !might_have_noise(input) {
-        return None;
+        return (None, None);
     }
 
     let mut changed = false;
+    let mut postal_code: Option<String> = None;
     let mut work = input.to_owned();
+
+    // 0. 전각 숫자(`０`–`９`)와 전각 하이픈(`－`)을 반각으로 정규화한다.
+    if has_fullwidth_number(&work) {
+        let mut has_digit = false;
+        let mut has_hyphen = false;
+        work = work
+            .chars()
+            .map(|c| match c {
+                '０'..='９' => {
+                    has_digit = true;
+                    char::from(b'0' + (c as u32 - '０' as u32) as u8)
+                }
+                '－' => {
+                    has_hyphen = true;
+                    '-'
+                }
+                _ => c,
+            })
+            .collect();
+        let msg = match (has_digit, has_hyphen) {
+            (true, true) => "전각 숫자·하이픈을 반각으로 읽음",
+            (true, false) => "전각 숫자를 반각으로 읽음",
+            _ => "전각 하이픈을 반각으로 읽음",
+        };
+        explanation.push(msg.to_owned());
+        changed = true;
+    }
 
     // 1. 균형 잡힌 대괄호 `[...]` 제거 (`[03171]서울...`, `[배송지] ...`, `[가상상점] ...`).
     // 다만 입력 전체가 대괄호로 감싸여 있으면(`[서울특별시 종로구 세종대로 209]`) 지우지 않고 괄호만 푼다.
@@ -27,6 +64,12 @@ pub(super) fn clean_input(input: &str, explanation: &mut Vec<String>) -> Option<
             } else {
                 for item in removed {
                     if !item.is_empty() {
+                        if postal_code.is_none()
+                            && item.len() == 5
+                            && item.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            postal_code = Some(item.clone());
+                        }
                         explanation.push(format!("대괄호 안 무시: [{item}]"));
                     }
                 }
@@ -48,6 +91,9 @@ pub(super) fn clean_input(input: &str, explanation: &mut Vec<String>) -> Option<
             }
         }
         if let Some((zip, rest)) = strip_leading_postal(trimmed) {
+            if postal_code.is_none() {
+                postal_code = Some(zip.to_owned());
+            }
             explanation.push(format!("우편번호 무시: {zip}"));
             work = rest.to_owned();
             changed = true;
@@ -64,11 +110,14 @@ pub(super) fn clean_input(input: &str, explanation: &mut Vec<String>) -> Option<
         changed = true;
     }
 
-    changed.then_some(work)
+    (changed.then_some(work), postal_code)
 }
 
 /// 일반 주소에서 빠르게 빠져나가기 위한 사전 검사.
 fn might_have_noise(input: &str) -> bool {
+    if has_fullwidth_number(input) {
+        return true;
+    }
     if input.contains('[') || input.contains(':') || input.contains(')') || input.contains('/') {
         return true;
     }
@@ -115,6 +164,15 @@ fn might_have_noise(input: &str) -> bool {
         "팩스",
     ];
     MEMO_HINTS.iter().any(|hint| trimmed.contains(hint))
+}
+
+/// 전각 숫자(`０`–`９`)나 전각 하이픈(`－`)이 들어 있는지.
+/// UTF-8에서 모두 `0xEF` 바이트로 시작하므로 일반 한글·ASCII 입력은 바이트 검색만으로 통과한다.
+fn has_fullwidth_number(input: &str) -> bool {
+    input.as_bytes().contains(&0xEF)
+        && input
+            .chars()
+            .any(|c| ('０'..='９').contains(&c) || c == '－')
 }
 
 /// 균형 잡힌 `[...]` 블록을 공백으로 바꾸고 안의 문자열 목록을 돌려준다.
@@ -543,5 +601,18 @@ mod tests {
         let mut exp = Vec::new();
         assert_eq!(clean_input("12345", &mut exp), None);
         assert_eq!(clean_input("가상구 새빛동 12/14", &mut exp), None);
+    }
+
+    #[test]
+    fn normalizes_fullwidth_digits_and_hyphen() {
+        let mut exp = Vec::new();
+        let cleaned = clean_input("가상특별시 가상구 별빛대로 ２０９－１", &mut exp).unwrap();
+        assert_eq!(cleaned, "가상특별시 가상구 별빛대로 209-1");
+        assert!(exp.iter().any(|l| l.contains("전각")));
+
+        let mut exp2 = Vec::new();
+        let digits_only = clean_input("가상구 별빛대로 ２０９", &mut exp2).unwrap();
+        assert_eq!(digits_only, "가상구 별빛대로 209");
+        assert!(exp2.iter().any(|l| l == "전각 숫자를 반각으로 읽음"));
     }
 }

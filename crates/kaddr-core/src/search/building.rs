@@ -8,7 +8,7 @@ use super::confidence::{ConfidenceKey, Correction, SearchSignals};
 use super::region::{dong_kind, narrow_by_dong};
 use super::tokenize::{is_number, parse_level};
 use super::typo::{digits_match, jamo_edit_distance_within, one_jamo_apart, to_jamo, to_jamo_into};
-use super::{Code, Draft, MatchResult, Status, region_order};
+use super::{Code, Draft, MatchResult, Status, narrow_by_postal_code, region_order};
 
 impl AddressDb {
     /// 도로명·지번 없이 지역과 건물명만 적은 입력을 건물명으로 찾는다.
@@ -19,12 +19,14 @@ impl AddressDb {
     pub(super) fn search_name<'a>(
         &'a self,
         tokens: &[&str],
+        postal_code: Option<&str>,
         base_explanation: &[String],
         base_signals: SearchSignals,
     ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
         let mut last = None;
         for (at, len, fallback) in self.name_parts(tokens) {
-            let found = self.search_name_at(tokens, at, len, base_explanation, base_signals);
+            let found =
+                self.search_name_at(tokens, at, len, postal_code, base_explanation, base_signals);
             let settled = found
                 .as_ref()
                 .is_some_and(|(r, _)| r.status != Status::NotFound);
@@ -42,6 +44,7 @@ impl AddressDb {
         tokens: &[&str],
         at: usize,
         len: usize,
+        postal_code: Option<&str>,
         base_explanation: &[String],
         base_signals: SearchSignals,
     ) -> Option<(MatchResult<'a>, Option<ConfidenceKey>)> {
@@ -105,6 +108,7 @@ impl AddressDb {
             used_admin = narrow_by_dong(&mut found, dong, &region.dong_sigungus, &mut explanation);
         }
         found.sort_by(region_order);
+        narrow_by_postal_code(&mut found, |e| *e, postal_code, &mut explanation);
         region.explain_old_sigungu(&found, &mut explanation);
         let signals = SearchSignals {
             region_depth: region.depth(),
@@ -439,11 +443,45 @@ pub(super) struct NameGuard<'f, T> {
     pub representative: &'f dyn Fn(&T) -> bool,
     /// 건물이 적은 지역(시도·시군구) 안에 있는지. 다른 시군구 건물이 관련지번으로 들어온 후보를 가린다.
     pub in_region: &'f dyn Fn(&T) -> bool,
+    /// 두 후보가 같은 필지(또는 도로명 경로에서 같은 시도·시군구·읍면동)에 있는지.
+    /// 다른 법정동·다른 지번의 무관한 건물이 공동주택 단지 안의 상가나 무명 대표지번으로 오인되지 않게 한다.
+    pub same_site: &'f dyn Fn(&T, &T) -> bool,
 }
 
 /// 상가·근린생활시설 건물을 가리키는 낱말. 공동주택 단지에서 음식점·상점이 든 건물은 대개 이런 이름이거나
 /// 이름이 없어서, 단지 이름만 보고 공동주택 동으로 좁히면 틀린다.
 const COMMERCIAL_WORDS: [&str; 4] = ["상가", "상업", "근린", "판매시설"];
+
+/// 건물명 뒤에 공백 없이 붙은 층·호 표기(`이레빌딩1층`, `새빛타워지하1층`, `별빛빌딩101호`)를 떼어 낸다.
+/// `동`이나 `상가`는 건물명의 일부일 수 있으므로 떼지 않고 층·호만 뗀다.
+fn strip_glued_floor_ho(token: &str) -> Option<&str> {
+    let body = token
+        .strip_suffix("호실")
+        .or_else(|| token.strip_suffix('호'))
+        .or_else(|| token.strip_suffix('층'))?;
+    let is_floor = token.ends_with('층');
+    let without_digits = if is_floor {
+        body.trim_end_matches(|c: char| c.is_ascii_digit())
+    } else {
+        body.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-')
+    };
+    if without_digits.len() == body.len() {
+        return None;
+    }
+    let head = if is_floor {
+        without_digits
+            .strip_suffix("지하")
+            .or_else(|| without_digits.strip_suffix("지상"))
+            .or_else(|| without_digits.strip_suffix(['B', 'b']))
+            .unwrap_or(without_digits)
+    } else {
+        without_digits
+    };
+    if head.chars().count() < 2 || !head.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    Some(head)
+}
 
 /// 건물번호(또는 지번) 뒤나 괄호 안에 후보의 건물명이 적혀 있으면 그 후보로 좁힌다.
 /// `groups`는 따로 맞춰 볼 토큰 묶음이다. 왼쪽부터, 같은 위치에서는 긴 것부터 맞춰 보고 처음 맞은 이름만 쓴다.
@@ -452,7 +490,7 @@ const COMMERCIAL_WORDS: [&str; 4] = ["상가", "상업", "근린", "판매시설
 /// 이름이 맞지 않는 후보라도 다음 경우에는 빼지 않고 모두 남긴다 ([`why_kept`]).
 /// - 빠질 후보만 적은 지역 안에 있다 (남을 후보는 관련지번으로 들어온 다른 시군구 건물).
 /// - 적은 지번을 대표지번으로 쓰는 건물이 이름이 없어 빠진다.
-/// - 공동주택만 남고, 빠질 후보 중에 그 단지의 상가일 수 있는 건물이 있다.
+/// - 공동주택만 남고, 같은 법정동·리(도로명 경로는 같은 읍면동)에서 빠질 후보 중에 그 단지의 상가일 수 있는 건물이 있다.
 pub(super) fn narrow_by_building_name<'a, T>(
     found: &mut Vec<T>,
     entry: impl Fn(&T) -> AddressEntry<'a>,
@@ -463,16 +501,45 @@ pub(super) fn narrow_by_building_name<'a, T>(
     if found.len() < 2 {
         return false;
     }
+    let mut candidate_buf: Vec<&str> = Vec::with_capacity(MAX_NAME_TOKENS);
     for (g, words) in groups.iter().enumerate() {
         for at in 0..words.len() {
             for len in (1..=(words.len() - at).min(MAX_NAME_TOKENS)).rev() {
-                let part = &words[at..at + len];
-                let named = |item: &T| entry(item).building_names().any(|n| same_name(part, n));
-                let kept = found.iter().filter(|item| named(item)).count();
+                let raw_part = &words[at..at + len];
+                let mut part_slice = raw_part;
+                let mut kept = found
+                    .iter()
+                    .filter(|item| {
+                        entry(item)
+                            .building_names()
+                            .any(|n| same_name(part_slice, n))
+                    })
+                    .count();
+                if kept == 0 {
+                    if let Some(stripped) = strip_glued_floor_ho(raw_part[len - 1]) {
+                        candidate_buf.clear();
+                        candidate_buf.extend_from_slice(&raw_part[..len - 1]);
+                        candidate_buf.push(stripped);
+                        part_slice = &candidate_buf;
+                        kept = found
+                            .iter()
+                            .filter(|item| {
+                                entry(item)
+                                    .building_names()
+                                    .any(|n| same_name(part_slice, n))
+                            })
+                            .count();
+                    }
+                }
                 if kept == 0 {
                     continue;
                 }
                 if kept < found.len() {
+                    let named = |item: &T| {
+                        entry(item)
+                            .building_names()
+                            .any(|n| same_name(part_slice, n))
+                    };
                     // 맞춘 이름 밖의 낱말. 상가를 가리키는 말이 있는지 본다.
                     let others = groups.iter().enumerate().flat_map(|(i, w)| {
                         w.iter()
@@ -486,17 +553,17 @@ pub(super) fn narrow_by_building_name<'a, T>(
                     let (kept_items, dropped): (Vec<&T>, Vec<&T>) =
                         found.iter().partition(|item| named(item));
                     if let Some(why) =
-                        why_kept(&kept_items, &dropped, part, commercial, &entry, guard)
+                        why_kept(&kept_items, &dropped, part_slice, commercial, &entry, guard)
                     {
                         explanation.push(format!(
                             "건물명으로 좁히지 않음: {} ({why})",
-                            part.join(" ")
+                            part_slice.join(" ")
                         ));
                         return false;
                     }
                     explanation.push(format!(
                         "건물명으로 좁힘: {} ({}곳 → {kept}곳)",
-                        part.join(" "),
+                        part_slice.join(" "),
                         found.len()
                     ));
                     found.retain(|item| named(item));
@@ -522,6 +589,7 @@ fn why_kept<'a, T>(
     if dropped.iter().any(in_region) && !kept.iter().any(in_region) {
         return Some("이름이 맞는 건물은 적은 지역 밖에 있습니다");
     }
+    let on_same_site = |d: &&T| kept.iter().any(|k| (guard.same_site)(k, d));
     let representative = |item: &&T| (guard.representative)(item);
     let unnamed = |item: &&T| entry(item).building_names().next().is_none();
     if dropped.iter().any(|d| representative(d) && unnamed(d)) && !kept.iter().any(representative) {
@@ -546,12 +614,13 @@ fn why_kept<'a, T>(
                 .building_names()
                 .any(|n| COMMERCIAL_WORDS.iter().any(|w| n.contains(w)))
         };
-        // 상가동일 수 있는 건물: 이름이 없거나, 이름에 상가를 가리키는 말이나 단지 이름이 들어간
-        // 공동주택 아닌 건물. 공동주택 표시가 있어도 이름이 `단지 이름 + 상가`이면 상가동이다.
+        // 상가동일 수 있는 건물: 같은 필지(또는 같은 읍면동) 안에서 이름이 없거나, 이름에 상가를 가리키는
+        // 말이나 단지 이름이 들어간 공동주택 아닌 건물. 공동주택 표시가 있어도 이름이 `단지 이름 + 상가`이면 상가동이다.
         let shop = |d: &&T| {
-            (!entry(d).is_apartment()
-                && (commercial || unnamed(d) || contains_part(d) || commercial_name(d)))
-                || (contains_part(d) && commercial_name(d))
+            on_same_site(d)
+                && ((!entry(d).is_apartment()
+                    && (commercial || unnamed(d) || contains_part(d) || commercial_name(d)))
+                    || (contains_part(d) && commercial_name(d)))
         };
         if dropped.iter().any(shop) {
             return Some("공동주택 단지 안의 상가 건물일 수 있습니다");

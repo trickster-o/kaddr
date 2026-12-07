@@ -581,7 +581,7 @@ impl AddressDb {
     fn matches_jibun(&self, place: &str, tokens: &[&str], at: usize, references: &[&str]) -> bool {
         let mut read = tokens.to_vec();
         read[at] = place;
-        self.search_jibun(&read, references, &mut Vec::new())
+        self.search_jibun(&read, references, None, &mut Vec::new())
             .is_some_and(|draft| !draft.found.is_empty())
     }
 

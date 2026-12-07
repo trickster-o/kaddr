@@ -4,12 +4,30 @@ use crate::db::AddressDb;
 use crate::index::ROAD;
 use crate::model::BuildingLevel;
 
-/// 건물번호 `209`, `15-3`을 (본번, 부번)으로 읽는다.
+/// 건물번호 `209`, `15-3`(전각 숫자·하이픈 `２０９`, `１５－３` 포함)을 (본번, 부번)으로 읽는다.
 ///
 /// 본번 0은 읽지 않는다. 도로명주소에는 본번 0이 없고, 지번 테이블의 본번 0 행은 번호를 아직
 /// 매기지 않은 택지로 보여 `마전동 0`처럼 적은 입력이 그 동의 엉뚱한 건물과 맞기 때문이다
 /// (`docs/data-format.md` 실데이터 관찰 참고).
 pub fn parse_building_number(text: &str) -> Option<(u32, u32)> {
+    if !text.is_ascii() {
+        if !text.as_bytes().contains(&0xEF) {
+            return None;
+        }
+        let normalized: String = text
+            .chars()
+            .map(|c| match c {
+                '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+                '－' => '-',
+                _ => c,
+            })
+            .collect();
+        return parse_building_number_ascii(&normalized);
+    }
+    parse_building_number_ascii(text)
+}
+
+fn parse_building_number_ascii(text: &str) -> Option<(u32, u32)> {
     let (main, sub) = text.split_once('-').unwrap_or((text, "0"));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if !digits(main) || !digits(sub) {
@@ -407,6 +425,10 @@ mod tests {
         assert_eq!(parse_building_number("00"), None);
         assert_eq!(parse_building_number("0-5"), None);
         assert_eq!(parse_building_number("27-0"), Some((27, 0)));
+        // 전각 숫자·하이픈도 반각과 동일하게 읽는다.
+        assert_eq!(parse_building_number("２０９"), Some((209, 0)));
+        assert_eq!(parse_building_number("１５－３"), Some((15, 3)));
+        assert_eq!(parse_building_number("０"), None);
     }
 
     #[test]

@@ -170,6 +170,9 @@ impl AddressDb {
         let guard = NameGuard {
             representative: &|_| false,
             in_region: &|_| true,
+            same_site: &|a: &AddressEntry<'_>, b: &AddressEntry<'_>| {
+                (a.sido(), a.sigungu(), a.emd_name()) == (b.sido(), b.sigungu(), b.emd_name())
+            },
         };
         let narrowed_by_name =
             narrow_by_building_name(&mut found, |e| *e, &words, &guard, &mut explanation);

@@ -8,7 +8,7 @@ use super::building::{NameGuard, narrow_by_building_name};
 use super::confidence::SearchSignals;
 use super::region::Region;
 use super::tokenize::{ho_number, parse_building_number, parse_jibun_list, strip_beonji};
-use super::{Code, Draft, region_order};
+use super::{Code, Draft, narrow_by_postal_code, region_order};
 
 /// 지번 장소와 번호의 위치.
 #[derive(Clone, Copy)]
@@ -32,6 +32,9 @@ struct Found<'a> {
     by_admin: bool,
     /// 적은 지번이 이 건물의 대표지번인지
     representative: bool,
+    /// 맞은 지번의 법정동·법정리 키(시도, 시군구, 법정읍면동, 법정리).
+    /// 건물명 좁히기에서 같은 법정동·리의 상가·무명 건물만 보호할 때 쓴다.
+    site: (&'a str, &'a str, &'a str, &'a str),
 }
 
 impl JibunPart<'_> {
@@ -59,6 +62,7 @@ impl<'a> Found<'a> {
             entry,
             by_admin,
             representative: jibun.is_representative,
+            site: (jibun.sido, jibun.sigungu, jibun.legal_emd, jibun.legal_ri),
         }
     }
 }
@@ -72,6 +76,7 @@ impl AddressDb {
         &'a self,
         tokens: &'r [&'r str],
         references: &[&str],
+        postal_code: Option<&str>,
         explanation: &mut Vec<String>,
     ) -> Option<Draft<'a, 'r>> {
         let written = self.find_jibun_part(tokens)?;
@@ -219,6 +224,7 @@ impl AddressDb {
         let guard = NameGuard {
             representative: &|f: &Found<'_>| f.representative,
             in_region: &|f: &Found<'_>| region.matches(f.entry.sido(), f.entry.sigungu()),
+            same_site: &|a: &Found<'_>, b: &Found<'_>| a.site == b.site,
         };
         let narrowed_by_name = narrow_by_building_name(
             &mut found_by,
@@ -227,6 +233,7 @@ impl AddressDb {
             &guard,
             explanation,
         );
+        narrow_by_postal_code(&mut found_by, |f| f.entry, postal_code, explanation);
         let both = found_by.iter().any(|f| f.by_admin) && found_by.iter().any(|f| !f.by_admin);
         let mut found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|f| f.entry).collect();
         // 지번 뒤에 이어 적은 지번(`182-25, 782-2`)이 다른 건물만 가리키면 어느 지번의 건물인지 정할 수 없다.

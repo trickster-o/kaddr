@@ -3620,3 +3620,281 @@ fn legal_code_is_unknown_when_same_place_has_different_codes() {
     assert_eq!(entry.legal_dong_code(), "");
     assert_eq!(entry.pnu(), "");
 }
+
+#[test]
+fn fullwidth_digits_and_hyphen_match_road_and_jibun() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "119908000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛1가|Saebit1ga|1|101|0||||\n",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100770006000001|119908000001|01|0|209|1|09981||||0
+1199080100100770007000001|119908000001|01|0|15|0|09981||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199080100100770006000001|1|1199080100|가상특별시|가상구|새빛1가||0|77|6|1
+1199080100100770007000001|1|1199080100|가상특별시|가상구|새빛1가||1|10|2|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    // 전각 도로명 건물번호(본번·부번·붙여 쓰기)
+    let r1 = db.search("가상특별시 가상구 별빛대로 ２０９－１");
+    assert_eq!(r1.status, Status::Confirmed);
+    assert_eq!(r1.best().unwrap().mgmt_no(), "1199080100100770006000001");
+
+    let r2 = db.search("가상특별시 가상구 별빛대로１５");
+    assert_eq!(r2.status, Status::Confirmed);
+    assert_eq!(r2.best().unwrap().mgmt_no(), "1199080100100770007000001");
+
+    // 전각 지번(동 이름 안의 전각 숫자와 산 지번 포함)
+    let r3 = db.search("가상특별시 가상구 새빛１가 ７７－６");
+    assert_eq!(r3.status, Status::Confirmed);
+    assert_eq!(r3.best().unwrap().mgmt_no(), "1199080100100770006000001");
+
+    let r4 = db.search("가상특별시 가상구 새빛１가 산 １０－２");
+    assert_eq!(r4.status, Status::Confirmed);
+    assert_eq!(r4.best().unwrap().mgmt_no(), "1199080100100770007000001");
+
+    // 본번 0은 전각이어도 읽지 않는다.
+    let r5 = db.search("가상특별시 가상구 새빛１가 ０");
+    assert_eq!(r5.status, Status::NotFound);
+}
+
+#[test]
+fn building_name_narrowing_scopes_shop_guard_to_same_site() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119909000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+119909000002|달빛로|Dalbit-ro|01|가상특별시|Gasang|가상구|Gasang-gu|달빛동|Dalbit-dong|1|102|0||||
+119910000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|누리구|Nuri-gu|누리동|Nuri-dong|1|103|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100100000000001|119909000001|01|0|10|0|09981||||0
+1199090100100100000000002|119909000002|01|0|20|0|09982||||0
+1199100100100100000000001|119910000001|01|0|10|0|09983||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    // 행정동 `새빛동`이 법정동 `새빛동`과 `달빛동`을 함께 관할하며, 두 법정동 모두 10번지가 있다.
+    db.add_text(
+        "\
+1199090100100100000000001|1|1199090100|가상특별시|가상구|새빛동||0|10|0|1
+1199090100100100000000002|1|1199090200|가상특별시|가상구|달빛동||0|10|0|1
+1199100100100100000000001|1|1199100100|가상특별시|누리구|누리동||0|10|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100100000000001|1199095100|새빛동|09981|||가상하늘채|가상하늘채|1
+1199090100100100000000002|1199095100|새빛동|09982|||||0
+1199100100100100000000001|1199105100|누리동|09983|||||0
+",
+        "extra.txt",
+    )
+    .unwrap();
+
+    // 다른 법정동(`달빛동 10`)의 무명 건물은 `새빛동 10 가상하늘채`의 단지 상가가 아니므로 확정된다.
+    let by_jibun = db.search("가상특별시 가상구 새빛동 10 가상하늘채");
+    assert_eq!(by_jibun.status, Status::Confirmed, "{by_jibun:?}");
+    assert_eq!(
+        by_jibun.best().unwrap().mgmt_no(),
+        "1199090100100100000000001"
+    );
+
+    // 도로명 경로에서도 다른 시군구(`누리구`)의 무명 건물은 상가로 보지 않아 확정된다.
+    let by_road = db.search("가상특별시 별빛대로 10 가상하늘채");
+    assert_eq!(by_road.status, Status::Confirmed, "{by_road:?}");
+    assert_eq!(
+        by_road.best().unwrap().mgmt_no(),
+        "1199090100100100000000001"
+    );
+}
+
+#[test]
+fn building_name_narrowing_strips_glued_floor_without_bypassing_shop_guard() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119909000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+119909000002|달빛로|Dalbit-ro|01|가상특별시|Gasang|가상구|Gasang-gu|달빛동|Dalbit-dong|1|102|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100500000000001|119909000001|01|0|50|0|09981||||0
+1199090100100500000000002|119909000001|01|0|52|0|09981||||0
+1199090100100600000000001|119909000001|01|0|60|0|09981||||0
+1199090100100600000000002|119909000002|01|0|60|0|09982||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100500000000001|1|1199090100|가상특별시|가상구|새빛동||0|50|0|1
+1199090100100500000000002|1|1199090100|가상특별시|가상구|새빛동||0|50|0|1
+1199090100100600000000001|1|1199090100|가상특별시|가상구|새빛동||0|60|0|1
+1199090100100600000000002|1|1199090200|가상특별시|가상구|달빛동||0|60|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100500000000001|1199095100|새빛동|09981|||별빛아파트|별빛아파트|1
+1199090100100500000000002|1199095100|새빛동|09981|||별빛상가|별빛상가|0
+1199090100100600000000001|1199095100|새빛동|09981|||누리빌딩|누리빌딩|0
+1199090100100600000000002|1199095100|새빛동|09982|||||0
+",
+        "extra.txt",
+    )
+    .unwrap();
+
+    // 건물명 뒤에 층·호가 공백 없이 붙은 경우(`누리빌딩1층`)는 건물명을 읽어 좁힌다.
+    let glued = db.search("가상특별시 가상구 새빛동 60 누리빌딩1층");
+    assert_eq!(glued.status, Status::Confirmed, "{glued:?}");
+    assert_eq!(glued.best().unwrap().mgmt_no(), "1199090100100600000000001");
+
+    // 같은 법정동 안의 상가 보호는 층·호가 붙어도 그대로 유지한다.
+    let guarded = db.search("가상특별시 가상구 새빛동 50 별빛아파트1층");
+    assert_eq!(guarded.status, Status::Ambiguous, "{guarded:?}");
+
+    // `상가`를 붙여 쓴 토큰(`별빛아파트상가105호`)은 `상가`를 떼어 내 아파트로 오확정하지 않는다.
+    let safe = db.search("가상특별시 가상구 새빛동 50 별빛아파트상가105호");
+    assert_eq!(safe.status, Status::Ambiguous, "{safe:?}");
+}
+
+#[test]
+fn postal_code_narrows_ambiguous_candidates_safely() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119909000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+119909000002|달빛로|Dalbit-ro|01|가상특별시|Gasang|가상구|Gasang-gu|달빛동|Dalbit-dong|1|102|0||||
+119910000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|누리구|Nuri-gu|누리동|Nuri-dong|1|103|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100900000000001|119909000001|01|0|90|0|09981||||0
+1199090100100900000000002|119909000002|01|0|90|0|09982||||0
+1199100100100900000000001|119910000001|01|0|90|0|09983||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100900000000001|1|1199090100|가상특별시|가상구|새빛동||0|90|0|1
+1199090100100900000000002|1|1199090200|가상특별시|가상구|달빛동||0|90|0|1
+1199100100100900000000001|1|1199100100|가상특별시|누리구|누리동||0|90|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100900000000001|1199095100|새빛동|09981|||가상회관|가상회관|0
+1199090100100900000000002|1199095100|새빛동|09982|||가상회관|가상회관|0
+1199100100100900000000001|1199105100|누리동|09983|||누리회관|누리회관|0
+",
+        "extra.txt",
+    )
+    .unwrap();
+
+    // 지번(법정동·행정동 중복): `[09981]`로 확정
+    let jibun_zip = db.search("[09981] 가상특별시 가상구 새빛동 90");
+    assert_eq!(jibun_zip.status, Status::Confirmed, "{jibun_zip:?}");
+    assert_eq!(
+        jibun_zip.best().unwrap().mgmt_no(),
+        "1199090100100900000000001"
+    );
+
+    // 도로명(시군구 생략): `우)09983`으로 확정
+    let road_zip = db.search("우)09983 가상특별시 별빛대로 90");
+    assert_eq!(road_zip.status, Status::Confirmed, "{road_zip:?}");
+    assert_eq!(
+        road_zip.best().unwrap().mgmt_no(),
+        "1199100100100900000000001"
+    );
+
+    // 건물명 단독 조회: `09982`로 확정
+    let name_zip = db.search("09982 가상특별시 가상구 가상회관");
+    assert_eq!(name_zip.status, Status::Confirmed, "{name_zip:?}");
+    assert_eq!(
+        name_zip.best().unwrap().mgmt_no(),
+        "1199090100100900000000002"
+    );
+
+    // 맞지 않는 우편번호는 무시하며 없음으로 바꾸지 않는다.
+    let wrong_zip = db.search("[99999] 가상특별시 가상구 새빛동 90");
+    assert_eq!(wrong_zip.status, Status::Ambiguous, "{wrong_zip:?}");
+
+    // 한 칸에 두 주소가 적힌 입력은 우편번호가 있어도 확정하지 않는다.
+    let two_addr = db.search("[09981] 가상특별시 가상구 별빛대로 90, 가상특별시 가상구 달빛로 90");
+    assert_eq!(two_addr.status, Status::Ambiguous, "{two_addr:?}");
+}
+
+#[test]
+fn postal_code_narrowing_keeps_reason_and_updates_count() {
+    let mut db = AddressDb::new();
+    db.add_text(
+        "\
+119909000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|가상구|Gasang-gu|새빛동|Saebit-dong|1|101|0||||
+119910000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|누리구|Nuri-gu|누리동|Nuri-dong|1|102|0||||
+119911000001|별빛대로|Byeolbit-daero|01|가상특별시|Gasang|한빛구|Hanbit-gu|한빛동|Hanbit-dong|1|103|0||||
+",
+        "road_code.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100900000000001|119909000001|01|0|90|0|09981||||0
+1199100100100900000000001|119910000001|01|0|90|0|09981||||0
+1199110100100900000000001|119911000001|01|0|90|0|09983||||0
+",
+        "address.txt",
+    )
+    .unwrap();
+    db.add_text(
+        "\
+1199090100100900000000001|1|1199090100|가상특별시|가상구|새빛동||0|90|0|1
+1199100100100900000000001|1|1199100100|가상특별시|누리구|누리동||0|90|0|1
+1199110100100900000000001|1|1199110100|가상특별시|한빛구|한빛동||0|90|0|1
+",
+        "jibun.txt",
+    )
+    .unwrap();
+
+    let without_zip = db.search("가상특별시 별빛대로 90");
+    assert_eq!(without_zip.status, Status::Ambiguous, "{without_zip:?}");
+    let reason = without_zip.reason.clone().unwrap();
+    assert!(reason.contains("3곳"), "{reason}");
+
+    // 우편번호로 3곳에서 2곳으로 좁혀도 사유 문구는 그대로 두고 후보 수만 고친다.
+    let with_zip = db.search("우)09981 가상특별시 별빛대로 90");
+    assert_eq!(with_zip.status, Status::Ambiguous, "{with_zip:?}");
+    assert_eq!(with_zip.candidates.len(), 2, "{with_zip:?}");
+    assert_eq!(with_zip.reason, Some(reason.replace("3곳", "2곳")));
+}
