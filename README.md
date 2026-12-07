@@ -92,7 +92,7 @@ $ kaddr search data/kaddr.idx --input 주소목록.txt --output 결과.tsv --for
 $ kaddr ui data/kaddr.idx
 ```
 
-`kaddr ui`는 로컬 브라우저에서 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `kaddr search --dict kaddr-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
+`kaddr ui`는 로컬 브라우저에서 쉬운 보기(기본: 쉬운 말 판정·말로 쓴 신뢰도·용어 도움말)와 자세히 보기(처리코드·신뢰도 숫자·정부 코드) 전환, 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `kaddr search --dict kaddr-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
 
 명령 없이 `kaddr`만 실행하면 사용자 데이터 폴더의 `kaddr.idx`(실행 파일 옆에 있으면 그 파일)로 같은 화면을 엽니다. 캐시가 아직 없으면 주소DB 폴더를 고르는 첫 설정 화면을 열고, 이미 실행 중이면 새로 띄우지 않고 열린 화면을 다시 엽니다. 일괄 정제 결과와 검토 내용은 브라우저(IndexedDB)에 자동 저장되어, 창을 닫았다 다시 열어도 7일 동안 이어서 할 수 있습니다.
 

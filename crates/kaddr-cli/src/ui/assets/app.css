@@ -1636,3 +1636,93 @@
   .batch-save-note.warn {
     color: var(--err-text);
   }
+
+  /* 쉬운 보기·자세히 보기 */
+  [data-view="easy"] .expert-only {
+    display: none !important;
+  }
+  .view-state {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--glass-pill-hover);
+    border: 1px solid var(--glass-border);
+    color: var(--text-muted);
+  }
+  [data-view="expert"] .view-state {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+  .explain-box {
+    margin-top: 14px;
+  }
+  .explain-box summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    width: fit-content;
+  }
+  .explain-box summary:hover {
+    color: var(--text-secondary);
+  }
+  .explain-box .explain-row {
+    margin-top: 10px;
+  }
+
+  /* ? 도움말 */
+  .help-tip {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    align-self: center;
+    width: 17px;
+    height: 17px;
+    padding: 0;
+    margin: 0 2px;
+    border-radius: 50%;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1;
+    vertical-align: middle;
+    cursor: help;
+  }
+  .help-tip:hover,
+  .help-tip:focus-visible {
+    background: var(--accent);
+    color: #fff;
+    outline: none;
+  }
+  .tip-box {
+    position: fixed;
+    z-index: 1000;
+    display: none;
+    max-width: min(320px, calc(100vw - 16px));
+    padding: 10px 13px;
+    border-radius: 12px;
+    background: var(--glass-card-strong);
+    border: 1px solid var(--glass-border-outer);
+    box-shadow: var(--card-shadow);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.6;
+    word-break: keep-all;
+    pointer-events: none;
+  }
+  .tip-box.show {
+    display: block;
+  }
+  [data-view="easy"] .kpi-grid {
+    grid-template-columns: minmax(0, 320px);
+  }

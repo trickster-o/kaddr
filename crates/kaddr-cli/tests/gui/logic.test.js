@@ -205,3 +205,53 @@ test("신뢰도 표시", () => {
   assert.equal(L.confClass(0.7), "mid");
   assert.equal(L.confClass(0.1), "low");
 });
+
+test("쉬운 보기의 신뢰도는 숫자 대신 말로 보여 준다", () => {
+  assert.equal(L.plainConfidence(0.999), "거의 확실");
+  assert.equal(L.plainConfidence(0.99), "거의 확실");
+  assert.equal(L.plainConfidence(0.97), "높음");
+  assert.equal(L.plainConfidence(0.7), "확인 권장");
+  assert.equal(L.plainConfidence(0.1), "낮음");
+  assert.equal(L.plainConfidence(undefined), "—");
+  assert.equal(L.plainStatus("confirmed"), "찾음");
+  assert.equal(L.plainStatus("ambiguous"), "후보 여럿");
+  assert.equal(L.plainStatus("not_found"), "못 찾음");
+});
+
+test("행마다 쉬운 보기 상태와 신뢰도를 함께 만든다", () => {
+  const auto = L.effectiveRow(confirmedRow(), undefined, 0.99);
+  assert.equal(auto.plainText, "찾음");
+  assert.equal(auto.plainConf, "거의 확실");
+  const low = L.effectiveRow(confirmedRow({ confidence: 0.97 }), undefined, 0.99);
+  assert.equal(low.plainText, "찾음 · 확인 필요");
+  assert.equal(low.plainConf, "높음");
+  const dict = L.effectiveRow(confirmedRow({ from_dict: true }), undefined, 0.99);
+  assert.equal(dict.plainText, "내 사전");
+  const amb = L.effectiveRow({ status_key: "ambiguous", total: 3, confidence: 0.4, candidates: [] }, undefined, 0.99);
+  assert.equal(amb.plainText, "후보 3개");
+  assert.equal(amb.plainConf, "골라 주세요");
+  const manual = L.effectiveRow(confirmedRow(), 0, 0.99);
+  assert.equal(manual.plainText, "직접 고름");
+  const sug = L.effectiveRow({ status_key: "not_found" }, { road_address: "가상특별시 가상구 가나다로 12" }, 0.99);
+  assert.equal(sug.plainText, "추천에서 고름");
+  assert.equal(L.effectiveRow({ status_key: "not_found" }, undefined, 0.99).plainText, "못 찾음");
+  assert.equal(L.effectiveRow({ status_key: "not_found", encoding_error: true }, undefined, 0.99).plainText, "글자 깨짐");
+});
+
+test("화면에서 쓰는 ? 도움말 용어는 모두 설명이 있다", () => {
+  const fs = require("node:fs");
+  const assets = path.join(__dirname, "../../src/ui/assets");
+  const html = fs.readFileSync(path.join(assets, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(assets, "app.js"), "utf8");
+  const used = new Set();
+  for (const m of html.matchAll(/data-term="([^"]+)"/g)) used.add(m[1]);
+  for (const m of js.matchAll(/helpTip\("([^"]+)"\)/g)) used.add(m[1]);
+  assert.ok(used.size >= 10, `용어 ${used.size}개만 찾음`);
+  for (const term of used) {
+    assert.ok(L.TERM_HELP[term], `도움말 없는 용어: ${term}`);
+  }
+  for (const [term, text] of Object.entries(L.TERM_HELP)) {
+    assert.ok(used.has(term), `화면에서 쓰지 않는 도움말: ${term}`);
+    assert.ok(text.endsWith("."), `문장으로 끝나지 않는 도움말: ${term}`);
+  }
+});

@@ -5,18 +5,19 @@
     { id: "jibun", label: "지번주소", header: "정제_지번주소", on: true },
     { id: "postal", label: "우편번호", header: "정제_우편번호", on: true },
     { id: "detail", label: "상세주소", header: "정제_상세주소", on: true },
-    { id: "status", label: "엔진 판정", header: "정제_상태", on: true },
+    { id: "status", label: "판정 (확정·모호·없음)", header: "정제_상태", on: true },
     { id: "approval", label: "승인 상태", header: "승인_상태", on: true },
-    { id: "confidence", label: "신뢰도", header: "정제_신뢰도", on: true },
+    // expert: 쉬운 보기에서는 고르는 칸을 숨기고 내보내지도 않는 숫자·코드 열
+    { id: "confidence", label: "신뢰도", header: "정제_신뢰도", on: true, expert: true },
     { id: "building_group", label: "같은 건물 그룹", header: "같은_건물_그룹", on: true },
     { id: "delivery_group", label: "같은 배송지 그룹", header: "같은_배송지_그룹", on: true },
-    { id: "code", label: "처리코드", header: "처리_코드", on: false },
+    { id: "code", label: "처리코드", header: "처리_코드", on: false, expert: true },
     { id: "building", label: "건물명", header: "건물명", on: false },
     { id: "admin_dong", label: "행정동", header: "행정동", on: false },
-    { id: "mgmt_no", label: "건물관리번호", header: "건물관리번호", on: false },
-    { id: "road_code", label: "도로명코드", header: "도로명코드", on: false },
-    { id: "legal_dong_code", label: "법정동코드", header: "법정동코드", on: false },
-    { id: "pnu", label: "PNU", header: "지번_PNU", on: false },
+    { id: "mgmt_no", label: "건물관리번호", header: "건물관리번호", on: false, expert: true },
+    { id: "road_code", label: "도로명코드", header: "도로명코드", on: false, expert: true },
+    { id: "legal_dong_code", label: "법정동코드", header: "법정동코드", on: false, expert: true },
+    { id: "pnu", label: "PNU", header: "지번_PNU", on: false, expert: true },
     { id: "reason", label: "사유", header: "검토_사유", on: false },
     { id: "src_row", label: "원본 행 번호", header: "원본_행", on: false },
   ];
@@ -69,6 +70,9 @@
     escapeHtml,
     fmtConf,
     confClass,
+    plainConfidence,
+    plainStatus,
+    TERM_HELP,
     approvalLabel,
     rowCandidates,
     sanitizeCell,
@@ -133,7 +137,7 @@
   }
   function syncThemeUi() {
     const dark = document.documentElement.dataset.theme === "dark";
-    $("themeLabel").textContent = dark ? "다크 글래스" : "라이트 글래스";
+    $("themeLabel").textContent = dark ? "어두운 화면" : "밝은 화면";
     $("themeIcon").textContent = dark ? "☾" : "☀";
   }
   syncThemeUi();
@@ -143,6 +147,114 @@
     localStorage.setItem("kaddr-theme", next);
     syncThemeUi();
   });
+
+  // 보기 방식: 쉬운 보기(기본)는 코드·숫자 대신 쉬운 말을, 자세히 보기는 코드·신뢰도 숫자·정부 코드를 모두 보여 준다.
+  if (localStorage.getItem("kaddr-view") === "expert") {
+    document.documentElement.dataset.view = "expert";
+  }
+  function isExpert() {
+    return document.documentElement.dataset.view === "expert";
+  }
+  /** data-easy가 있는 고정 문구를 보기 방식에 맞춰 바꾼다. 원래 문구(자세히 보기)는 처음 한 번 저장해 둔다. */
+  function applyViewText() {
+    const expert = isExpert();
+    document.querySelectorAll("[data-easy]").forEach((el) => {
+      if (el.dataset.expertText === undefined) el.dataset.expertText = el.textContent;
+      el.textContent = expert ? el.dataset.expertText : el.dataset.easy;
+    });
+    const btn = $("viewToggle");
+    btn.setAttribute("aria-pressed", expert ? "true" : "false");
+    $("viewState").textContent = expert ? "켬" : "끔";
+  }
+  applyViewText();
+  $("viewToggle").addEventListener("click", () => {
+    const next = isExpert() ? "easy" : "expert";
+    document.documentElement.dataset.view = next;
+    localStorage.setItem("kaddr-view", next);
+    applyViewText();
+    renderExportColChips();
+    if (state.lastSearch) renderHeroResult(state.lastSearch);
+    if (state.batchRows.length > 0) refreshBatchUi();
+    else renderLowerPreview();
+    showToast(next === "expert" ? "자세히 보기: 처리코드·신뢰도 숫자·정부 코드를 함께 보여 줍니다" : "쉬운 보기로 돌아왔습니다");
+  });
+
+  // ? 도움말: 화면 어디서나 같은 말풍선 하나를 띄운다(표·카드 안에서 잘리지 않도록 화면 기준 위치를 쓴다).
+  function helpTip(term) {
+    const text = TERM_HELP[term];
+    if (!text) return "";
+    return `<button type="button" class="help-tip" data-tip="${escapeHtml(text)}" aria-label="${escapeHtml(`${term} 도움말: ${text}`)}">?</button>`;
+  }
+  document.querySelectorAll("[data-term]").forEach((el) => {
+    el.outerHTML = helpTip(el.dataset.term);
+  });
+  const tipBox = document.createElement("div");
+  tipBox.className = "tip-box";
+  tipBox.setAttribute("role", "tooltip");
+  document.body.appendChild(tipBox);
+  let tipOwner = null;
+  function showTip(el) {
+    tipOwner = el;
+    tipBox.textContent = el.dataset.tip;
+    tipBox.classList.add("show");
+    const r = el.getBoundingClientRect();
+    const w = tipBox.offsetWidth;
+    const h = tipBox.offsetHeight;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2));
+    const below = r.bottom + 8 + h <= window.innerHeight;
+    tipBox.style.left = `${left}px`;
+    tipBox.style.top = `${below ? r.bottom + 8 : Math.max(8, r.top - h - 8)}px`;
+  }
+  function hideTip() {
+    tipOwner = null;
+    tipBox.classList.remove("show");
+  }
+  document.addEventListener("mouseover", (e) => {
+    const el = e.target.closest?.(".help-tip");
+    if (el) showTip(el);
+  });
+  document.addEventListener("mouseout", (e) => {
+    const el = e.target.closest?.(".help-tip");
+    if (el && el === tipOwner && !el.contains(e.relatedTarget) && document.activeElement !== el) hideTip();
+  });
+  document.addEventListener("focusin", (e) => {
+    const el = e.target.closest?.(".help-tip");
+    if (el) showTip(el);
+  });
+  document.addEventListener("focusout", (e) => {
+    if (e.target === tipOwner) hideTip();
+  });
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest?.(".help-tip");
+    if (el) {
+      // 표 행·칩 안에 있어도 행 열기·칩 선택이 함께 일어나지 않게 한다.
+      // 마우스를 올려 이미 떠 있어도 닫지 않는다. 다른 곳을 누르거나 Esc를 누르면 닫힌다.
+      e.preventDefault();
+      e.stopPropagation();
+      showTip(el);
+    } else if (tipOwner) {
+      hideTip();
+    }
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && tipOwner) hideTip();
+  });
+  window.addEventListener("scroll", hideTip, true);
+
+  /** 엔진이 주소를 읽은 과정. 쉬운 보기에서는 접어 두고, 자세히 보기에서는 펼쳐 보여 준다. */
+  function renderExplanation(lines, extraTags = "") {
+    const tags = (lines || []).map((line) => `<span class="explain-tag">${escapeHtml(line)}</span>`).join("");
+    if (isExpert()) {
+      return `<div class="explain-row">${tags}${extraTags}</div>`;
+    }
+    if (!tags) return "";
+    return `
+      <details class="explain-box">
+        <summary>엔진이 주소를 읽은 과정 보기 (${fmtNum(lines.length)}줄)</summary>
+        <div class="explain-row">${tags}</div>
+      </details>
+    `;
+  }
 
   // Navigation
   function switchTab(tab) {
@@ -482,12 +594,31 @@ curl "${origin}/api/db/status"`;
       c.is_apartment ? "(공동주택)" : "(일반건물)",
     ].join(" ");
     const roadCodeStr = c.road_code ? `${c.road_code}-${c.emd_seq || "01"}` : "—";
+    const expert = isExpert();
+    // 정부 코드 칸은 자세히 보기에서만 보여 준다.
+    const codeCells = expert ? `
+          <div class="attr-cell">
+            <span class="attr-k">건물관리번호 (25자리) ${helpTip("건물관리번호")}</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.mgmt_no || "")}">${escapeHtml(c.mgmt_no || "—")}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">도로명코드 · 일련번호 ${helpTip("도로명코드")}</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.road_code || "")}">${escapeHtml(roadCodeStr)}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">법정동코드 (10자리) ${helpTip("법정동코드")}</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.legal_dong_code || "")}">${escapeHtml(c.legal_dong_code || "—")}</span>
+          </div>
+          <div class="attr-cell">
+            <span class="attr-k">지번 PNU (19자리) ${helpTip("PNU")}</span>
+            <span class="attr-v mono" data-copy-val="${escapeHtml(c.pnu || "")}">${escapeHtml(c.pnu || "—")}</span>
+          </div>` : "";
 
     return `
-      <details class="detail-box" open>
+      <details class="detail-box" ${expert ? "open" : ""}>
         <summary>
-          <span>상세 주소 정보표 (정부 코드 · 행정동 · 지번 목록)</span>
-          <span style="font-size:11.5px; color:var(--text-muted); font-weight:600;">코드 클릭 시 복사</span>
+          <span>${expert ? "상세 주소 정보표 (정부 코드 · 행정동 · 지번 목록)" : "주소 정보 더 보기 (동 이름 · 지번 목록 등)"}</span>
+          ${expert ? `<span style="font-size:11.5px; color:var(--text-muted); font-weight:600;">코드 클릭 시 복사</span>` : ""}
         </summary>
         <div class="attr-grid">
           <div class="attr-cell">
@@ -495,7 +626,7 @@ curl "${origin}/api/db/status"`;
             <span class="attr-v">${escapeHtml(regionStr)}</span>
           </div>
           <div class="attr-cell">
-            <span class="attr-k">법정동 · 행정동</span>
+            <span class="attr-k">법정동 · 행정동 ${helpTip("법정동·행정동")}</span>
             <span class="attr-v">${escapeHtml(dongStr)}</span>
           </div>
           <div class="attr-cell">
@@ -503,7 +634,7 @@ curl "${origin}/api/db/status"`;
             <span class="attr-v">${escapeHtml(roadNoStr)}</span>
           </div>
           <div class="attr-cell">
-            <span class="attr-k">건물명 · 구분</span>
+            <span class="attr-k">건물명 · 구분 ${helpTip("공동주택")}</span>
             <span class="attr-v">${escapeHtml(bldgStr)}</span>
           </div>
           <div class="attr-cell">
@@ -514,24 +645,9 @@ curl "${origin}/api/db/status"`;
             <span class="attr-k">상세주소</span>
             <span class="attr-v">${escapeHtml(detailText || "—")}</span>
           </div>
-          <div class="attr-cell">
-            <span class="attr-k">건물관리번호 (25자리)</span>
-            <span class="attr-v mono" data-copy-val="${escapeHtml(c.mgmt_no || "")}">${escapeHtml(c.mgmt_no || "—")}</span>
-          </div>
-          <div class="attr-cell">
-            <span class="attr-k">도로명코드 · 일련번호</span>
-            <span class="attr-v mono" data-copy-val="${escapeHtml(c.road_code || "")}">${escapeHtml(roadCodeStr)}</span>
-          </div>
-          <div class="attr-cell">
-            <span class="attr-k">법정동코드 (10자리)</span>
-            <span class="attr-v mono" data-copy-val="${escapeHtml(c.legal_dong_code || "")}">${escapeHtml(c.legal_dong_code || "—")}</span>
-          </div>
-          <div class="attr-cell">
-            <span class="attr-k">지번 PNU (19자리)</span>
-            <span class="attr-v mono" data-copy-val="${escapeHtml(c.pnu || "")}">${escapeHtml(c.pnu || "—")}</span>
-          </div>
+${codeCells}
           <div class="attr-cell full">
-            <span class="attr-k">대표 · 관련 지번</span>
+            <span class="attr-k">대표 · 관련 지번 ${helpTip("지번")}</span>
             <span class="attr-v" title="${escapeHtml(jibunsText)}">${escapeHtml(jibunsText)}</span>
           </div>
         </div>
@@ -544,9 +660,17 @@ curl "${origin}/api/db/status"`;
     const elapsedText = typeof r.elapsed_us === "number"
       ? (r.elapsed_us < 1000 ? `${r.elapsed_us}µs` : `${(r.elapsed_us / 1000).toFixed(2)}ms`)
       : "";
-    const confPill = typeof r.confidence === "number"
-      ? `<span class="pill confidence ${confClass(r.confidence)}">신뢰도 ${r.confidence.toFixed(4)}</span>`
-      : `<span class="pill confidence low">신뢰도 없음</span>`;
+    const expert = isExpert();
+    // 쉬운 보기에서는 확정일 때만 신뢰도를 말로 보여 준다. 모호·없음의 점수는 1순위 후보의 점수라 오해하기 쉽다.
+    let confPill = "";
+    if (expert) {
+      confPill = typeof r.confidence === "number"
+        ? `<span class="pill confidence ${confClass(r.confidence)}">신뢰도 ${r.confidence.toFixed(4)}</span>`
+        : `<span class="pill confidence low">신뢰도 없음</span>`;
+    } else if (r.status_key === "confirmed" && typeof r.confidence === "number") {
+      confPill = `<span class="pill confidence ${confClass(r.confidence)}" title="신뢰도 ${r.confidence.toFixed(4)}">${plainConfidence(r.confidence)}</span>`;
+    }
+    if (confPill) confPill += helpTip("신뢰도");
 
     let mainBlock = "";
     if (r.status_key === "confirmed" && r.normalized) {
@@ -569,7 +693,7 @@ curl "${origin}/api/db/status"`;
           ${r.jibun ? `<span>지번 ${escapeHtml(r.jibun)}</span><span class="sep">·</span>` : ""}
           ${r.postal_code ? `<span>우편번호 <strong class="mono-num">${escapeHtml(r.postal_code)}</strong></span>` : ""}
           ${bldg}
-          ${elapsedText ? `<span class="sep">·</span><span class="mono-num">${elapsedText}</span>` : ""}
+          ${expert && elapsedText ? `<span class="sep">·</span><span class="mono-num">${elapsedText}</span>` : ""}
         </div>
         ${engHtml}
         ${renderAttrDetailBox(c0, r.detail)}
@@ -591,7 +715,11 @@ curl "${origin}/api/db/status"`;
         </div>
       `).join("");
       mainBlock = `
-        <div class="result-address" style="font-size:21px;">후보 ${fmtNum(r.total)}개가 있어 임의로 고르지 않았습니다</div>
+        <div class="result-address" style="font-size:21px;">${expert
+          ? `후보 ${fmtNum(r.total)}개가 있어 임의로 고르지 않았습니다`
+          : `조건에 맞는 주소가 ${fmtNum(r.total)}곳 있습니다. ${r.candidates.length < r.total
+            ? "지역(시·군·구)을 더 적으면 좁혀집니다"
+            : "아래에서 맞는 주소를 골라 주세요"}`}</div>
         ${r.reason ? `<div class="reason-banner">${escapeHtml(r.reason)}</div>` : ""}
         <div class="candidates-grid">${candHtml}</div>
       `;
@@ -600,7 +728,7 @@ curl "${origin}/api/db/status"`;
       const sugHtml = sugs.length > 0 ? `
         <div class="suggest-box">
           <div class="suggest-header">
-            <span>혹시 이 주소인가요? (2층 유연 추천 · 참고용)</span>
+            <span>혹시 이 주소인가요? (비슷한 주소 추천 · 참고용) ${helpTip("비슷한 주소 추천")}</span>
             <span style="font-size:11.5px; color:var(--text-muted); font-weight:600;">자동 확정되지 않습니다</span>
           </div>
           <div class="candidates-grid" style="margin-top:0;">
@@ -616,7 +744,7 @@ curl "${origin}/api/db/status"`;
                     ${(s.reasons || []).map((rs) => `<span class="reason-chip">${escapeHtml(rs)}</span>`).join("")}
                   </div>
                 </div>
-                <span class="score-pill">${Math.round((s.score || 0) * 100)}%</span>
+                <span class="score-pill" title="입력과 비슷한 정도">${Math.round((s.score || 0) * 100)}%</span>
                 <button type="button" class="btn sm dict-save" data-remember-sug="${idx}">기억하기</button>
                 <button type="button" class="btn sm" data-adopt="${escapeHtml(s.road_address)}">정제</button>
                 <button type="button" class="btn sm" data-copy="${escapeHtml(s.road_address)}">복사</button>
@@ -635,9 +763,6 @@ curl "${origin}/api/db/status"`;
     const loadTag = state.info
       ? `<span class="explain-tag">${state.info.from_cache ? `${(state.info.load_ms / 1000).toFixed(2)}초 캐시` : "로컬 색인"}</span>`
       : "";
-    const explainTags = (r.explanation || [])
-      .map((line) => `<span class="explain-tag">${escapeHtml(line)}</span>`)
-      .join("");
 
     const dictPill = (r.from_dict || r.code === "user_dict")
       ? `<span class="pill dict">내 사전</span>`
@@ -645,17 +770,15 @@ curl "${origin}/api/db/status"`;
 
     card.innerHTML = `
       <div class="result-top">
-        <span class="pill ${r.status_key}">${escapeHtml(r.status)}</span>
+        <span class="pill ${r.status_key}">${escapeHtml(expert ? r.status : plainStatus(r.status_key))}</span>
+        ${r.status_key === "ambiguous" ? helpTip("후보 여럿") : ""}
         ${dictPill}
-        <span class="pill code">${escapeHtml(r.code)}</span>
+        ${expert ? `<span class="pill code">${escapeHtml(r.code)}</span>` : ""}
         <span style="font-size:13px; color:var(--text-muted); font-weight:600;">${escapeHtml(r.code_label)}</span>
         <div class="result-top-right">${confPill}</div>
       </div>
       ${mainBlock}
-      <div class="explain-row">
-        ${explainTags}
-        ${loadTag}
-      </div>
+      ${renderExplanation(r.explanation, loadTag)}
     `;
 
     $("copyNormBtn")?.addEventListener("click", () => copyText(r.normalized, "표준 도로명주소를 복사했습니다"));
@@ -668,7 +791,7 @@ curl "${origin}/api/db/status"`;
     });
     card.querySelectorAll("[data-copy-val]").forEach((el) => {
       el.addEventListener("click", () => {
-        if (el.dataset.copyVal) copyText(el.dataset.copyVal, "코드를 복사했습니다");
+        if (el.dataset.copyVal) copyText(el.dataset.copyVal, `${el.dataset.copyVal} 복사했습니다`);
       });
     });
     card.querySelectorAll("[data-adopt]").forEach((btn) => {
@@ -896,7 +1019,8 @@ curl "${origin}/api/db/status"`;
     const lossyCtl = $("allowLossyControl");
     if (!el || !lossyCtl) return;
     if (errInfo && errInfo.count > 0) {
-      el.textContent = `${errInfo.message}. '손상 행 별도 표시 후 진행'을 체크하면 손상 행만 따로 표시하고 나머지를 정제할 수 있습니다.`;
+      el.textContent = `${errInfo.message}. '손상 행 별도 표시 후 진행'을 체크하면 손상 행만 따로 표시하고 나머지를 정제할 수 있습니다.`
+        + (isExpert() ? "" : " 글자 방식(인코딩)을 직접 고르려면 메뉴의 '자세히 보기'를 켜 주세요.");
       el.style.display = "block";
       lossyCtl.style.display = "flex";
     } else {
@@ -914,9 +1038,20 @@ curl "${origin}/api/db/status"`;
     return row && row.src_row ? `${row.src_row}행` : `#${idx + 1}`;
   }
 
+  /** 지금 보기 방식에서 고를 수 있는 내보내기 열. 쉬운 보기에서는 숫자·코드 열을 빼고 내보낸다. */
+  function visibleExportColumns() {
+    const expert = isExpert();
+    return EXPORT_COLUMNS.filter((c) => expert || !c.expert);
+  }
+
+  function activeExportColumns() {
+    const active = visibleExportColumns().filter((c) => state.exportCols.has(c.id));
+    return active.length > 0 ? active : EXPORT_COLUMNS.filter((c) => c.id === "road");
+  }
+
   function renderExportColChips() {
     const wrap = $("exportColChips");
-    wrap.innerHTML = EXPORT_COLUMNS.map((col) => {
+    wrap.innerHTML = visibleExportColumns().map((col) => {
       const on = state.exportCols.has(col.id);
       return `
         <label class="col-chip ${on ? "on" : ""}" data-col-id="${col.id}">
@@ -930,7 +1065,8 @@ curl "${origin}/api/db/status"`;
         e.preventDefault();
         const id = el.dataset.colId;
         if (state.exportCols.has(id)) {
-          if (state.exportCols.size > 1) state.exportCols.delete(id);
+          // 결과 열이 하나도 없는 파일은 만들지 않는다.
+          if (activeExportColumns().length > 1) state.exportCols.delete(id);
         } else {
           state.exportCols.add(id);
         }
@@ -965,7 +1101,7 @@ curl "${origin}/api/db/status"`;
 
     if (!hasBatch) {
       $("previewTitle").textContent = state.history.length > 0 ? "최근 조회 내역" : "일괄 정제 미리보기";
-      $("previewStat1").textContent = `자동 승인 ≥${state.threshold} · 대기`;
+      $("previewStat1").textContent = isExpert() ? `자동 승인 ≥${state.threshold} · 대기` : "자동 승인 · 대기";
       $("previewStat2").textContent = `최근 조회 ${state.history.length}건`;
       $("previewStat3").textContent = "오프라인 로컬 처리";
       if (state.history.length === 0) {
@@ -978,8 +1114,8 @@ curl "${origin}/api/db/status"`;
             ${state.history.slice(0, 5).map((r) => `
               <tr style="cursor:pointer;" data-replay="${escapeHtml(r.input)}">
                 <td>${escapeHtml(r.input)}</td>
-                <td style="width:120px;"><span class="pill ${r.from_dict ? "dict" : r.status_key}">${escapeHtml(r.from_dict ? "내 사전" : r.status)}${r.status_key === "ambiguous" ? ` (${r.total})` : ""}</span></td>
-                <td class="mono-num" style="width:90px; text-align:right;">${fmtConf(r.confidence)}</td>
+                <td style="width:120px;"><span class="pill ${r.from_dict ? "dict" : r.status_key}">${escapeHtml(r.from_dict ? "내 사전" : (isExpert() ? r.status : plainStatus(r.status_key)))}${r.status_key === "ambiguous" ? ` (${r.total})` : ""}</span></td>
+                <td class="mono-num" style="width:90px; text-align:right;">${isExpert() ? fmtConf(r.confidence) : (r.status_key === "confirmed" ? plainConfidence(r.confidence) : "—")}</td>
               </tr>
             `).join("")}
           </tbody>
@@ -1000,7 +1136,7 @@ curl "${origin}/api/db/status"`;
     const nfPct = c.total ? (c.notFound * 100 / c.total).toFixed(1) : "0.0";
 
     $("previewTitle").textContent = "일괄 정제 미리보기";
-    $("previewStat1").textContent = `자동 승인 ≥${state.threshold} · ${autoPct}%`;
+    $("previewStat1").textContent = isExpert() ? `자동 승인 ≥${state.threshold} · ${autoPct}%` : `자동·수동 승인 · ${autoPct}%`;
     $("previewStat2").textContent = `모호/검토 · ${ambPct}%`;
     $("previewStat3").textContent = `없음 · ${nfPct}%`;
 
@@ -1010,12 +1146,13 @@ curl "${origin}/api/db/status"`;
         <tbody>
           ${sample.map((row, idx) => {
             const eff = effectiveRow(row, idx);
+            const expert = isExpert();
             return `
               <tr style="cursor:pointer;" data-open-idx="${idx}">
                 <td>${escapeHtml(row.input)}</td>
                 <td style="color:var(--text-secondary);">${escapeHtml(eff.road || row.reason || "")}</td>
-                <td style="width:120px;"><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span></td>
-                <td class="mono-num" style="width:90px; text-align:right;">${escapeHtml(eff.confText)}</td>
+                <td style="width:120px;"><span class="pill ${eff.badgeClass}">${escapeHtml(expert ? eff.badgeText : eff.plainText)}</span></td>
+                <td class="mono-num" style="width:90px; text-align:right;">${escapeHtml(expert ? eff.confText : eff.plainConf)}</td>
               </tr>
             `;
           }).join("")}
@@ -1465,6 +1602,7 @@ curl "${origin}/api/db/status"`;
     const slice = indices.slice(start, start + state.pageSize);
 
     const tbody = $("batchTableBody");
+    const expert = isExpert();
     if (slice.length === 0) {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-state">조건에 맞는 행이 없습니다.</td></tr>`;
     } else {
@@ -1494,9 +1632,9 @@ curl "${origin}/api/db/status"`;
                 : ""}
               ${eff.english ? `<div class="mono-num" style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">${escapeHtml(eff.english)}</div>` : ""}
             </td>
-            <td><span class="pill ${eff.badgeClass}">${escapeHtml(eff.badgeText)}</span>${bldgBadge}${delivBadge}</td>
-            <td><span class="pill code">${escapeHtml(row.code)}</span></td>
-            <td class="mono-num" style="text-align:right;">${escapeHtml(eff.confText)}</td>
+            <td><span class="pill ${eff.badgeClass}" ${expert ? "" : `title="${escapeHtml(row.code_label || "")}"`}>${escapeHtml(expert ? eff.badgeText : eff.plainText)}</span>${bldgBadge}${delivBadge}</td>
+            <td class="expert-only"><span class="pill code" title="${escapeHtml(row.code_label || "")}">${escapeHtml(row.code)}</span></td>
+            <td class="mono-num" style="text-align:right;">${escapeHtml(expert ? eff.confText : eff.plainConf)}</td>
           </tr>
         `;
       }).join("");
@@ -1562,8 +1700,8 @@ curl "${origin}/api/db/status"`;
         <div class="review-row ${active}" data-qidx="${idx}">
           <div class="review-row-title">${escapeHtml(rowLabel(row, idx))} ${escapeHtml(row.input)}</div>
           <div class="review-row-meta">
-            <span class="pill ${eff.badgeClass}" style="font-size:11px; padding:3px 9px;">${escapeHtml(eff.badgeText)}</span>
-            <span class="mono-num">${escapeHtml(eff.confText)}</span>
+            <span class="pill ${eff.badgeClass}" style="font-size:11px; padding:3px 9px;">${escapeHtml(isExpert() ? eff.badgeText : eff.plainText)}</span>
+            <span class="mono-num">${escapeHtml(isExpert() ? eff.confText : eff.plainConf)}</span>
           </div>
         </div>
       `;
@@ -1599,7 +1737,7 @@ curl "${origin}/api/db/status"`;
       ? (sugs.length > 0
           ? `
             <div style="margin-top:18px; font-size:13px; font-weight:700; color:var(--accent);">
-              2층 유연 추천 후보 (클릭해 수동 채택)
+              비슷한 주소 추천 (맞는 주소를 클릭해 채택) ${helpTip("비슷한 주소 추천")}
             </div>
             <div class="candidates-grid">
               ${sugs.map((s, si) => {
@@ -1616,17 +1754,17 @@ curl "${origin}/api/db/status"`;
                         ${(s.reasons || []).map((rs) => `<span class="reason-chip">${escapeHtml(rs)}</span>`).join("")}
                       </div>
                     </div>
-                    <span class="score-pill">${Math.round((s.score || 0) * 100)}%</span>
+                    <span class="score-pill" title="입력과 비슷한 정도">${Math.round((s.score || 0) * 100)}%</span>
                     <span class="btn sm ${isSel ? "primary" : ""}">${isSel ? "채택됨" : "이 추천 채택"}</span>
                   </div>
                 `;
               }).join("")}
             </div>
           `
-          : `<div class="empty-state" style="padding:20px;">${row._sugsLoaded ? "추천 가능한 유사 주소가 없습니다." : "2층 유연 추천을 찾는 중…"}</div>`)
+          : `<div class="empty-state" style="padding:20px;">${row._sugsLoaded ? "추천할 만한 비슷한 주소가 없습니다." : "비슷한 주소를 찾는 중…"}</div>`)
       : `
         <div style="margin-top:18px; font-size:13px; font-weight:700; color:var(--text-secondary);">
-          후보를 클릭하거나 숫자 키(1–${Math.min(9, cands.length)})를 눌러 수동 확정하세요
+          맞는 후보를 클릭하거나 숫자 키(1–${Math.min(9, cands.length)})를 눌러 수동 확정하세요
         </div>
         <div class="candidates-grid">
           ${cands.map((c, ci) => `
@@ -1644,25 +1782,31 @@ curl "${origin}/api/db/status"`;
         </div>
       `;
 
+    const expert = isExpert();
+    const curEff = effectiveRow(row, curIdx);
+    const reviewConfPill = expert
+      ? `<span class="pill confidence ${confClass(row.confidence)}">신뢰도 ${fmtConf(row.confidence)}</span>`
+      : (row.status_key === "confirmed" && !hasOverride
+        ? `<span class="pill confidence ${confClass(row.confidence)}" title="신뢰도 ${fmtConf(row.confidence)}">${plainConfidence(row.confidence)}</span>`
+        : "");
     detailEl.innerHTML = `
       <div class="result-top">
         <span class="pill ${hasOverride ? "manual" : row.status_key}">
-          ${hasOverride ? "수동 확정됨" : escapeHtml(row.status)}
+          ${hasOverride ? "수동 확정됨" : escapeHtml(expert ? row.status : curEff.plainText)}
         </span>
-        <span class="pill code">${escapeHtml(row.code)}</span>
+        ${expert ? `<span class="pill code">${escapeHtml(row.code)}</span>` : ""}
+        <span style="font-size:13px; color:var(--text-muted); font-weight:600;">${escapeHtml(row.code_label || "")}</span>
         <div class="result-top-right">
           ${hasOverride
             ? `<button type="button" class="btn sm" id="undoOverrideBtn">확정 취소</button>`
             : ""}
-          <span class="pill confidence ${confClass(row.confidence)}">신뢰도 ${fmtConf(row.confidence)}</span>
+          ${reviewConfPill}${reviewConfPill ? helpTip("신뢰도") : ""}
         </div>
       </div>
-      <div style="font-size:12.5px; color:var(--text-muted); font-weight:600; margin-bottom:4px;">원본 입력 (#${curIdx + 1})</div>
+      <div style="font-size:12.5px; color:var(--text-muted); font-weight:600; margin-bottom:4px;">원본 입력 (${escapeHtml(rowLabel(row, curIdx))})</div>
       <div class="result-address" style="font-size:21px;">${escapeHtml(row.input)}</div>
       ${row.reason ? `<div class="reason-banner">${escapeHtml(row.reason)}</div>` : ""}
-      <div class="explain-row">
-        ${(row.explanation || []).map((e) => `<span class="explain-tag">${escapeHtml(e)}</span>`).join("")}
-      </div>
+      ${renderExplanation(row.explanation)}
       ${itemsHtml}
     `;
 
@@ -1861,7 +2005,7 @@ curl "${origin}/api/db/status"`;
       }
     }
 
-    const activeCols = EXPORT_COLUMNS.filter((c) => state.exportCols.has(c.id));
+    const activeCols = activeExportColumns();
     const headers = [...origHeaders, ...activeCols.map((c) => c.header)];
 
     const rows = state.batchRows.map((row, idx) => {

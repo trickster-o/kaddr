@@ -24,6 +24,43 @@
     return "low";
   }
 
+  /** 쉬운 보기에서 신뢰도 숫자 대신 보여 주는 말. 구간은 confClass와 같고 0.99 이상만 따로 나눈다. */
+  function plainConfidence(p) {
+    if (typeof p !== "number") return "—";
+    if (p >= 0.99) return "거의 확실";
+    if (p >= 0.95) return "높음";
+    if (p >= 0.60) return "확인 권장";
+    return "낮음";
+  }
+
+  /** 쉬운 보기에서 엔진 판정(확정·모호·없음) 대신 보여 주는 말. */
+  function plainStatus(statusKey) {
+    switch (statusKey) {
+      case "confirmed": return "찾음";
+      case "ambiguous": return "후보 여럿";
+      default: return "못 찾음";
+    }
+  }
+
+  /** 화면의 ? 도움말 문구. 쉬운 보기와 자세히 보기에서 같이 쓴다. */
+  const TERM_HELP = {
+    "신뢰도": "엔진이 고른 결과를 얼마나 확신하는지 0~1 사이 점수로 나타냅니다. 1에 가까울수록 확실합니다. 쉬운 보기에서는 0.99 이상을 '거의 확실', 0.95 이상을 '높음', 0.60 이상을 '확인 권장', 그 아래를 '낮음'으로 보여 줍니다.",
+    "자동 승인": "엔진이 하나로 정했고 신뢰도가 자동 승인 기준(기본 0.99) 이상이라 검토 없이 바로 쓰는 행입니다. 기준보다 낮거나 후보가 여럿인 행은 '검토 필요'로 모입니다.",
+    "자동 승인 기준": "신뢰도가 이 값 이상인 확정 행은 검토 없이 바로 씁니다. 값을 낮추면 검토할 행이 줄지만 잘못 고른 결과가 섞일 수 있습니다.",
+    "후보 여럿": "조건에 맞는 주소가 여럿이라 하나로 정하지 않았습니다. 엔진은 확실하지 않으면 임의로 고르지 않습니다. 맞는 후보를 직접 골라 주세요.",
+    "법정동·행정동": "법정동은 법으로 정한 동·리 이름이고, 행정동은 주민센터가 맡는 구역 이름입니다. 같은 곳이라도 이름이 다를 수 있습니다.",
+    "지번": "동·리 이름과 땅 번호로 위치를 나타내는 예전 방식 주소입니다. 한 건물이 여러 땅에 걸쳐 있으면 대표 지번과 관련 지번으로 나눠 보여 줍니다.",
+    "공동주택": "아파트·연립주택처럼 여러 세대가 함께 사는 건물입니다. 그 밖의 건물은 일반건물로 표시합니다.",
+    "건물관리번호": "건물마다 하나씩 붙는 25자리 고유 번호입니다. 다른 시스템과 주소를 맞춰 볼 때 씁니다.",
+    "도로명코드": "도로마다 붙는 12자리 번호입니다. 뒤의 두 자리는 읍·면·동 일련번호입니다.",
+    "법정동코드": "법정동마다 붙는 10자리 번호입니다.",
+    "PNU": "땅(필지)마다 붙는 19자리 번호입니다. 토지·건축물 자료와 연결할 때 씁니다.",
+    "비슷한 주소 추천": "정확히 맞는 주소를 찾지 못했을 때 비슷한 주소를 참고로 보여 줍니다. 자동으로 정해지지 않으니 맞는지 확인하고 골라 주세요. 퍼센트는 입력과 비슷한 정도입니다.",
+    "판정과 승인 상태": "판정은 엔진 결과(확정·모호·없음)이고, 승인 상태는 그 결과를 바로 써도 되는지(자동 승인·수동 승인·검토 대기·미해결)입니다.",
+    "같은 건물·배송지": "같은 건물은 건물이 같은 행을 B001처럼, 같은 배송지는 건물과 동·층·호까지 같은 행을 D001처럼 같은 번호로 묶습니다. 한 곳으로 가는 주문을 찾을 때 씁니다.",
+    "자료건수": "주소DB 압축 파일에 함께 들어 있는, 파일별 건수를 적은 파일입니다. 내려받은 파일이 빠짐없는지 건수로 확인할 때 씁니다.",
+  };
+
   /** 내보내기용 승인 상태. 엔진 판정(확정·모호·없음)과 별개로 업무상 승인 여부를 나타낸다. */
   function approvalLabel(eff) {
     switch (eff.category) {
@@ -111,6 +148,7 @@
         category: "manual",
         badgeClass: "manual",
         badgeText: "수동 확정",
+        plainText: "직접 고름",
         road: c.road_address,
         english: c.english_address || "",
         jibun: c.jibun_address || "",
@@ -127,6 +165,7 @@
         deliveryKey: c.delivery_key || "",
         deliveryState: c.delivery_state || "none",
         confText: "수동",
+        plainConf: "직접",
       };
     }
     if (ov && typeof ov === "object" && ov.road_address) {
@@ -134,6 +173,7 @@
         category: "manual",
         badgeClass: "manual",
         badgeText: "추천 채택",
+        plainText: "추천에서 고름",
         road: ov.road_address,
         english: ov.english_address || "",
         jibun: ov.jibun_address || "",
@@ -150,6 +190,7 @@
         deliveryKey: ov.delivery_key || "",
         deliveryState: ov.delivery_state || "none",
         confText: "추천",
+        plainConf: "추천",
       };
     }
     if (row.status_key === "confirmed") {
@@ -159,6 +200,7 @@
         category: isAuto ? "auto" : "review",
         badgeClass: isDict ? "dict" : "confirmed",
         badgeText: isDict ? "내 사전" : (isAuto ? "확정" : "저신뢰 확정"),
+        plainText: isDict ? "내 사전" : (isAuto ? "찾음" : "찾음 · 확인 필요"),
         road: row.normalized || "",
         english: row.english_address || "",
         jibun: row.jibun || "",
@@ -175,6 +217,7 @@
         deliveryKey: row.delivery_key || "",
         deliveryState: row.delivery_state || "none",
         confText: fmtConf(row.confidence),
+        plainConf: plainConfidence(row.confidence),
       };
     }
     if (row.status_key === "ambiguous") {
@@ -182,7 +225,10 @@
         category: "review",
         badgeClass: "ambiguous",
         badgeText: `모호 (${row.total})`,
+        plainText: `후보 ${row.total}개`,
         confText: fmtConf(row.confidence),
+        // 모호 행의 신뢰도는 1순위 후보의 점수라 쉬운 보기에서는 숫자 대신 고를 일이 남았음을 보여 준다.
+        plainConf: "골라 주세요",
       });
     }
     const isEncErr = Boolean(row.encoding_error);
@@ -190,7 +236,9 @@
       category: "not_found",
       badgeClass: isEncErr ? "enc-err" : "not_found",
       badgeText: isEncErr ? "인코딩 오류" : "없음",
+      plainText: isEncErr ? "글자 깨짐" : "못 찾음",
       confText: "—",
+      plainConf: "—",
     });
   }
 
@@ -273,6 +321,9 @@
     escapeHtml,
     fmtConf,
     confClass,
+    plainConfidence,
+    plainStatus,
+    TERM_HELP,
     approvalLabel,
     rowCandidates,
     effectiveRow,
