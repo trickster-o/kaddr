@@ -313,8 +313,9 @@ cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx \
 - **미해석 상세주소 원문 꼬리 보존**: `kaddr-core`의 `Detail::text()`는 구조화된 동·층·호만 조합하고, `Detail::full_text()`는 구조화된 동·층·호 뒤에 `Detail::other`(예: `별관 접수처`, `1층일부`의 `일부`, 여러 호·범위 표기)를 이어 돌려준다. CLI(`kaddr search`)와 GUI 일괄 정제의 상세주소(`detail` / `정제_상세주소`) 및 정제 도로명주소는 `Detail::full_text()`를 사용해 원문 꼬리를 버리지 않는다.
 - **같은 건물 vs 같은 배송 지점**:
   - `building_key`: 건물 식별자(25자리 건물관리번호). 같은 건물에 속하는 행을 `같은_건물_그룹`(`B001 (N)`)으로 묶는다.
-  - `delivery_key` / `delivery_state`: `Detail::other`가 비어 있는 경우에만 건물관리번호 + 정규화된 동·층·호(`A동`↔`가동` 동일 처리)로 `delivery_key`를 만들고(`delivery_state = "exact"`), 2건 이상 일치할 때 `같은_배송지_그룹`(`D001 (N)`)으로 묶는다.
-  - `Detail::other`가 남아 있으면(예: `별관 접수처`와 `본관 접수처`) `delivery_key`를 비우고 `delivery_state = "needs_check"`로 표시해 배송 지점 동일 판정을 보류한다. 같은 건물에 2건 이상이 있을 때 GUI와 내보내기 `같은_배송지_그룹` 열에는 `확인 필요 (미해석 상세)`로 표시한다.
+  - `delivery_key` / `delivery_state`: 건물관리번호 + 정규화된 동·층·호(`A동`↔`가동` 동일 처리)로 `delivery_key`를 만들고(`delivery_state = "exact"`), 2건 이상 일치할 때 `같은_배송지_그룹`(`D001 (N)`)으로 묶는다.
+  - `Detail::other`가 남아 있으면 그 원문 꼬리를 공백만 빼고 글자 그대로 `delivery_key`에 넣는다(`delivery_state = "needs_check"`). 주소 글자가 같으면 배송하는 쪽도 두 주문을 구별할 수 없으므로, 꼬리가 같은 주문(`1층 일부호`와 `1층 일부 호`)은 같은 배송 지점으로 묶는다. 한 글자라도 다르면(`별관 접수처`와 `본관 접수처`) 뜻을 해석할 수 없어 묶지 않는다.
+  - 같은 건물에 다른 주문이 있는데 꼬리가 같은 주문이 없는 행은 GUI와 내보내기 `같은_배송지_그룹` 열에 `확인 필요 (미해석 상세)`로 표시한다.
 - **자동·수동 승인 키 일치**: 자동 확정 행, 사용자 사전 적중 행, `모호` 행의 각 후보(`candidates[]`), 2층 유연 추천(`/api/suggest`, `suggestions[]`) 모두 서버의 같은 `compute_group_keys`로 `building_key`·`delivery_key`·`delivery_state`를 계산해 응답에 포함한다. 브라우저는 표시 문자열로 키를 재구성하지 않고 서버가 내려준 키를 그대로 사용한다.
 
 ## 성능

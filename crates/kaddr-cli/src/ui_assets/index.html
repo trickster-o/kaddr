@@ -3107,14 +3107,16 @@ curl "${origin}/api/db/status"`;
         }
         blist.push(idx);
       }
-      if (eff.deliveryState === "exact" && eff.deliveryKey) {
+      // 배송 지점 키는 서버가 만든다. 미해석 상세가 있는 행은 글자가 같은 꼬리끼리만 같은 키를 받는다.
+      if (eff.deliveryKey && (eff.deliveryState === "exact" || eff.deliveryState === "needs_check")) {
         let dlist = byDelivery.get(eff.deliveryKey);
         if (!dlist) {
           dlist = [];
           byDelivery.set(eff.deliveryKey, dlist);
         }
         dlist.push(idx);
-      } else if (eff.deliveryState === "needs_check" && eff.buildingKey) {
+      }
+      if (eff.deliveryState === "needs_check" && eff.buildingKey) {
         needsCheckCandidates.push(idx);
       }
     });
@@ -3147,7 +3149,8 @@ curl "${origin}/api/db/status"`;
 
     const deliveryCheckIndices = new Set();
     for (const idx of needsCheckCandidates) {
-      if (buildingInfo.has(idx)) {
+      // 같은 건물에 다른 주문이 있는데 글자가 같은 주문이 없으면 사람이 확인한다.
+      if (buildingInfo.has(idx) && !deliveryInfo.has(idx)) {
         deliveryCheckIndices.add(idx);
       }
     }
@@ -3628,7 +3631,7 @@ curl "${origin}/api/db/status"`;
     if (checkCount > 0) {
       checkEl.style.display = "inline-flex";
       checkEl.textContent = `배송지 확인 필요 ${fmtNum(checkCount)}건`;
-      checkEl.title = "같은 건물에 속하지만 동·층·호로 해석되지 못한 상세주소가 있어 같은 배송지 판정을 보류한 행입니다";
+      checkEl.title = "같은 건물에 다른 주문이 있는데, 동·층·호로 해석되지 못한 상세주소가 달라 같은 배송지인지 정하지 못한 행입니다";
     } else {
       checkEl.style.display = "none";
     }
@@ -3723,7 +3726,7 @@ curl "${origin}/api/db/status"`;
         const delivBadge = deliv
           ? ` <span class="pill dup" title="같은 배송 지점(건물+동·층·호 일치) ${deliv.count}건">배송지 ${escapeHtml(deliv.group)} (${deliv.count})</span>`
           : isCheck
-            ? ` <span class="pill check" title="미해석 상세주소(${escapeHtml(eff.detailOther || eff.detail)})가 있어 같은 배송 지점 판정을 보류했습니다">배송지 확인 필요</span>`
+            ? ` <span class="pill check" title="미해석 상세주소(${escapeHtml(eff.detailOther || eff.detail)})가 같은 건물의 다른 주문과 달라 같은 배송 지점인지 정하지 못했습니다">배송지 확인 필요</span>`
             : "";
         const canReview = row.status_key === "ambiguous" || row.status_key === "not_found" || eff.category === "review" || eff.category === "manual";
         return `

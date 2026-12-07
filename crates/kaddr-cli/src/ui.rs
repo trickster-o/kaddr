@@ -1629,8 +1629,9 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut orig_headers: Vec<String> = Vec::new();
     let mut building_counts: HashMap<String, usize> = HashMap::new();
     let mut delivery_counts: HashMap<String, usize> = HashMap::new();
-    // 배송 지점 판정을 보류한 행 수(건물별). 같은 건물에 2건 이상일 때만 확인 대상으로 센다.
-    let mut needs_check_by_building: HashMap<String, usize> = HashMap::new();
+    // 미해석 상세가 있는 행의 (건물 키, 배송 지점 키). 같은 건물에 2건 이상 있고
+    // 글자가 같은 행이 없으면 확인 대상으로 센다.
+    let mut text_keyed_rows: Vec<(String, String)> = Vec::new();
     let db = state.current_db();
     let dict_snapshot = state.dict.read().unwrap_or_else(|e| e.into_inner()).clone();
 
@@ -1726,7 +1727,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                     keys,
                     &mut building_counts,
                     &mut delivery_counts,
-                    &mut needs_check_by_building,
+                    &mut text_keyed_rows,
                 );
                 let _ = write_dict_hit_json(
                     &mut out,
@@ -1760,7 +1761,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
                         keys,
                         &mut building_counts,
                         &mut delivery_counts,
-                        &mut needs_check_by_building,
+                        &mut text_keyed_rows,
                     );
                 }
             }
@@ -1810,11 +1811,13 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         })
         .collect();
     bldg_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let delivery_needs_check: usize = needs_check_by_building
+    let delivery_needs_check = text_keyed_rows
         .iter()
-        .filter(|(k, _)| building_counts.get(*k).is_some_and(|&c| c >= 2))
-        .map(|(_, &c)| c)
-        .sum();
+        .filter(|(bk, dk)| {
+            building_counts.get(bk).is_some_and(|&c| c >= 2)
+                && delivery_counts.get(dk).is_none_or(|&c| c < 2)
+        })
+        .count();
 
     let mut dup_groups = 0usize;
     let mut dup_rows = 0usize;
@@ -1921,8 +1924,10 @@ fn api_sample_xlsx() -> Response {
 /// - `building_key`: 건물 식별자(보통 25자리 건물관리번호). 같은 건물에 속하는 주문을 묶는다.
 /// - `delivery_key`: 건물 + 구조화된 상세주소(동·층·호, `A동`↔`가동` 동일 처리).
 ///   동·층·호로 해석되지 못한 원문 꼬리(`Detail::other`, 예: `별관 접수처`)가 남아 있으면
-///   서로 다른 배송 지점을 하나로 합치지 않도록 `None`으로 비워 두고 판정을 보류한다.
-/// - `delivery_state`: `"exact"`(배송 지점 비교 가능) · `"needs_check"`(미해석 상세로 확인 필요) · `"none"`(건물 미확정).
+///   그 꼬리를 공백만 빼고 글자 그대로 키에 넣는다. 그래서 글자가 같은 꼬리(`1층 일부호` 두 건)는
+///   같은 배송 지점으로 묶이고, 한 글자라도 다른 꼬리(`별관 접수처`와 `본관 접수처`)는 묶이지 않는다.
+/// - `delivery_state`: `"exact"`(동·층·호로 비교) · `"needs_check"`(미해석 상세가 있어 글자가 같을 때만 묶음.
+///   같은 건물에 묶이지 않은 다른 주문이 있으면 확인 필요로 표시) · `"none"`(건물 미확정).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GroupKeys {
     building_key: Option<String>,
@@ -1935,17 +1940,26 @@ fn tally_group_keys(
     keys: GroupKeys,
     building_counts: &mut HashMap<String, usize>,
     delivery_counts: &mut HashMap<String, usize>,
-    needs_check_by_building: &mut HashMap<String, usize>,
+    text_keyed_rows: &mut Vec<(String, String)>,
 ) {
     let Some(bk) = keys.building_key else {
         return;
     };
     if let Some(dk) = keys.delivery_key {
-        *delivery_counts.entry(dk).or_insert(0) += 1;
-    } else if keys.delivery_state == "needs_check" {
-        *needs_check_by_building.entry(bk.clone()).or_insert(0) += 1;
+        *delivery_counts.entry(dk.clone()).or_insert(0) += 1;
+        if keys.delivery_state == "needs_check" {
+            text_keyed_rows.push((bk.clone(), dk));
+        }
     }
     *building_counts.entry(bk).or_insert(0) += 1;
+}
+
+/// 미해석 상세 비교용 글자 키: 공백을 빼고 영문은 소문자로 맞춘다(`별관 접수처` = `별관접수처`).
+fn compact_text_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn compute_group_keys(
@@ -1964,9 +1978,10 @@ fn compute_group_keys(
     match parsed_detail {
         Some(detail) => {
             if detail.has_unparsed() {
+                let tail = compact_text_key(&detail.other_text());
                 GroupKeys {
                     building_key,
-                    delivery_key: None,
+                    delivery_key: Some(format!("{}|t:{tail}", make_dup_key_detail(id, detail))),
                     delivery_state: "needs_check",
                 }
             } else {
@@ -1985,10 +2000,10 @@ fn compute_group_keys(
                     delivery_state: "exact",
                 }
             } else {
-                // 구조화 파싱 결과가 없는 임의 상세 문자열은 배송 지점 동일성을 보류한다.
+                // 구조화 파싱 결과가 없는 임의 상세 문자열은 글자가 같을 때만 같은 배송 지점으로 본다.
                 GroupKeys {
                     building_key,
-                    delivery_key: None,
+                    delivery_key: Some(format!("{id}|r:{}", compact_text_key(raw_detail))),
                     delivery_state: "needs_check",
                 }
             }
@@ -4571,7 +4586,33 @@ Sec-Fetch-Site: same-origin
             json.contains("\"delivery_state\":\"needs_check\""),
             "{json}"
         );
-        assert!(json.contains("\"delivery_key\":null"), "{json}");
+
+        // 미해석 꼬리의 글자가 같으면(공백 차이만 있으면) 같은 배송 지점으로 묶고 확인 대상에서 뺀다.
+        let same_text = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines".into(),
+                body: "서울특별시 가상구 가나다로 15-3 1층 일부호
+                       서울특별시 가상구 가나다로 15-3 1층 일부 호
+                       서울특별시 가상구 가나다로 15-3 별관 접수처
+                       서울특별시 가상구 가나다로 15-3 별관접수처
+                       서울특별시 가상구 가나다로 15-3 본관 접수처
+"
+                .as_bytes()
+                .to_vec(),
+            },
+            &state,
+        );
+        let same_json = String::from_utf8(same_text.body).unwrap();
+        assert!(same_json.contains("\"building_rows\":5"), "{same_json}");
+        assert!(same_json.contains("\"duplicate_groups\":2"), "{same_json}");
+        assert!(same_json.contains("\"duplicate_rows\":4"), "{same_json}");
+        // `본관 접수처`만 같은 글자가 없어 확인 대상으로 남는다.
+        assert!(
+            same_json.contains("\"delivery_needs_check\":1"),
+            "{same_json}"
+        );
 
         // 2. 자동 승인 행, 모호 수동 후보 선택 행, 2층 추천 채택 행이 모두 서버의 같은 키를 공유한다.
         let mut db = AddressDb::new();
