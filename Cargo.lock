@@ -192,7 +192,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "kaddr"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "kaddr-core"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "encoding_rs",
  "tempfile",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "kaddr-eval"
-version = "0.4.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",

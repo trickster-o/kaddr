@@ -6,7 +6,7 @@
 
 *An offline Korean road-name address lookup and normalization engine written in Rust.*
 
-행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 v0.4입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`kaddr ui`)를 함께 제공합니다.
+행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 **1.0.0**입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`kaddr ui`)를 함께 제공합니다.
 
 ## 배경
 
@@ -90,6 +90,8 @@ $ kaddr ui data/kaddr.idx
 
 `kaddr ui`는 로컬 브라우저에서 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `kaddr search --dict kaddr-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
 
+![kaddr 1.0.0 로컬 웹 GUI 미리 보기 (가상 fixture 데이터)](docs/ui-preview.png)
+
 내 사전(`kaddr-dict.tsv`)과 작업 기록(`kaddr-audit.jsonl`)은 사용자 데이터 폴더(Windows `%LOCALAPPDATA%\kaddr`, macOS `~/Library/Application Support/kaddr`, Linux `~/.local/share/kaddr`)에 저장되며, 예전처럼 주소DB 옆에 사전이 있으면 처음 실행할 때 새 위치로 복사합니다. 작업 기록에는 일괄 정제·수동 확정·사전 변경·내보내기를 작업 ID·행 번호·건물관리번호로만 남기고 입력 주소 원문은 남기지 않습니다(`--audit-log`로 위치 변경, `--no-audit-log`로 끄기). 일괄 정제는 한 번에 100,000행, 업로드 파일 32MB까지 처리합니다.
 
 `--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, 깨진 바이트(디코딩 오류)가 있으면 손상 행 수와 첫 위치를 알리고 중단합니다(`--encoding utf8|cp949`로 인코딩을 지정하거나 `--allow-lossy`로 손상 행만 오류 표시 후 계속 진행할 수 있습니다). `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`kaddr search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
@@ -142,7 +144,7 @@ match result.confirmed_normalized() {
   - 비주소 잡음 정리와 마스킹 가드 — 대괄호 태그(`[03171]`, `[배송지]`), 우편번호 접두, 연락처, 배송 메모(현관 비밀번호 포함)를 정리하고, `*` 마스킹 주소가 임의의 건물명으로 오확정되지 않게 차단
   - 주소DB에 없는 도로명·지역·지번 오타 교정 — 한 자모·`번길`/`길` 혼동·가지도로 `번길`/`길` 생략(`세종대로 23 5`), 한 글자 빠짐·겹침, 한 글자 자모 둘, 시군구 범위 정준 자모 열 거리 1–2(받침 밀림·두 음절 분산·미완성 자모·음절 자리 바꿈·끝 글자 생략)와 지번 동·리 및 시군구·시도 오타를 가까운 차이 우선으로 교정
   - 처리 코드 13종 — 어떻게 찾았는지(`road`, `jibun`, `building_name`, `corrected_road`), 모호하면 지역이 겹치는지 한 지역 안에 여럿인지(`multiple_regions`, `multiple_buildings`), 없으면 무엇이 빠졌는지(`not_in_region`, `no_such_number`, `missing_number`, `region_only`, `not_address` 등) → [코드 목록](docs/design.md#9-처리-코드)
-  - 신뢰도 점수(`confidence`, 0~1) — 음식점·통신판매업·상가정보 다중 도메인 Dev로 보정한 1순위 정답 확률 추정치(`확정`·`모호`에 제공, `모호` 상한 `0.85`, `없음`은 `None`) → [신뢰도 설계](docs/design.md#15-신뢰도-점수)
+  - 신뢰도 점수(`confidence`, 0~1) — 음식점·통신판매업·상가정보 다중 도메인 Dev로 보정한 1순위 정답 확률 추정치(`확정`·`모호`에 제공, `모호` 상한 `0.85`, 지번 확정 + 미해석 꼬리 상한 `0.985`, `없음`은 `None`) → [신뢰도 설계](docs/design.md#15-신뢰도-점수)
   - **영문 도로명주소 및 정부 코드**: `209, Sejong-daero, Jongno-gu, Seoul` 공식 영문 도로명주소와 건물관리번호(25자리)·도로명코드(12자리)·법정동코드(10자리)·지번 PNU(19자리) 조회 지원
   - **2층 점수 기반 유연 추천 및 실시간 자동완성 (`kaddr search --suggest`, `AddressDb::suggest`, `AddressDb::autocomplete`)**
     - 1층 엄격 조회 결과를 바꾸지 않고, 어순 뒤바뀜·도로명 접미사 생략·심한 오타·번호 누락 입력에 대해 참고용 상위 후보와 적합도 점수·근거를 제안 → [2층 추천 설계](docs/design.md#17-2층-점수-기반-유연-추천-addressdbsuggest)
@@ -151,10 +153,11 @@ match result.confirmed_normalized() {
 
 2026년 11월 주소DB 전체분 기준 측정 결과입니다(Windows 10, release 빌드).
 
-- **메모리·속도**: 전국 원본 적재 9.6초 + 색인 2.2초(캐시 로드 **0.45초**), 최대 메모리 ~1GB, 검색 약 20만 건/초 → [설계 및 성능](docs/design.md#성능)
-- **정확도**: 전국 합성 테스트셋 51,467건(35개 변형, 시드 42)에서 1순위 정답 98.6%(도로명 오타·붙여 쓴 오타 각 98.3%, 시도부터 붙여 쓴 오타 98.2%, 한 글자 빠짐 88.9%, 한 글자 겹침 99.5%, 자모 둘 오타 99.0%, 띄어 쓴 도로명 100%), `확정` 50,030건 중 오답 10건(모두 더 가까운 실존 주소·상위 오타와 충돌, 빠짐·겹침·자모 둘·지역 붙여 쓰기 교정 자체 오답 0건) → [정확도 측정](docs/evaluation.md)
-- **실제 입력**: 공공 인허가 사업장 주소에서 Dev(60,000건) 1순위 97.8%·확정 57,554건 중 오답 4건, Holdout(60,000건) 1순위 97.9%·확정 57,617건 중 오답 8건, 본번이 없는 입력(Dev 91건·Holdout 46건) 모두 `없음`. 통신판매업 Test(1,636건) 1순위 99.0%·확정 중 오답 0건, 상가정보 Test(20,712건, 우편번호·상호·배송 메모 잡음 포함) 1순위 98.5%·확정 20,058건 중 오답 19건, `*` 마스킹·잡음뿐인 입력 800건 모두 `없음` → [실제 입력 측정](docs/evaluation.md#실제-입력-공공-인허가-사업장-주소)
-- **신뢰도 보정**: 음식점·통신판매업·상가정보 Dev 5-겹 교차 검증(81,600건) ECE `0.0008`·Brier `0.00707`(`confidence ≥ 0.99` 자동 승인 95.7%, 오답 4건), 상가정보 Test ECE `0.0014`(자동 승인 96.6%, 오답 3건), Holdout ECE `0.0018`·Brier `0.00663`(자동 승인 95.6%, 오답 5건), 전국 합성 테스트셋 ECE `0.0055`·Brier `0.00418` → [신뢰도 보정](docs/evaluation.md#신뢰도-보정)
+- **메모리·속도**: 전국 원본 적재 9.6초 + 색인 2.2초(캐시 v4 로드 **0.57~0.65초**, XXH64 체크섬 검증 포함), 최대 메모리 ~1GB, 검색 약 20만 건/초 → [설계 및 성능](docs/design.md#성능)
+- **정확도 (합성)**: 전국 합성 테스트셋 51,463건(35개 변형, 시드 42)에서 1순위 정답 98.6%(도로명 오타·붙여 쓴 오타 각 98.3%, 시도부터 붙여 쓴 오타 98.2%, 한 글자 빠짐 89.1%, 한 글자 겹침 99.5%, 자모 둘 오타 99.0%, 띄어 쓴 도로명 100%), **`확정` 49,964건 중 오답 0건** → [정확도 측정](docs/evaluation.md)
+- **실제 입력**: 공공 인허가 사업장 주소에서 Dev(60,000건) 1순위 97.8%·확정 57,529건 중 오답 4건, Holdout(60,000건) 1순위 97.9%·확정 57,589건 중 오답 5건, 본번이 없는 입력(Dev 91건·Holdout 46건) 모두 `없음`. 통신판매업 Test(1,636건) 1순위 98.7%·확정 1,566건 중 오답 0건, 상가정보 Test(20,712건, 우편번호·상호·배송 메모 잡음 포함) 1순위 98.5%·확정 20,049건 중 오답 11건, `*` 마스킹·잡음뿐인 입력 800건 모두 `없음` → [실제 입력 측정](docs/evaluation.md#실제-입력-공공-인허가-사업장-주소)
+- **처음 보는 업종 수용 시험과 한계**: 개발·보정에 쓰지 않은 업종 3개 조합(의원·미용업, 세탁업·식품제조가공업, 숙박업·동물병원 각 20,000건) 결과도 그대로 공개합니다. CSV·`.xlsx` 일괄 정제 행 보존(각 20,207행 일치)을 통과했고 숙박업·동물병원 도로명 9,714건에서 엔진 의심 오답 0건을 기록했으나, 인허가 원본의 도로명·지번 불일치 비율이 업종마다 크게 다르며(음식점 Holdout 1만 건당 0.9건 대비 최대 64.8건) 지번 뒤 상가·건물명 꼬리 경계 사례가 남습니다. 새 업무에 도입하기 전에는 해당 업무 주소 일부로 먼저 확인하는 것을 권장합니다 → [수용 시험 및 한계](docs/evaluation.md#수용-시험)
+- **신뢰도 보정**: 음식점·통신판매업·상가정보 Dev 5-겹 교차 검증(81,600건) ECE `0.0016`·Brier `0.00707`(`confidence ≥ 0.95` 자동 승인 96.1%·오답 10건, `≥ 0.99` 자동 승인 90.2%·오답 4건 — 지번 + 미해석 꼬리 상한 `0.985` 적용), 상가정보 Test ECE `0.0014`, Holdout ECE `0.0016`·Brier `0.00663`, 전국 합성 테스트셋 ECE `0.0057`·Brier `0.00415` → [신뢰도 보정](docs/evaluation.md#신뢰도-보정)
 - **2층 유연 추천**: 어순 뒤바뀜·접미사 생략·심한 오타·번호 누락 입력 Test 1,668건에서 Hit@1 95.9%·Hit@5 96.8%, 1층이 `없음`으로 남긴 691건 중 93.1%를 상위 5 안에서 구제(건당 0.33ms) → [2층 유연 추천](docs/evaluation.md#2층-유연-추천)
 - **결과가 없어야 하는 입력**: 건물번호 없음·지역만·없는 건물번호·다른 시도 8,000건 모두 `없음`, 처리 코드 100% 일치
 
@@ -201,9 +204,10 @@ $ kaddr rollback data/kaddr.idx --generation 2
 ## 개발 및 검증
 
 ```console
-cargo test
+cargo test --all
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 node --test crates/kaddr-cli/tests/gui/logic.test.js
 ```
@@ -224,9 +228,11 @@ cargo run --release -p kaddr-eval -- run data/ data/eval/synthetic.tsv
 ## 문서
 
 - [CHANGELOG.md](CHANGELOG.md): 버전별 주요 변경 이력
+- [CONTRIBUTING.md](CONTRIBUTING.md): 개발 환경, 필수 검증, 기여 원칙
+- [SECURITY.md](SECURITY.md): 오프라인 보안 모델, 로컬 서버 제한, 취약점 제보
 - [docs/design.md](docs/design.md): 아키텍처, 설계 결정, 성능 측정, 향후 과제
 - [docs/data-format.md](docs/data-format.md): 주소DB 스키마, 표기 규칙, 실데이터 관찰 메모
-- [docs/evaluation.md](docs/evaluation.md): 합성·실제 입력 테스트셋 구성과 정확도 측정 결과
+- [docs/evaluation.md](docs/evaluation.md): 합성·실제 입력·수용 시험 구성과 정확도 측정 결과
 
 ## 라이선스
 
