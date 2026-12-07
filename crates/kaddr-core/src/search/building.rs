@@ -455,6 +455,9 @@ const GENERIC_NAMES: [&str; 24] = [
     "빌딩",
 ];
 
+/// 다른 이름에 들어 있는지 맞춰 볼 건물명의 최소 글자 수.
+const MIN_PARTIAL_CHARS: usize = 5;
+
 /// 지번 뒤에 이름이 맞춰 보지 않을 만큼 흔한 건물 수. 이보다 많은 건물이 쓰는 이름은 흔한 이름으로 본다.
 const MAX_NAME_HITS: usize = 2000;
 
@@ -469,18 +472,30 @@ impl AddressDb {
         chosen: &AddressEntry<'a>,
         groups: &[&[&str]],
     ) -> Vec<AddressEntry<'a>> {
-        if chosen.building_names().any(|n| mentions_name(groups, n)) {
-            return Vec::new();
-        }
         // 고른 건물이 공동주택이면 같은 단지의 다른 필지 동일 수 있다. 상가를 가리키는 말이 있으면
         // 단지 이름 뒤에 상가를 적은 것(`OO아파트 상가동`)이라 고른 건물이 그 상가일 수 있다.
+        // 단지 상가는 단지와 다른 필지·다른 도로에 있는 경우가 많아 도로나 지번으로는 가를 수 없다.
         let commercial = groups
             .iter()
             .flat_map(|w| w.iter())
             .any(|t| mentions_shop(t));
-        if chosen.is_apartment() || commercial {
+        if chosen.is_apartment()
+            || commercial
+            || chosen.building_names().any(|n| mentions_name(groups, n))
+        {
             return Vec::new();
         }
+        let index = self.index();
+        let area = self.names.lookup(if chosen.sigungu().is_empty() {
+            chosen.sido()
+        } else {
+            chosen.sigungu()
+        });
+        let nearby = |e: &AddressEntry<'_>| {
+            e.sido() == chosen.sido()
+                && e.sigungu() == chosen.sigungu()
+                && e.emd_name() == chosen.emd_name()
+        };
         for words in groups {
             for at in 0..words.len() {
                 for len in (1..=(words.len() - at).min(MAX_NAME_TOKENS)).rev() {
@@ -498,22 +513,44 @@ impl AddressDb {
                     if key.chars().count() < 3 || GENERIC_NAMES.contains(&key.as_str()) {
                         continue;
                     }
-                    let hits = self.index().buildings_named(&key);
-                    if hits.is_empty() || hits.len() > MAX_NAME_HITS {
+                    let hits = index.buildings_named(&key);
+                    if hits.len() > MAX_NAME_HITS {
                         continue;
                     }
                     let mut others: Vec<AddressEntry<'a>> = Vec::new();
                     let mut elsewhere = false;
-                    for e in hits.iter().filter_map(|&i| self.entry_at(i)) {
-                        let nearby = e.sido() == chosen.sido()
-                            && e.sigungu() == chosen.sigungu()
-                            && e.emd_name() == chosen.emd_name();
-                        if !nearby {
-                            elsewhere = true;
-                        } else if !e.cmp_mgmt_no(chosen).is_eq()
-                            && !others.iter().any(|o| o.cmp_mgmt_no(&e).is_eq())
-                        {
-                            others.push(e);
+                    let gather =
+                        |hits: &[u32], others: &mut Vec<AddressEntry<'a>>, elsewhere: &mut bool| {
+                            for e in hits.iter().filter_map(|&i| self.entry_at(i)) {
+                                if !nearby(&e) {
+                                    *elsewhere = true;
+                                } else if !e.cmp_mgmt_no(chosen).is_eq()
+                                    && !others.iter().any(|o| o.cmp_mgmt_no(&e).is_eq())
+                                {
+                                    others.push(e);
+                                }
+                            }
+                        };
+                    gather(hits, &mut others, &mut elsewhere);
+                    // 같은 시군구에 그 이름이 없으면 그 이름을 담은 단지 이름(`OO역 새빛타운` ← `새빛타운`)을
+                    // 같은 시군구에서 찾는다.
+                    let in_sigungu = |hits: &[u32]| {
+                        hits.iter()
+                            .filter_map(|&i| self.entry_at(i))
+                            .any(|e| e.sido() == chosen.sido() && e.sigungu() == chosen.sigungu())
+                    };
+                    if !in_sigungu(hits) && key.chars().count() >= MIN_PARTIAL_CHARS {
+                        if let Some(area) = area {
+                            elsewhere = false;
+                            for bsym in self.typo_index().buildings_in_area(self, area) {
+                                let cand = index.building_keys.get(bsym);
+                                if cand.len() > key.len() && cand.contains(key.as_str()) {
+                                    let hits = index.buildings_by_sym(bsym);
+                                    if hits.len() <= MAX_NAME_HITS {
+                                        gather(hits, &mut others, &mut elsewhere);
+                                    }
+                                }
+                            }
                         }
                     }
                     if others.is_empty() {
