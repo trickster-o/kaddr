@@ -261,15 +261,6 @@ impl MatchResult<'_> {
         self.best()
             .map(|e| e.road_address_with_detail(&self.detail.text()))
     }
-
-    /// [`MatchResult::preview_normalized`]의 예전 이름. 모호해도 첫 후보를 돌려준다.
-    #[deprecated(
-        since = "0.4.0",
-        note = "모호한 결과도 주소를 돌려줍니다. 확정만 원하면 `confirmed_normalized`, 후보 미리 보기는 `preview_normalized`를 쓰세요"
-    )]
-    pub fn normalized(&self) -> Option<String> {
-        self.preview_normalized()
-    }
 }
 
 impl AddressDb {

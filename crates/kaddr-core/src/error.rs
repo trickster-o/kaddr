@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 /// kaddr-core에서 발생하는 오류.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// 파일을 읽지 못함.
     #[error("파일을 읽을 수 없습니다: {path}: {source}")]

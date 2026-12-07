@@ -1,7 +1,7 @@
 //! 1순위 후보가 정답일 확률 추정치(신뢰도 점수) 계산과 범주형 신호 정의.
 //!
 //! 검색 과정에서 이미 아는 사실만 모아 [`ConfidenceKey`]를 만들고, 미리 보정한 정적 표
-//! ([`super::confidence_table::ENTRIES`])에서 가장 구체적인 일치 버킷을 찾는다.
+//! (`confidence_table::ENTRIES`)에서 가장 구체적인 일치 버킷을 찾는다.
 //! 구체적인 버킷이 표에 없으면 정해진 순서대로 신호를 덜어 내며 상위 버킷으로 내려간다.
 //!
 //! 이 모듈의 형식과 함수는 보정 도구(`kaddr-eval calibrate`)가 쓰기 위해 공개한다.
@@ -321,6 +321,12 @@ pub struct TableEntry {
 /// 후보가 여럿인 결과가 자동 승인 임계값(0.90~0.99) 구간으로 넘어가지 않도록 제한한다.
 pub const AMBIGUOUS_CAP: f64 = 0.85;
 
+/// 지번 확정인데 뒤에 주소DB 건물명과 맞지 않는 미해석 꼬리(`Detail::other`)가 남은 경우의 신뢰도 상한.
+///
+/// 다른 필지의 단지·상가 이름이 적힌 입력은 확정 자체는 유지하되, 최상위 자동 승인 구간(`≥ 0.99`)에
+/// 들어가지 않도록 보수적으로 상한을 둔다.
+pub const JIBUN_UNPARSED_DETAIL_CAP: f64 = 0.985;
+
 /// 정적 보정 표에서 `key`의 신뢰도 점수를 찾는다.
 ///
 /// 가장 구체적인 버킷(`Full`)부터 상위 버킷(`Detail` → `Core` → `Code`) 순으로 내려가며
@@ -351,6 +357,9 @@ pub fn lookup_in(entries: &[TableEntry], key: ConfidenceKey) -> f64 {
             _ => 0.985,
         };
         p = p.min(cap);
+    }
+    if key.code == OutcomeCode::Jibun && key.has_other_detail {
+        p = p.min(JIBUN_UNPARSED_DETAIL_CAP);
     }
     p
 }
@@ -444,5 +453,58 @@ mod tests {
             ..key
         };
         assert_eq!(lookup_in(&entries, fallback_key), 0.99);
+    }
+
+    #[test]
+    fn jibun_with_unparsed_detail_is_capped_below_high_auto_approve() {
+        let entries = [
+            TableEntry {
+                key: BucketKey::Code(OutcomeCode::Road),
+                n: 1000,
+                k: 1000,
+                p: 0.9999,
+            },
+            TableEntry {
+                key: BucketKey::Code(OutcomeCode::Jibun),
+                n: 1000,
+                k: 1000,
+                p: 0.9998,
+            },
+        ];
+        let base = ConfidenceKey {
+            code: OutcomeCode::Jibun,
+            source: MatchSource::Jibun,
+            cand_bin: CandBin::One,
+            correction: Correction::None,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        };
+        assert_eq!(lookup_in(&entries, base), 0.9998);
+        assert_eq!(
+            lookup_in(
+                &entries,
+                ConfidenceKey {
+                    has_other_detail: true,
+                    ..base
+                }
+            ),
+            JIBUN_UNPARSED_DETAIL_CAP
+        );
+        assert_eq!(
+            lookup_in(
+                &entries,
+                ConfidenceKey {
+                    code: OutcomeCode::Road,
+                    source: MatchSource::Road,
+                    has_other_detail: true,
+                    ..base
+                }
+            ),
+            0.9999
+        );
     }
 }
