@@ -16,11 +16,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use kaddr_core::{
-    AddressDb, CacheMeta, CountVerification, DbDiff, ManifestLoad, Stats, is_older_base_date,
-    load_manifest_from_dir, verify_counts,
+    AddressChange, AddressDb, CacheMeta, CountVerification, DbDiff, ManifestLoad, Stats,
+    is_older_base_date, load_manifest_from_dir, verify_counts,
 };
 
 use crate::dict::{self, DictImpact, UserDict};
+use crate::history_file;
 
 static SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -119,6 +120,8 @@ pub struct StagedUpdate {
     pub diff: Option<DbDiff>,
     /// 사용자 사전 영향 요약
     pub dict_impact: Option<DictImpact>,
+    /// 이번 교체로 쓰이지 않게 되는 도로명주소. 교체할 때 옛 주소 기록 파일에 더한다.
+    pub address_changes: Vec<AddressChange>,
     pub load_secs: f64,
     pub index_secs: f64,
     pub save_secs: f64,
@@ -273,6 +276,9 @@ pub fn prepare_update_cancellable(
     check_cancel()?;
     on_progress("갱신 영향 미리 보기 계산 중", 70);
     let diff = current_db.map(|cur| cur.diff(&new_db));
+    let address_changes = current_db
+        .map(|cur| cur.address_changes(&new_db))
+        .unwrap_or_default();
     let dict_impact = user_dict.map(|d| dict::inspect_impact(current_db, &new_db, d));
 
     check_cancel()?;
@@ -355,6 +361,7 @@ pub fn prepare_update_cancellable(
         verification,
         diff,
         dict_impact,
+        address_changes,
         load_secs,
         index_secs,
         save_secs,
@@ -373,8 +380,11 @@ impl StagedUpdate {
     ///
     /// 기존 캐시가 있으면 먼저 `<캐시>.prev`로 보관한 뒤 교체하며(그 전 백업은 `<캐시>.prev2`로 옮긴다),
     /// 마지막 이름 바꾸기에 실패하면 기존 캐시와 이전 백업을 원래대로 복원한다.
+    ///
+    /// 교체한 뒤 이번에 바뀐 옛 도로명주소를 기록 파일([`history_file`])에 더하고, 쌓인 기록을 새 DB에 붙인다.
+    /// 기록 파일을 저장하지 못해도 교체는 이미 끝났으므로 표준 오류에 알리기만 한다.
     pub fn commit(mut self) -> Result<(AddressDb, Option<PathBuf>)> {
-        let new_db = match self.verified_db.take() {
+        let mut new_db = match self.verified_db.take() {
             Some(db) => db,
             None => self.reload_verified()?,
         };
@@ -441,6 +451,14 @@ impl StagedUpdate {
         };
 
         self.committed = true;
+        match history_file::append(&self.target_cache, &self.address_changes) {
+            Ok(history) => {
+                if !history.is_empty() {
+                    new_db.set_history(history);
+                }
+            }
+            Err(err) => eprintln!("경고: 옛 주소 기록을 더하지 못했습니다: {err:#}"),
+        }
         Ok((new_db, backup_created))
     }
 
@@ -484,7 +502,7 @@ pub fn rollback_cache_generation(
     }
 
     // 백업 파일이 손상되지 않았는지 전체 로드·체크섬 검증을 먼저 마친다.
-    let restored_db = AddressDb::load_cache(&backup_path).with_context(|| {
+    let mut restored_db = AddressDb::load_cache(&backup_path).with_context(|| {
         format!(
             "백업 캐시 검증에 실패해 되돌릴 수 없습니다: {}",
             backup_path.display()
@@ -519,6 +537,7 @@ pub fn rollback_cache_generation(
         })?;
     }
 
+    history_file::attach(&mut restored_db, target_cache);
     Ok((restored_db, backup_path))
 }
 
@@ -872,6 +891,8 @@ mod tests {
         assert_eq!(dimp.missing_in_new, 1);
         assert_eq!(dimp.newly_broken, 2);
         assert_eq!(dimp.broken.len(), 2);
+        // 폐지·삭제된 두 건물의 옛 도로명주소를 기억한다(건물명만 바뀐 건물은 넣지 않는다).
+        assert_eq!(staged_next.address_changes.len(), 2);
 
         // 3. 안전 교체 + .prev 백업 생성 확인
         let (next_db, backup) = staged_next.commit().unwrap();
@@ -879,6 +900,8 @@ mod tests {
         assert_eq!(backup_path, backup_path_for(&cache_path));
         assert_eq!(next_db.base_date(), Some("2026-11-30"));
         assert!(next_db.search("가상구 은하로 30").best().is_some());
+        assert!(history_file::path_for(&cache_path).is_file());
+        assert_eq!(next_db.history().len(), 2);
 
         let binfo = inspect_backup(&cache_path).expect("backup info");
         assert_eq!(binfo.meta.base_date.as_deref(), Some("2026-10-31"));
@@ -916,6 +939,7 @@ mod tests {
         // 5. 한 번의 명령으로 이전 DB(2026-10-31)로 되돌리기
         let (rolled, _) = rollback_cache(&cache_path).unwrap();
         assert_eq!(rolled.base_date(), Some("2026-10-31"));
+        assert_eq!(rolled.history().len(), 2);
         assert!(rolled.search("가상구 은하로 30").best().is_none());
         assert!(rolled.search("누리군 들꽃로 5").best().is_some());
         // 되돌린 뒤 .prev에는 직전 2026-11-30 캐시가 남아 있어야 한다.

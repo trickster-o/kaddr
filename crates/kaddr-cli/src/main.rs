@@ -16,6 +16,7 @@ use kaddr_core::{
 mod audit;
 mod dict;
 mod excel;
+mod history_file;
 mod ui;
 mod update;
 
@@ -396,8 +397,9 @@ fn start_app_inner() -> Result<()> {
         started,
     };
     if cache.is_file() {
-        let db = AddressDb::load_cache(&cache)
+        let mut db = AddressDb::load_cache(&cache)
             .with_context(|| format!("캐시 파일을 읽지 못했습니다: {}", cache.display()))?;
+        history_file::attach(&mut db, &cache);
         eprintln!("주소DB: {}", cache.display());
         return launch_ui(db, &cache, Some(cache.clone()), opts);
     }
@@ -489,8 +491,9 @@ fn default_dict_path(db_path: &Path) -> PathBuf {
 fn load(path: &Path, quiet: bool) -> Result<(AddressDb, bool)> {
     let started = Instant::now();
     if path.is_file() {
-        let db = AddressDb::load_cache(path)
+        let mut db = AddressDb::load_cache(path)
             .with_context(|| format!("캐시 파일을 읽지 못했습니다: {}", path.display()))?;
+        history_file::attach(&mut db, path);
         if !quiet {
             eprintln!("캐시 불러오기: {:.2}초", started.elapsed().as_secs_f64());
         }
@@ -672,6 +675,13 @@ fn print_update_preview(staged: &update::StagedUpdate) {
 
     if let Some(diff) = &staged.diff {
         print_db_diff(diff);
+    }
+    if !staged.address_changes.is_empty() {
+        println!();
+        println!(
+            "옛 도로명주소 기억  {}곳 (도로명주소가 바뀌거나 없어진 건물. 교체하면 기록 파일에 더합니다)",
+            staged.address_changes.len()
+        );
     }
     if let Some(impact) = &staged.dict_impact {
         print_dict_impact(impact);

@@ -155,6 +155,8 @@ pub struct AddressDb {
     pub(crate) typo_index: OnceLock<TypoIndex>,
     /// 관리번호 순으로 정렬한 `addrs` 행 번호. 관리번호로 처음 찾을 때 만든다. 데이터를 더하면 지운다.
     pub(crate) mgmt_order: OnceLock<Vec<u32>>,
+    /// 이전 판에서 바뀌거나 없어진 도로명주소 기록. 캐시에는 넣지 않고 따로 붙인다.
+    pub(crate) history: crate::history::AddressHistory,
     /// 캐시 버전, 기준일, 빌드 시각, 원본 건수 요약 등 메타데이터.
     pub(crate) meta: CacheMeta,
 }
@@ -812,7 +814,11 @@ impl AddressDb {
     ///
     /// 처음 부를 때 관리번호 정렬 순서(행당 4바이트)를 만들고, 이후에는 이진 탐색한다.
     pub fn get(&self, mgmt_no: &str) -> Option<AddressEntry<'_>> {
-        let key = mgmt_key(mgmt_no)?;
+        self.entry_by_key(mgmt_key(mgmt_no)?)
+    }
+
+    /// [`mgmt_key`]로 바꾼 관리번호로 찾는다. [`AddressDb::get`]과 같다.
+    pub(crate) fn entry_by_key(&self, key: u128) -> Option<AddressEntry<'_>> {
         let order = self.mgmt_order();
         let first = order.partition_point(|&i| self.addr_mgmt[i as usize] < key);
         let &i = order.get(first)?;

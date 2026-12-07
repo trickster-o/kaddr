@@ -544,6 +544,88 @@ fn normalize_quirky_digits(s: &str) -> Option<String> {
     None
 }
 
+/// 한글로 읽어 적은 숫자 한 글자.
+fn korean_digit(c: char) -> Option<u32> {
+    Some(match c {
+        '영' | '공' => 0,
+        '일' => 1,
+        '이' => 2,
+        '삼' => 3,
+        '사' => 4,
+        '오' => 5,
+        '육' | '륙' => 6,
+        '칠' => 7,
+        '팔' => 8,
+        '구' => 9,
+        _ => return None,
+    })
+}
+
+/// 한글로 읽어 적은 번호를 숫자로 바꾼다(`이백팔` → `208`, `오천백일` → `5101`, `십오` → `15`,
+/// `일공일` → `101`). `max`보다 큰 값은 받지 않는다.
+///
+/// 한 글자(`이`, `삼`)와 두 글자 숫자 나열(`사이`, `오일`)은 이름이나 낱말일 수 있어 `single`일 때만
+/// 받는다. 자릿수 단위(`십`·`백`·`천`)를 쓴 표기는 두 글자부터, 단위 없이 숫자만 나열한 표기는 세 글자부터 받는다.
+fn korean_number(s: &str, single: bool, max: u32) -> Option<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let unit = |c: char| match c {
+        '십' => Some(10),
+        '백' => Some(100),
+        '천' => Some(1000),
+        _ => None,
+    };
+    let value = if chars.iter().any(|&c| unit(c).is_some()) {
+        if chars.len() < 2 && !single {
+            return None;
+        }
+        let mut total = 0u32;
+        let mut digit: Option<u32> = None;
+        let mut last_unit = u32::MAX;
+        for &c in &chars {
+            if let Some(u) = unit(c) {
+                // 자릿수는 큰 단위에서 작은 단위로만 온다(`백십`은 되고 `십백`은 안 된다).
+                let d = digit.take().unwrap_or(1);
+                if u >= last_unit || d == 0 {
+                    return None;
+                }
+                total += d * u;
+                last_unit = u;
+            } else {
+                if digit.is_some() {
+                    return None;
+                }
+                digit = Some(korean_digit(c)?);
+            }
+        }
+        match digit {
+            Some(0) => return None,
+            Some(d) => total + d,
+            None => total,
+        }
+    } else {
+        if chars.len() < 3 && !(single && chars.len() == 1) {
+            return None;
+        }
+        let digits: String = chars
+            .iter()
+            .map(|&c| korean_digit(c).map(|d| char::from(b'0' + d as u8)))
+            .collect::<Option<_>>()?;
+        return (digits.parse::<u32>().ok()? <= max).then_some(digits);
+    };
+    (1..=max).contains(&value).then(|| value.to_string())
+}
+
+/// 영문 동 이름을 소리 나는 대로 적은 것(`에이동`, `비동`, `씨동`, `디동`).
+fn spoken_letter(s: &str) -> Option<char> {
+    Some(match s {
+        "에이" => 'A',
+        "비" => 'B',
+        "씨" => 'C',
+        "디" => 'D',
+        _ => return None,
+    })
+}
+
 /// 빌라 등에서 `A동`↔`가동`, `B동`↔`나동` 혼용 비교용 정규화 키.
 fn canonical_dong_token(dong: &str) -> String {
     const KO_ORDER: [char; 14] = [
@@ -667,6 +749,13 @@ fn dong_body(body: &str) -> Option<String> {
         if let Some(digits) = normalize_quirky_digits(s) {
             return Some(digits);
         }
+        // `이백팔동`. 천 단위(`삼천동`, `구천동`)는 실제 법정동 이름이 많아 받지 않는다.
+        if let Some(digits) = korean_number(s, false, 999) {
+            return Some(digits);
+        }
+        if let Some(letter) = spoken_letter(s) {
+            return Some(letter.to_string());
+        }
         let mut chars = s.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase().to_string()),
@@ -723,6 +812,11 @@ fn floor_body(body: &str) -> Option<i32> {
     } else {
         (1, body)
     };
+    // `삼층`, `십오층`처럼 한글로 읽어 적은 층수도 받는다.
+    let korean = (!is_digits(digits))
+        .then(|| korean_number(digits, true, 200))
+        .flatten();
+    let digits = korean.as_deref().unwrap_or(digits);
     if !is_digits(digits) {
         return None;
     }
@@ -737,6 +831,10 @@ fn ho_body(body: &str) -> Option<String> {
     let norm = normalize_fullwidth(body);
     let body = norm.strip_prefix('제').unwrap_or(norm.as_ref());
     if let Some(digits) = normalize_quirky_digits(body) {
+        return Some(digits);
+    }
+    // `오천백일호`, `일공일호`
+    if let Some(digits) = korean_number(body, false, 9999) {
         return Some(digits);
     }
     if let Some(first) = body.chars().next().filter(|c| c.is_ascii_alphabetic()) {
@@ -1006,6 +1104,37 @@ mod tests {
             split_plain("A동").canonical_dong_key(),
             split_plain("나동").canonical_dong_key()
         );
+    }
+
+    #[test]
+    fn korean_numerals_and_spoken_letters() {
+        for (input, expected) in [
+            ("이백팔동 오천백일호", "208동 5101호"),
+            ("백일동 천이백삼호", "101동 1203호"),
+            ("십오동 이층", "15동 2층"),
+            ("이백일동 일공일호", "201동 101호"),
+            ("삼층", "3층"),
+            ("지하일층", "지하1층"),
+            ("에이동 101호", "A동 101호"),
+            ("비동 202호", "B동 202호"),
+            ("씨동", "C동"),
+        ] {
+            let d = split_plain(input);
+            assert_eq!(d.text(), expected, "{input}: {d:?}");
+            assert!(d.other.is_empty(), "{input}: {:?}", d.other);
+        }
+        // 동 표기 혼용 비교 키: `에이동` = `A동` = `가동`
+        assert_eq!(
+            split_plain("에이동").canonical_dong_key(),
+            split_plain("가동").canonical_dong_key()
+        );
+        // 한 글자·두 글자 나열과 천 단위 동은 이름일 수 있어 숫자로 바꾸지 않는다.
+        assert_eq!(split_plain("이동").text(), "이동");
+        assert_eq!(split_plain("삼천동").other, ["삼천동"]);
+        assert_eq!(split_plain("구천동").other, ["구천동"]);
+        assert_eq!(split_plain("천호동").other, ["천호동"]);
+        assert_eq!(split_plain("사이호").other, ["사이호"]);
+        assert_eq!(split_plain("십백동").other, ["십백동"]);
     }
 
     #[test]

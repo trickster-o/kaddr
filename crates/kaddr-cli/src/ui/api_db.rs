@@ -433,6 +433,7 @@ pub(super) fn write_staged_preview_json(
         }
         None => out.write_all(b"null")?,
     }
+    write!(out, ",\"old_addresses\":{}", staged.address_changes.len())?;
     out.write_all(b",\"dict_impact\":")?;
     match &staged.dict_impact {
         Some(imp) => {

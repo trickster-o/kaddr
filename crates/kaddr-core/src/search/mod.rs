@@ -106,6 +106,9 @@ pub enum Code {
     BuildingName,
     /// 확정: 주소DB에 없는 도로명을 오타로 보고 고쳐 읽어 찾았다. 고친 내용은 설명에 남는다.
     CorrectedRoad,
+    /// 확정: 지금 주소DB에는 없는 옛 도로명주소를, 이전 판과 비교해 둔 기록으로 지금 주소로 바꿔 찾았다.
+    /// 기록이 붙어 있을 때만 나온다([`AddressDb::set_history`]).
+    OldAddress,
     /// 모호: 후보가 여러 지역(시도·시군구·읍면)에 걸쳐 있다. 지역을 더 적으면 좁혀진다.
     MultipleRegions,
     /// 모호: 후보가 한 지역 안에 여럿이다 (같은 지번의 여러 건물 등). 건물명을 적으면 좁혀질 수 있다.
@@ -134,6 +137,7 @@ impl Code {
             Code::Jibun => "jibun",
             Code::BuildingName => "building_name",
             Code::CorrectedRoad => "corrected_road",
+            Code::OldAddress => "old_address",
             Code::MultipleRegions => "multiple_regions",
             Code::MultipleBuildings => "multiple_buildings",
             Code::NotInRegion => "not_in_region",
@@ -153,6 +157,7 @@ impl Code {
             Code::Jibun => "지번주소로 찾음",
             Code::BuildingName => "건물명으로 찾음",
             Code::CorrectedRoad => "도로명 오타를 고쳐 찾음",
+            Code::OldAddress => "옛 도로명주소로 찾음",
             Code::MultipleRegions => "여러 지역에 후보 있음",
             Code::MultipleBuildings => "한 지역에 후보 여럿",
             Code::NotInRegion => "적은 지역에 없음",
@@ -168,9 +173,11 @@ impl Code {
     /// 이 코드의 상태.
     pub fn status(self) -> Status {
         match self {
-            Code::Road | Code::Jibun | Code::BuildingName | Code::CorrectedRoad => {
-                Status::Confirmed
-            }
+            Code::Road
+            | Code::Jibun
+            | Code::BuildingName
+            | Code::CorrectedRoad
+            | Code::OldAddress => Status::Confirmed,
             Code::MultipleRegions | Code::MultipleBuildings => Status::Ambiguous,
             Code::NotInRegion
             | Code::NoSuchNumber
@@ -183,11 +190,12 @@ impl Code {
     }
 
     /// 모든 코드. 상태 순(확정, 모호, 없음)이다.
-    pub const ALL: [Code; 13] = [
+    pub const ALL: [Code; 14] = [
         Code::Road,
         Code::Jibun,
         Code::BuildingName,
         Code::CorrectedRoad,
+        Code::OldAddress,
         Code::MultipleRegions,
         Code::MultipleBuildings,
         Code::NotInRegion,
@@ -292,8 +300,36 @@ impl AddressDb {
     /// 보정 도구(`kaddr-eval calibrate`)가 표를 만들 때 쓰는 내부용 진입점이다.
     #[doc(hidden)]
     pub fn search_with_signals(&self, input: &str) -> (MatchResult<'_>, Option<ConfidenceKey>) {
+        let (result, key) = self.search_plain(input);
+        let retry = !self.history.is_empty()
+            && !exceeds_input_limit(input)
+            && matches!(
+                result.code,
+                Code::UnknownRoad
+                    | Code::NoSuchNumber
+                    | Code::NotInRegion
+                    | Code::CorrectedRoad
+                    | Code::MultipleRegions
+                    | Code::MultipleBuildings
+            );
+        if retry {
+            if let Some(old) = self.search_old_address(input, &result) {
+                // 옛 주소로 바꾼 결과는 보정표의 버킷에 넣지 않는다.
+                let key = if old.code == Code::OldAddress {
+                    None
+                } else {
+                    key
+                };
+                return (old, key);
+            }
+        }
+        (result, key)
+    }
+
+    /// 옛 도로명주소 기록을 보지 않는 검색.
+    pub(crate) fn search_plain(&self, input: &str) -> (MatchResult<'_>, Option<ConfidenceKey>) {
         if exceeds_input_limit(input) {
-            let (mut result, _) = self.search_with_signals("");
+            let (mut result, _) = self.search_plain("");
             result.reason = Some(format!(
                 "입력이 너무 깁니다 ({}자). 주소는 {MAX_INPUT_CHARS}자까지 해석합니다",
                 input.chars().count()

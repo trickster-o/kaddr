@@ -42,6 +42,7 @@ pub mod detail;
 pub mod diff;
 pub mod error;
 pub mod format;
+pub mod history;
 mod index;
 pub mod manifest;
 pub mod model;
@@ -55,6 +56,7 @@ pub use db::{AddressDb, AddressEntry, JibunRef, LoadReport, RoadQuery, Stats};
 pub use detail::Detail;
 pub use diff::{DbDiff, SidoDiff};
 pub use error::{Error, Result};
+pub use history::{AddressChange, AddressHistory};
 pub use manifest::{
     CountItem, CountManifest, CountVerification, ManifestLoad, compare_base_dates,
     is_older_base_date, load_manifest_from_dir, parse_manifest_text, verify_counts,

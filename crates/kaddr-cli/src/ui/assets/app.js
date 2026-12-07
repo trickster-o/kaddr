@@ -2324,6 +2324,11 @@ ${codeCells}
             <div class="diff-kpi-val ${imp.broken.length ? "del" : ""}">${fmtNum(imp.broken.length)}건</div>
           </div>
         </div>
+        ${p.old_addresses ? `
+          <div style="font-size:13px; color:var(--text-muted); margin:8px 0 0;">
+            도로명주소가 바뀌거나 없어진 건물 ${fmtNum(p.old_addresses)}곳의 옛 주소를 기억해 둡니다. 교체한 뒤에도 옛 도로명주소로 적은 주소를 지금 주소로 찾습니다.
+          </div>
+        ` : ""}
         ${sidoRows ? `
           <div style="font-size:13px; font-weight:700; margin:10px 0 6px;">시도별 변경 요약</div>
           <div class="table-wrap" style="max-height:240px; overflow:auto;">

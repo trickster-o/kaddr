@@ -552,6 +552,7 @@ impl AddressDb {
             index,
             typo_index: OnceLock::new(),
             mgmt_order: OnceLock::new(),
+            history: Default::default(),
             meta,
         })
     }
