@@ -433,6 +433,40 @@ pub fn link_entry<'a>(db: &'a AddressDb, entry: &DictEntry) -> DbLink<'a> {
     DbLink::Missing
 }
 
+/// 주소DB와 이어지지 않아 적용되지 않는 사전 항목을 알리는 경고문. 모두 이어지면 `None`.
+///
+/// 폐지되었거나 DB에 없는 주소를 가리키는 항목은 검색에 쓰이지 않으므로, 사전을 읽을 때
+/// 사용자가 알 수 있게 건수와 앞의 몇 개 패턴을 보여 준다.
+pub fn inactive_warning(db: &AddressDb, dict: &UserDict) -> Option<String> {
+    const SHOWN: usize = 3;
+    let mut abolished = 0usize;
+    let mut missing = 0usize;
+    let mut examples = Vec::new();
+    for entry in dict.entries() {
+        match link_entry(db, entry) {
+            DbLink::Active(_) => continue,
+            DbLink::Abolished => abolished += 1,
+            DbLink::Missing => missing += 1,
+        }
+        if examples.len() < SHOWN {
+            examples.push(format!("\"{}\"", entry.pattern));
+        }
+    }
+    let total = abolished + missing;
+    if total == 0 {
+        return None;
+    }
+    let more = if total > SHOWN {
+        format!(" 외 {}개", total - SHOWN)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "경고: 내 사전 항목 {total}개는 현재 주소DB와 이어지지 않아 적용되지 않습니다          (폐지 {abolished}, DB에 없음 {missing}). 예: {}{more}",
+        examples.join(", ")
+    ))
+}
+
 /// 사전 적중 시 상세주소 문자열과 파싱된 `Detail`을 함께 돌려준다 (`3F` → `3층` 등).
 pub fn parse_hit_detail(
     db: &AddressDb,

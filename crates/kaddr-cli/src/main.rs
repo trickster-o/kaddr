@@ -178,6 +178,9 @@ fn run_ui(
     }
     let resolved_dict = dict_path.unwrap_or_else(|| dict::UserDict::default_path_for(&db_path));
     let user_dict = dict::UserDict::load(resolved_dict)?;
+    if let Some(warning) = dict::inactive_warning(&db, &user_dict) {
+        eprintln!("{warning}");
+    }
     let load_ms = started.elapsed().as_millis() as u64;
     let source_label = db_path
         .file_name()
@@ -341,6 +344,12 @@ fn search(
     };
 
     let (db, from_cache) = load(&db_path, quiet)?;
+    if let Some(warning) = user_dict
+        .as_ref()
+        .and_then(|d| dict::inactive_warning(&db, d))
+    {
+        eprintln!("{warning}");
+    }
     // 입력을 먼저 연다. 출력은 임시 파일에 쓰고 끝까지 성공했을 때만 교체하므로
     // 입력을 못 열거나 중간에 실패해도 기존 출력 파일과 입력 파일은 그대로 남는다.
     let input_file = match &input {
@@ -1335,6 +1344,17 @@ mod tests {
             link_entry(&db, &dict.entries()[2]),
             DbLink::Missing
         ));
+        // 이어지지 않는 항목은 사전을 읽을 때 경고로 알린다.
+        let warning = crate::dict::inactive_warning(&db, &dict).expect("warning");
+        assert!(warning.contains("2개"), "{warning}");
+        assert!(warning.contains("폐지 1, DB에 없음 1"), "{warning}");
+        assert!(warning.contains("\"옛 창고\""), "{warning}");
+        assert!(!warning.contains("가나다로"), "{warning}");
+        let mut clean = UserDict::in_memory();
+        clean
+            .upsert(entry("가나다로", "1199010100100010000000001"))
+            .unwrap();
+        assert!(crate::dict::inactive_warning(&db, &clean).is_none());
         assert!(dict.find(&db, "없는 건물").is_none());
 
         // 일반 검색으로 넘어가 엔진 결과가 나온다.

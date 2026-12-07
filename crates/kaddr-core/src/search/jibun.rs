@@ -1,6 +1,7 @@
 //! 지번(법정동·법정리·행정동) 기반 주소 조회.
 
 use crate::db::{AddressDb, AddressEntry, JibunRef};
+use crate::detail::is_unit;
 use crate::index::{ADMIN, PLACE};
 
 use super::building::{NameGuard, narrow_by_building_name};
@@ -227,12 +228,35 @@ impl AddressDb {
             explanation,
         );
         let both = found_by.iter().any(|f| f.by_admin) && found_by.iter().any(|f| !f.by_admin);
-        let found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|f| f.entry).collect();
+        let mut found: Vec<AddressEntry<'_>> = found_by.into_iter().map(|f| f.entry).collect();
+        // 지번 뒤에 이어 적은 지번(`182-25, 782-2`)이 다른 건물만 가리키면 어느 지번의 건물인지 정할 수 없다.
+        // 같은 건물의 관련지번이거나 건물이 없는 필지면 확정을 유지한다.
+        let mut other_lots = false;
+        if let ([first], None, None) = (&found[..], written.list, ho_reading) {
+            let first = *first;
+            let mut others: Vec<AddressEntry<'_>> = Vec::new();
+            for lot in trailing_lots(&tokens[jibun.next..], &jibun) {
+                let (legal, admin) = read(&lot, &region);
+                let owners: Vec<AddressEntry<'_>> =
+                    legal.into_iter().chain(admin).map(|(e, _)| e).collect();
+                if owners.is_empty() || owners.iter().any(|e| e.cmp_mgmt_no(&first).is_eq()) {
+                    continue;
+                }
+                explanation.push(format!("뒤에 적은 지번 {lot}은 다른 건물의 지번임"));
+                for e in owners {
+                    if !others.iter().any(|o| o.cmp_mgmt_no(&e).is_eq()) {
+                        others.push(e);
+                    }
+                }
+            }
+            other_lots = !others.is_empty();
+            found.extend(others);
+        }
         region.explain_old_sigungu(&found, explanation);
         let signals = SearchSignals {
             region_depth: region.depth(),
             narrowed_by_name,
-            dual_reading: ho_reading == Some(true) || both || parts.len() > 1,
+            dual_reading: ho_reading == Some(true) || both || parts.len() > 1 || other_lots,
             alias_or_admin: region.used_alias(&found) || used_admin,
             ..SearchSignals::default()
         };
@@ -257,7 +281,9 @@ impl AddressDb {
                 }
             },
             |n| {
-                if parts.len() > 1 {
+                if other_lots {
+                    format!("이어 적은 지번들이 서로 다른 건물을 가리킵니다 ({n}곳)")
+                } else if parts.len() > 1 {
                     format!("적은 지번들에 건물이 {n}개 있습니다")
                 } else if ho_reading == Some(true) {
                     format!("호를 부번으로 읽은 건물과 호수로 읽은 건물이 모두 있습니다 ({n}곳)")
@@ -361,4 +387,63 @@ impl AddressDb {
             })
         })
     }
+}
+
+/// 지번 바로 뒤에 이어 적은 지번들 (`182-25, 782-2`, `85-33, 34`, `250, 251`).
+///
+/// 하이픈이 있으면 그대로 읽는다. 하이픈 없는 수는 앞 지번에 부번이 있으면 같은 본번의 부번
+/// (`85-33 34` → 85-34), 없으면 본번(`250 251` → 251)으로 읽되, 앞 번호보다 클 때만 읽는다.
+/// 지번 나열은 대개 오름차순이고, 작은 수(`411-5 1`)는 층일 때가 많다.
+/// 번호 묶음 바로 뒤가 층·호(`1,2층`, `101,102,103호`)면 묶음 전체를 층·호로 보고 지번으로 읽지 않는다.
+/// `산`은 그 지번 앞에 적은 것만 읽고, 다섯 개까지만 읽는다.
+fn trailing_lots<'t>(tokens: &[&str], first: &JibunPart<'t>) -> Vec<JibunPart<'t>> {
+    const MAX_LOTS: usize = 5;
+    let mut lots = Vec::new();
+    let mut prev = *first;
+    let mut i = 0;
+    while lots.len() < MAX_LOTS {
+        let mut mountain = tokens.get(i) == Some(&"산");
+        if mountain {
+            i += 1;
+        }
+        let Some(&written) = tokens.get(i) else {
+            break;
+        };
+        let token = match written.strip_prefix('산') {
+            Some(number) => {
+                mountain = true;
+                number
+            }
+            None => written,
+        };
+        let number = strip_beonji(token).0;
+        let Some((main_no, sub_no)) = parse_building_number(number) else {
+            // 번호 묶음 뒤의 층·호: 묶음이 층·호 나열이다.
+            if written.starts_with(|c: char| c.is_ascii_digit())
+                || written.starts_with(['층', '호'])
+                || is_unit(written)
+            {
+                lots.clear();
+            }
+            break;
+        };
+        let (main_no, sub_no) = match (number.contains('-'), prev.sub_no) {
+            (true, _) => (main_no, sub_no),
+            (false, 0) if main_no > prev.main_no => (main_no, 0),
+            (false, prev_sub) if prev_sub > 0 && main_no > prev_sub => (prev.main_no, main_no),
+            _ => break,
+        };
+        let lot = JibunPart {
+            mountain,
+            main_no,
+            sub_no,
+            ho: None,
+            list: None,
+            ..*first
+        };
+        lots.push(lot);
+        prev = lot;
+        i += 1;
+    }
+    lots
 }

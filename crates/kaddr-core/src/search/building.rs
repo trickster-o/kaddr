@@ -527,16 +527,32 @@ fn why_kept<'a, T>(
     if dropped.iter().any(|d| representative(d) && unnamed(d)) && !kept.iter().any(representative) {
         return Some("이 지번을 대표지번으로 쓰는 건물에 건물명이 없습니다");
     }
-    if kept.iter().all(|k| entry(k).is_apartment()) {
+    // 공동주택 단지 이름은 단지 안의 상가동도 가리킨다. 가게는 대개 상가동에 있어서, 단지 이름만 보고
+    // 공동주택 동으로 좁히면 틀린다. 공동주택 표시가 없는 옛 단지도 이름에 `아파트`가 있으면 단지로 본다.
+    let apartment = |item: &&T| {
+        let e = entry(item);
+        e.is_apartment() || e.building_names().any(|n| n.contains("아파트"))
+    };
+    if kept.iter().all(apartment) {
         let key: String = part.concat();
-        // 이름에 단지 이름이 들어간 다른 건물(`우성아파트 상가`)은 단지 이름만으로 가를 수 없다.
         let contains_part = |d: &&T| {
             entry(d).building_names().any(|n| {
                 let name = name_key(n);
                 name.len() > key.len() && name.contains(&key)
             })
         };
-        let shop = |d: &&T| !entry(d).is_apartment() && (commercial || contains_part(d));
+        let commercial_name = |d: &&T| {
+            entry(d)
+                .building_names()
+                .any(|n| COMMERCIAL_WORDS.iter().any(|w| n.contains(w)))
+        };
+        // 상가동일 수 있는 건물: 이름이 없거나, 이름에 상가를 가리키는 말이나 단지 이름이 들어간
+        // 공동주택 아닌 건물. 공동주택 표시가 있어도 이름이 `단지 이름 + 상가`이면 상가동이다.
+        let shop = |d: &&T| {
+            (!entry(d).is_apartment()
+                && (commercial || unnamed(d) || contains_part(d) || commercial_name(d)))
+                || (contains_part(d) && commercial_name(d))
+        };
         if dropped.iter().any(shop) {
             return Some("공동주택 단지 안의 상가 건물일 수 있습니다");
         }

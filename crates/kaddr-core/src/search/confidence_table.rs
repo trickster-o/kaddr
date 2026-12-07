@@ -1,11 +1,12 @@
 //! 신뢰도 보정 표 (자동 생성).
 //!
-//! Dev 실데이터를 기본으로 하고, 실데이터에 거의 없는 교정·다지역 모호 버킷만
-//! 합성 데이터(상한 0.99)로 보완해 계층적 베타-이항 사후 평균(m = 20)으로 추정했다.
+//! 음식점·통신판매업·상가정보 Dev 실데이터를 기본으로 하고, 실데이터에 거의 없는
+//! 교정·다지역 모호 버킷만 합성 데이터(상한 0.99)로 보완해 계층적 베타-이항 사후
+//! 평균(m = 20)으로 추정했다.
 //! 주소나 관리번호 같은 행 단위 정보는 포함하지 않으며 버킷별 집계 수만 담는다.
 //!
 //! 다시 만드는 명령:
-//! `cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx data/eval/real_dev.tsv --fallback data/eval/synthetic.tsv --out crates/kaddr-core/src/search/confidence_table.rs`
+//! `cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx data/eval/real_dev.tsv data/eval/ecom_dev.tsv data/eval/sangga_dev.tsv --fallback data/eval/synthetic.tsv --folds 5 --out crates/kaddr-core/src/search/confidence_table.rs`
 
 use super::confidence::{
     BucketKey, CandBin, ConfidenceKey, Correction, MatchSource, OutcomeCode, RegionDepth,
@@ -22,9 +23,9 @@ pub const ENTRIES: &[TableEntry] = &[
     },
     TableEntry {
         key: BucketKey::Code(OutcomeCode::Jibun),
-        n: 35988,
-        k: 35964,
-        p: 0.999328,
+        n: 35923,
+        k: 35913,
+        p: 0.999716,
     },
     TableEntry {
         key: BucketKey::Code(OutcomeCode::BuildingName),
@@ -42,13 +43,13 @@ pub const ENTRIES: &[TableEntry] = &[
         key: BucketKey::Code(OutcomeCode::MultipleRegions),
         n: 2,
         k: 2,
-        p: 0.593810,
+        p: 0.625668,
     },
     TableEntry {
         key: BucketKey::Code(OutcomeCode::MultipleBuildings),
-        n: 2556,
-        k: 1529,
-        p: 0.598623,
+        n: 2621,
+        k: 1565,
+        p: 0.597606,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -57,8 +58,8 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::One,
             correction: Correction::OneJamo,
         },
-        n: 5899,
-        k: 5897,
+        n: 5879,
+        k: 5879,
         p: 0.990000,
     },
     TableEntry {
@@ -79,8 +80,8 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::One,
             correction: Correction::MissingSyllable,
         },
-        n: 1670,
-        k: 1670,
+        n: 1662,
+        k: 1662,
         p: 0.990000,
     },
     TableEntry {
@@ -90,8 +91,8 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::One,
             correction: Correction::ExtraSyllable,
         },
-        n: 1993,
-        k: 1989,
+        n: 1985,
+        k: 1985,
         p: 0.990000,
     },
     TableEntry {
@@ -101,9 +102,9 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Two,
             correction: Correction::None,
         },
-        n: 68,
-        k: 38,
-        p: 0.557544,
+        n: 69,
+        k: 39,
+        p: 0.570390,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -114,7 +115,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 11,
         k: 3,
-        p: 0.453672,
+        p: 0.476281,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -125,7 +126,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 0,
-        p: 0.481036,
+        p: 0.511509,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -136,7 +137,18 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 7,
         k: 7,
-        p: 0.669031,
+        p: 0.694989,
+    },
+    TableEntry {
+        key: BucketKey::Core {
+            code: OutcomeCode::MultipleRegions,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::TwoJamo,
+        },
+        n: 6,
+        k: 6,
+        p: 0.683258,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -147,7 +159,18 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 3,
-        p: 0.611471,
+        p: 0.641944,
+    },
+    TableEntry {
+        key: BucketKey::Core {
+            code: OutcomeCode::MultipleRegions,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::TwoJamo,
+        },
+        n: 1,
+        k: 1,
+        p: 0.607843,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -158,7 +181,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 1,
-        p: 0.564020,
+        p: 0.563136,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -169,7 +192,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 0,
-        p: 0.570117,
+        p: 0.569149,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -178,9 +201,9 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Two,
             correction: Correction::None,
         },
-        n: 1887,
-        k: 1253,
-        p: 0.663331,
+        n: 1916,
+        k: 1280,
+        p: 0.667331,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -189,9 +212,9 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Few,
             correction: Correction::None,
         },
-        n: 555,
-        k: 247,
-        p: 0.450387,
+        n: 585,
+        k: 254,
+        p: 0.439590,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -200,9 +223,9 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Many,
             correction: Correction::None,
         },
-        n: 108,
-        k: 27,
-        p: 0.304472,
+        n: 114,
+        k: 29,
+        p: 0.305613,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -213,7 +236,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 2,
         k: 1,
-        p: 0.589657,
+        p: 0.588733,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -224,7 +247,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 21,
         k: 5,
-        p: 0.440313,
+        p: 0.445796,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -235,7 +258,18 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 16,
         k: 3,
-        p: 0.445912,
+        p: 0.452156,
+    },
+    TableEntry {
+        key: BucketKey::Core {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::OneJamo,
+        },
+        n: 13,
+        k: 12,
+        p: 0.765989,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -244,9 +278,20 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Two,
             correction: Correction::MissingSyllable,
         },
-        n: 26,
-        k: 13,
-        p: 0.566366,
+        n: 33,
+        k: 20,
+        p: 0.627880,
+    },
+    TableEntry {
+        key: BucketKey::Core {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::ExtraSyllable,
+        },
+        n: 8,
+        k: 4,
+        p: 0.617058,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -255,9 +300,20 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Two,
             correction: Correction::TwoJamo,
         },
-        n: 5,
-        k: 2,
-        p: 0.602114,
+        n: 19,
+        k: 16,
+        p: 0.750708,
+    },
+    TableEntry {
+        key: BucketKey::Core {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::OneJamo,
+        },
+        n: 7,
+        k: 6,
+        p: 0.713986,
     },
     TableEntry {
         key: BucketKey::Core {
@@ -266,9 +322,20 @@ pub const ENTRIES: &[TableEntry] = &[
             cand_bin: CandBin::Few,
             correction: Correction::MissingSyllable,
         },
-        n: 3,
-        k: 1,
-        p: 0.610993,
+        n: 4,
+        k: 2,
+        p: 0.636568,
+    },
+    TableEntry {
+        key: BucketKey::Core {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::TwoJamo,
+        },
+        n: 2,
+        k: 2,
+        p: 0.694437,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -280,8 +347,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 36794,
-        k: 36794,
+        n: 36795,
+        k: 36795,
         p: 0.999895,
     },
     TableEntry {
@@ -294,8 +361,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: true,
         },
-        n: 6229,
-        k: 6229,
+        n: 6228,
+        k: 6228,
         p: 0.999868,
     },
     TableEntry {
@@ -322,8 +389,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 7,
-        k: 7,
+        n: 6,
+        k: 6,
         p: 0.990000,
     },
     TableEntry {
@@ -336,9 +403,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 30955,
-        k: 30951,
-        p: 0.999870,
+        n: 30958,
+        k: 30954,
+        p: 0.999871,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -350,8 +417,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: true,
         },
-        n: 4656,
-        k: 4656,
+        n: 4642,
+        k: 4642,
         p: 0.999858,
     },
     TableEntry {
@@ -378,9 +445,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 347,
-        k: 327,
-        p: 0.945467,
+        n: 293,
+        k: 287,
+        p: 0.980813,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -394,7 +461,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 27,
         k: 27,
-        p: 0.999714,
+        p: 0.999879,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -408,7 +475,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 1,
-        p: 0.999360,
+        p: 0.999730,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -448,8 +515,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 5899,
-        k: 5897,
+        n: 5879,
+        k: 5879,
         p: 0.990000,
     },
     TableEntry {
@@ -476,8 +543,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 1670,
-        k: 1670,
+        n: 1662,
+        k: 1662,
         p: 0.990000,
     },
     TableEntry {
@@ -490,8 +557,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 1993,
-        k: 1989,
+        n: 1985,
+        k: 1985,
         p: 0.990000,
     },
     TableEntry {
@@ -504,9 +571,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 68,
-        k: 38,
-        p: 0.557544,
+        n: 69,
+        k: 39,
+        p: 0.570390,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -520,7 +587,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 11,
         k: 3,
-        p: 0.453672,
+        p: 0.476281,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -534,7 +601,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 0,
-        p: 0.481036,
+        p: 0.511509,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -548,7 +615,21 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 7,
         k: 7,
-        p: 0.669031,
+        p: 0.694989,
+    },
+    TableEntry {
+        key: BucketKey::Detail {
+            code: OutcomeCode::MultipleRegions,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+        },
+        n: 6,
+        k: 6,
+        p: 0.683258,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -562,7 +643,21 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 3,
-        p: 0.611471,
+        p: 0.641944,
+    },
+    TableEntry {
+        key: BucketKey::Detail {
+            code: OutcomeCode::MultipleRegions,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+        },
+        n: 1,
+        k: 1,
+        p: 0.607843,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -576,7 +671,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 1,
         k: 0,
-        p: 0.621564,
+        p: 0.632268,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -588,9 +683,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 1433,
-        k: 955,
-        p: 0.666391,
+        n: 1459,
+        k: 972,
+        p: 0.666225,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -604,7 +699,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 291,
         k: 153,
-        p: 0.534619,
+        p: 0.534877,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -616,8 +711,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: true,
             has_other_detail: false,
         },
-        n: 105,
-        k: 104,
+        n: 110,
+        k: 109,
         p: 0.850000,
     },
     TableEntry {
@@ -630,8 +725,8 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: true,
             has_other_detail: true,
         },
-        n: 30,
-        k: 30,
+        n: 40,
+        k: 40,
         p: 0.850000,
     },
     TableEntry {
@@ -644,9 +739,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 26,
-        k: 11,
-        p: 0.527535,
+        n: 14,
+        k: 6,
+        p: 0.569018,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -660,7 +755,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 2,
         k: 0,
-        p: 0.603028,
+        p: 0.606664,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -672,9 +767,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 380,
-        k: 172,
-        p: 0.452519,
+        n: 414,
+        k: 179,
+        p: 0.432700,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -686,9 +781,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: true,
         },
-        n: 138,
+        n: 139,
         k: 53,
-        p: 0.392454,
+        p: 0.388628,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -702,7 +797,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 20,
         k: 18,
-        p: 0.675193,
+        p: 0.669795,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -716,7 +811,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 3,
         k: 2,
-        p: 0.478597,
+        p: 0.469209,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -728,9 +823,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 12,
+        n: 8,
         k: 2,
-        p: 0.343992,
+        p: 0.385422,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -742,9 +837,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: true,
         },
-        n: 2,
+        n: 1,
         k: 0,
-        p: 0.409443,
+        p: 0.418657,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -756,9 +851,9 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 78,
-        k: 15,
-        p: 0.215198,
+        n: 84,
+        k: 17,
+        p: 0.222233,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -772,7 +867,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 26,
         k: 8,
-        p: 0.306292,
+        p: 0.306788,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -786,7 +881,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 4,
         k: 4,
-        p: 0.420394,
+        p: 0.421344,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -800,7 +895,7 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 21,
         k: 5,
-        p: 0.440313,
+        p: 0.445796,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -814,7 +909,21 @@ pub const ENTRIES: &[TableEntry] = &[
         },
         n: 16,
         k: 3,
-        p: 0.445912,
+        p: 0.452156,
+    },
+    TableEntry {
+        key: BucketKey::Detail {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+        },
+        n: 13,
+        k: 12,
+        p: 0.765989,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -826,9 +935,23 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 26,
-        k: 13,
-        p: 0.566366,
+        n: 33,
+        k: 20,
+        p: 0.627880,
+    },
+    TableEntry {
+        key: BucketKey::Detail {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::ExtraSyllable,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+        },
+        n: 8,
+        k: 4,
+        p: 0.617058,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -840,9 +963,23 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 5,
-        k: 2,
-        p: 0.602114,
+        n: 19,
+        k: 16,
+        p: 0.750708,
+    },
+    TableEntry {
+        key: BucketKey::Detail {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+        },
+        n: 7,
+        k: 6,
+        p: 0.713986,
     },
     TableEntry {
         key: BucketKey::Detail {
@@ -854,9 +991,23 @@ pub const ENTRIES: &[TableEntry] = &[
             dual_reading: false,
             has_other_detail: false,
         },
-        n: 3,
-        k: 1,
-        p: 0.610993,
+        n: 4,
+        k: 2,
+        p: 0.636568,
+    },
+    TableEntry {
+        key: BucketKey::Detail {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+        },
+        n: 2,
+        k: 2,
+        p: 0.694437,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -939,8 +1090,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 25913,
-        k: 25913,
+        n: 25914,
+        k: 25914,
         p: 0.999892,
     },
     TableEntry {
@@ -1075,8 +1226,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 4921,
-        k: 4921,
+        n: 4920,
+        k: 4920,
         p: 0.999900,
     },
     TableEntry {
@@ -1143,8 +1294,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 7,
-        k: 7,
+        n: 6,
+        k: 6,
         p: 0.990000,
     },
     TableEntry {
@@ -1177,8 +1328,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 22423,
-        k: 22421,
+        n: 22425,
+        k: 22423,
         p: 0.999891,
     },
     TableEntry {
@@ -1228,8 +1379,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 6834,
-        k: 6833,
+        n: 6835,
+        k: 6834,
         p: 0.999854,
     },
     TableEntry {
@@ -1262,8 +1413,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 3695,
-        k: 3695,
+        n: 3684,
+        k: 3684,
         p: 0.999847,
     },
     TableEntry {
@@ -1313,8 +1464,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 689,
-        k: 689,
+        n: 686,
+        k: 686,
         p: 0.999900,
     },
     TableEntry {
@@ -1349,7 +1500,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 5,
         k: 5,
-        p: 0.956374,
+        p: 0.984650,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1366,7 +1517,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.948064,
+        p: 0.981726,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1381,9 +1532,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 238,
-        k: 221,
-        p: 0.929881,
+        n: 199,
+        k: 193,
+        p: 0.970850,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1398,9 +1549,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 42,
-        k: 40,
-        p: 0.950151,
+        n: 35,
+        k: 35,
+        p: 0.993023,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1415,9 +1566,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 61,
-        k: 60,
-        p: 0.974189,
+        n: 53,
+        k: 53,
+        p: 0.994743,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1434,7 +1585,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 12,
         k: 12,
-        p: 0.999821,
+        p: 0.999900,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1451,7 +1602,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 10,
         k: 10,
-        p: 0.999809,
+        p: 0.999900,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1468,7 +1619,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 5,
         k: 5,
-        p: 0.999771,
+        p: 0.999900,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1568,8 +1719,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 875,
-        k: 874,
+        n: 869,
+        k: 869,
         p: 0.990000,
     },
     TableEntry {
@@ -1585,8 +1736,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: true,
         }),
-        n: 1747,
-        k: 1747,
+        n: 1737,
+        k: 1737,
         p: 0.990000,
     },
     TableEntry {
@@ -1636,8 +1787,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 1044,
-        k: 1043,
+        n: 1042,
+        k: 1042,
         p: 0.990000,
     },
     TableEntry {
@@ -1653,8 +1804,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: true,
         }),
-        n: 2086,
-        k: 2086,
+        n: 2084,
+        k: 2084,
         p: 0.990000,
     },
     TableEntry {
@@ -1738,8 +1889,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 725,
-        k: 725,
+        n: 717,
+        k: 717,
         p: 0.990000,
     },
     TableEntry {
@@ -1806,8 +1957,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 878,
-        k: 876,
+        n: 872,
+        k: 872,
         p: 0.990000,
     },
     TableEntry {
@@ -1840,7 +1991,7 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 1066,
+        n: 1064,
         k: 1064,
         p: 0.990000,
     },
@@ -1891,8 +2042,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 1062,
-        k: 1062,
+        n: 1058,
+        k: 1058,
         p: 0.990000,
     },
     TableEntry {
@@ -1908,9 +2059,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 29,
-        k: 16,
-        p: 0.554099,
+        n: 30,
+        k: 17,
+        p: 0.568156,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1927,7 +2078,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 38,
         k: 21,
-        p: 0.554325,
+        p: 0.558755,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1944,7 +2095,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.578613,
+        p: 0.590848,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1961,7 +2112,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 4,
         k: 1,
-        p: 0.419727,
+        p: 0.438567,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1978,7 +2129,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 7,
         k: 2,
-        p: 0.410127,
+        p: 0.426875,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -1995,7 +2146,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.458130,
+        p: 0.487151,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2012,7 +2163,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 0,
-        p: 0.437306,
+        p: 0.465008,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2029,7 +2180,24 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 7,
         k: 7,
-        p: 0.669031,
+        p: 0.694989,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleRegions,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 6,
+        k: 6,
+        p: 0.683258,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2046,7 +2214,24 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 3,
-        p: 0.611471,
+        p: 0.641944,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleRegions,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 1,
+        k: 1,
+        p: 0.607843,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2063,7 +2248,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.558200,
+        p: 0.557396,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2080,7 +2265,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.537162,
+        p: 0.536320,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2097,7 +2282,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.621564,
+        p: 0.632268,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2114,7 +2299,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 23,
         k: 13,
-        p: 0.612275,
+        p: 0.612198,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2129,9 +2314,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 752,
-        k: 476,
-        p: 0.633844,
+        n: 771,
+        k: 489,
+        p: 0.635050,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2146,9 +2331,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 45,
-        k: 19,
-        p: 0.497351,
+        n: 46,
+        k: 20,
+        p: 0.504917,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2163,9 +2348,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 613,
-        k: 447,
-        p: 0.727216,
+        n: 619,
+        k: 450,
+        p: 0.725077,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2182,7 +2367,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 4,
         k: 1,
-        p: 0.487183,
+        p: 0.487397,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2199,7 +2384,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 216,
         k: 109,
-        p: 0.507171,
+        p: 0.507193,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2216,7 +2401,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 11,
         k: 5,
-        p: 0.506206,
+        p: 0.506372,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2233,7 +2418,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 60,
         k: 38,
-        p: 0.608655,
+        p: 0.608719,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2248,8 +2433,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 1,
-        k: 1,
+        n: 2,
+        k: 2,
         p: 0.850000,
     },
     TableEntry {
@@ -2265,8 +2450,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 104,
-        k: 103,
+        n: 108,
+        k: 107,
         p: 0.850000,
     },
     TableEntry {
@@ -2299,8 +2484,8 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 1,
-        k: 1,
+        n: 9,
+        k: 9,
         p: 0.850000,
     },
     TableEntry {
@@ -2326,6 +2511,23 @@ pub const ENTRIES: &[TableEntry] = &[
             source: MatchSource::Jibun,
             cand_bin: CandBin::Two,
             correction: Correction::None,
+            narrowed_by_name: false,
+            dual_reading: true,
+            has_other_detail: true,
+            region_depth: RegionDepth::Emd,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 2,
+        k: 2,
+        p: 0.850000,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::Jibun,
+            cand_bin: CandBin::Two,
+            correction: Correction::None,
             narrowed_by_name: true,
             dual_reading: false,
             has_other_detail: false,
@@ -2333,9 +2535,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 21,
-        k: 9,
-        p: 0.476846,
+        n: 9,
+        k: 4,
+        p: 0.530357,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2352,7 +2554,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 1,
-        p: 0.502205,
+        p: 0.538277,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2369,7 +2571,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.525032,
+        p: 0.562744,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2386,7 +2588,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.574313,
+        p: 0.577775,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2403,7 +2605,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.574313,
+        p: 0.577775,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2420,7 +2622,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 0,
-        p: 0.411381,
+        p: 0.393364,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2435,9 +2637,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 197,
-        k: 85,
-        p: 0.433412,
+        n: 228,
+        k: 92,
+        p: 0.405863,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2452,9 +2654,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: true,
             split_or_joined: false,
         }),
-        n: 22,
+        n: 24,
         k: 6,
-        p: 0.358343,
+        p: 0.333045,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2469,9 +2671,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 159,
+        n: 160,
         k: 81,
-        p: 0.503075,
+        p: 0.498078,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2486,9 +2688,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 118,
+        n: 119,
         k: 49,
-        p: 0.411950,
+        p: 0.408436,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2505,7 +2707,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.402231,
+        p: 0.398752,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2522,7 +2724,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 5,
         k: 0,
-        p: 0.313963,
+        p: 0.310902,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2539,7 +2741,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 13,
         k: 3,
-        p: 0.328760,
+        p: 0.326441,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2556,7 +2758,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 19,
         k: 14,
-        p: 0.684978,
+        p: 0.685137,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2573,7 +2775,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 12,
         k: 9,
-        p: 0.678567,
+        p: 0.678761,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2588,9 +2790,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 10,
+        n: 6,
         k: 1,
-        p: 0.262661,
+        p: 0.334940,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2607,7 +2809,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.327611,
+        p: 0.367068,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2624,7 +2826,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 1,
-        p: 0.375230,
+        p: 0.414687,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2639,9 +2841,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 36,
-        k: 9,
-        p: 0.237571,
+        n: 41,
+        k: 10,
+        p: 0.236798,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2658,7 +2860,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.241089,
+        p: 0.247485,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2673,9 +2875,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 40,
-        k: 5,
-        p: 0.155066,
+        n: 41,
+        k: 6,
+        p: 0.171224,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2692,7 +2894,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 21,
         k: 6,
-        p: 0.295752,
+        p: 0.295994,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2709,7 +2911,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 1,
-        p: 0.323902,
+        p: 0.324353,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2726,7 +2928,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 1,
-        p: 0.309819,
+        p: 0.310251,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2743,7 +2945,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 2,
         k: 0,
-        p: 0.335238,
+        p: 0.337117,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2760,7 +2962,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 3,
-        p: 0.451097,
+        p: 0.452895,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2777,7 +2979,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 19,
         k: 9,
-        p: 0.517625,
+        p: 0.520306,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2794,7 +2996,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 18,
         k: 4,
-        p: 0.337007,
+        p: 0.339892,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2811,7 +3013,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 3,
         k: 1,
-        p: 0.426359,
+        p: 0.431127,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2828,7 +3030,7 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 11,
         k: 2,
-        p: 0.352201,
+        p: 0.356230,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2845,7 +3047,75 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 5,
         k: 1,
-        p: 0.396730,
+        p: 0.401725,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 3,
+        k: 3,
+        p: 0.796512,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: true,
+        }),
+        n: 6,
+        k: 6,
+        p: 0.819991,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Emd,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 2,
+        k: 1,
+        p: 0.741808,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Emd,
+            alias_or_admin: false,
+            split_or_joined: true,
+        }),
+        n: 2,
+        k: 2,
+        p: 0.787262,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2860,9 +3130,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 18,
-        k: 7,
-        p: 0.482298,
+        n: 25,
+        k: 14,
+        p: 0.590169,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2879,7 +3149,41 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 8,
         k: 6,
-        p: 0.618833,
+        p: 0.662771,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::ExtraSyllable,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 6,
+        k: 4,
+        p: 0.628506,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::ExtraSyllable,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Emd,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 2,
+        k: 0,
+        p: 0.560962,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2894,9 +3198,60 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 5,
+        n: 15,
+        k: 12,
+        p: 0.771833,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Two,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Emd,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 4,
+        k: 4,
+        p: 0.792257,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 3,
         k: 2,
-        p: 0.602114,
+        p: 0.707814,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::OneJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: true,
+        }),
+        n: 4,
+        k: 4,
+        p: 0.761655,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2911,9 +3266,9 @@ pub const ENTRIES: &[TableEntry] = &[
             alias_or_admin: false,
             split_or_joined: false,
         }),
-        n: 2,
-        k: 1,
-        p: 0.600903,
+        n: 3,
+        k: 2,
+        p: 0.640494,
     },
     TableEntry {
         key: BucketKey::Full(ConfidenceKey {
@@ -2930,6 +3285,23 @@ pub const ENTRIES: &[TableEntry] = &[
         }),
         n: 1,
         k: 0,
-        p: 0.581898,
+        p: 0.606255,
+    },
+    TableEntry {
+        key: BucketKey::Full(ConfidenceKey {
+            code: OutcomeCode::MultipleBuildings,
+            source: MatchSource::CorrectedRoad,
+            cand_bin: CandBin::Few,
+            correction: Correction::TwoJamo,
+            narrowed_by_name: false,
+            dual_reading: false,
+            has_other_detail: false,
+            region_depth: RegionDepth::Sigungu,
+            alias_or_admin: false,
+            split_or_joined: false,
+        }),
+        n: 2,
+        k: 2,
+        p: 0.694437,
     },
 ];

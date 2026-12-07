@@ -88,6 +88,14 @@ pub fn read_cases_with_lines(input: impl BufRead) -> Result<Vec<(usize, Case)>> 
     Ok(cases)
 }
 
+/// 변형 이름을 표에 쓸 설명으로 바꾼다. 모르는 이름은 그대로 쓴다.
+fn kind_label(code: &str) -> &str {
+    Kind::from_code(code)
+        .map(Kind::label)
+        .or_else(|| crate::adversarial::AdvKind::from_code(code).map(|k| k.label()))
+        .unwrap_or(code)
+}
+
 /// 행 단위 결과 TSV의 머리줄을 쓴다.
 pub fn write_rows_header(out: &mut impl Write) -> std::io::Result<()> {
     writeln!(out, "{ROWS_HEADER}")
@@ -583,7 +591,7 @@ impl Report {
         s.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
         for (code, t, _) in self.rows.iter().filter(|(_, t, _)| t.n > 0) {
             let kind = Kind::from_code(code);
-            let label = kind.map_or(code.as_str(), |k| k.label());
+            let label = kind_label(code);
             let example = kind.map_or("", Kind::example);
             let _ = writeln!(s, "| {label} | {example} | {} |", row(t));
         }
@@ -599,7 +607,7 @@ impl Report {
             .iter()
             .filter(|(_, t, _)| t.confirmed > t.confirmed_correct)
             .map(|(code, t, _)| {
-                let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
+                let label = kind_label(code);
                 format!("{label} {}", t.confirmed - t.confirmed_correct)
             })
             .collect();
@@ -631,7 +639,7 @@ impl Report {
         s.push_str("|---|---:|---:|---:|\n");
         let mut total = DetailTally::default();
         for (code, t, _) in &details {
-            let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
+            let label = kind_label(code);
             let _ = writeln!(s, "| {label} | {} |", detail_row(t));
             total.merge(t);
         }
@@ -652,7 +660,7 @@ impl Report {
         let mut total = NegativeTally::default();
         for (code, t, _) in &negatives {
             let kind = Kind::from_code(code);
-            let label = kind.map_or(code.as_str(), |k| k.label());
+            let label = kind_label(code);
             let example = kind.map_or("", Kind::example);
             let expected = kind.and_then(Kind::expected_code);
             let code_ok = match expected {
@@ -731,7 +739,7 @@ impl Report {
         let negative = self.negatives.iter().map(|(code, _, m)| (code, "", m));
         let all = address.chain(detail).chain(negative);
         for (code, suffix, misses) in all.filter(|(_, _, m)| !m.is_empty()) {
-            let label = Kind::from_code(code).map_or(code.as_str(), |k| k.label());
+            let label = kind_label(code);
             let _ = writeln!(s, "[{label}{suffix}]");
             for m in misses {
                 let _ = writeln!(s, "  {}  →  {}: {}", m.input, m.status.label(), m.got);

@@ -210,9 +210,9 @@ pub(super) fn parse_jibun_list(text: &str) -> Option<Vec<(u32, u32)>> {
     (2..=MAX_LIST).contains(&list.len()).then_some(list)
 }
 
-/// 공백과 쉼표로 토큰을 나눈다.
+/// 공백·쉼표·세미콜론으로 토큰을 나눈다.
 pub(super) fn tokenize(text: &str) -> Vec<&str> {
-    text.split(|c: char| c.is_whitespace() || c == ',')
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter(|t| !t.is_empty())
         .collect()
 }

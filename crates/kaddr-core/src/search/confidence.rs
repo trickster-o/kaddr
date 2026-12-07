@@ -151,7 +151,8 @@ impl Correction {
             TypoKind::TwoJamo
             | TypoKind::SyllableSwap
             | TypoKind::JamoSequence
-            | TypoKind::SuffixOmitted => Self::TwoJamo,
+            | TypoKind::SuffixOmitted
+            | TypoKind::SyllableSubstituted => Self::TwoJamo,
         }
     }
 

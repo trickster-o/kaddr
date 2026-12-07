@@ -2562,4 +2562,236 @@ Sec-Fetch-Site: same-origin
         assert!(del_str.contains("\"removed\":true"), "{del_str}");
         assert!(del_str.contains("\"count\":0"), "{del_str}");
     }
+
+    /// 일괄 정제 결과의 행 하나에서 검사에 쓰는 값.
+    #[derive(Debug)]
+    struct BatchRow {
+        src_row: usize,
+        status: String,
+        code: String,
+        mgmt_no: String,
+        from_dict: bool,
+    }
+
+    fn json_str_after(chunk: &str, key: &str) -> String {
+        let pat = format!("\"{key}\":\"");
+        chunk
+            .find(&pat)
+            .map(|at| {
+                let rest = &chunk[at + pat.len()..];
+                rest[..rest.find('"').unwrap_or(rest.len())].to_owned()
+            })
+            .unwrap_or_default()
+    }
+
+    fn parse_batch_rows(body: &str) -> Vec<BatchRow> {
+        body.split("{\"src_row\":")
+            .skip(1)
+            .map(|chunk| {
+                let digits: String = chunk.chars().take_while(char::is_ascii_digit).collect();
+                BatchRow {
+                    src_row: digits.parse().expect("src_row"),
+                    status: json_str_after(chunk, "status"),
+                    code: json_str_after(chunk, "code"),
+                    mgmt_no: json_str_after(chunk, "mgmt_no"),
+                    from_dict: chunk.contains("\"from_dict\":true"),
+                }
+            })
+            .collect()
+    }
+
+    fn csv_field(text: &str) -> String {
+        if text.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// 실제 주소DB와 평가셋으로 파일 → 일괄 정제 → 사전 적용을 끝까지 돌려 본다.
+    ///
+    /// `KADDR_E2E_DB`(캐시 파일)와 `KADDR_E2E_SET`(kaddr-eval 테스트셋)을 주고
+    /// `cargo test -p kaddr --release e2e_ -- --ignored --nocapture`로 실행한다.
+    /// 행 수 보존, 원본 행 번호, 검색 결과 일치, 사전 적용·비적용을 확인하고 집계만 출력한다.
+    #[test]
+    #[ignore = "실제 주소DB와 평가셋이 필요하다"]
+    fn e2e_batch_preserves_rows_and_matches_engine_on_real_data() {
+        use crate::dict::DictEntry;
+        let (Ok(db_path), Ok(set_path)) = (
+            std::env::var("KADDR_E2E_DB"),
+            std::env::var("KADDR_E2E_SET"),
+        ) else {
+            panic!("KADDR_E2E_DB와 KADDR_E2E_SET을 지정하세요");
+        };
+        let limit: usize = std::env::var("KADDR_E2E_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let db = AddressDb::load_cache(&db_path).expect("cache loads");
+        let stats = db.stats();
+        let state = AppState {
+            db,
+            dict: RwLock::new(UserDict::in_memory()),
+            stats,
+            source_label: "e2e".to_string(),
+            from_cache: true,
+            load_ms: 0,
+            is_sample: false,
+            allowed_host: "127.0.0.1".to_string(),
+        };
+        let text = std::fs::read_to_string(&set_path).expect("set");
+        let inputs: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("kind\t"))
+            .filter_map(|l| l.split('\t').nth(2))
+            .take(limit)
+            .collect();
+
+        // 고객 파일 모양: 헤더, CRLF, 따옴표 안 쉼표, 주소 칸이 빈 행, 완전히 빈 줄.
+        let mut csv = String::from("고객번호,주소,메모\r\n");
+        let mut expected: Vec<(usize, Option<&str>)> = Vec::new();
+        let mut line = 1usize;
+        for (i, input) in inputs.iter().enumerate() {
+            if i % 101 == 50 {
+                csv.push_str("\r\n");
+                line += 1;
+            }
+            line += 1;
+            if i % 97 == 13 {
+                csv.push_str(&format!("C{i},,주소 없음\r\n"));
+                expected.push((line, None));
+                line += 1;
+            }
+            csv.push_str(&format!("C{i},{},메모, \"쉼표\"\r\n", csv_field(input)));
+            expected.push((line, Some(input)));
+        }
+        let run = |state: &AppState, body: &[u8], query: &str| {
+            let started = Instant::now();
+            let resp = dispatch(
+                &Request {
+                    method: "POST".into(),
+                    path: "/api/batch".into(),
+                    query: query.into(),
+                    body: body.to_vec(),
+                },
+                state,
+            );
+            assert_eq!(resp.status, 200);
+            let body = String::from_utf8(resp.body).expect("utf-8");
+            (body, started.elapsed().as_secs_f64())
+        };
+        let check = |label: &str, body: &str, dict_hits_expected: &[usize]| {
+            let rows = parse_batch_rows(body);
+            assert!(body.contains("\"truncated\":false"), "{label}: 잘림");
+            assert_eq!(rows.len(), expected.len(), "{label}: 행 수");
+            let mut mismatched = 0usize;
+            let mut dict_rows = Vec::new();
+            for (row, (src_row, input)) in rows.iter().zip(&expected) {
+                assert_eq!(row.src_row, *src_row, "{label}: 원본 행 번호");
+                match input {
+                    None => assert_eq!(row.status, "없음", "{label}: 빈 주소 행"),
+                    Some(input) if row.from_dict => {
+                        assert_eq!(row.code, "user_dict");
+                        dict_rows.push(row.src_row);
+                        let _ = input;
+                    }
+                    Some(input) => {
+                        let direct = state.db.search(input);
+                        let mgmt = direct.best().map(|e| e.mgmt_no()).unwrap_or_default();
+                        if row.status != direct.status.label() || row.mgmt_no != mgmt {
+                            mismatched += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(mismatched, 0, "{label}: 직접 검색과 다른 행");
+            assert_eq!(dict_rows, dict_hits_expected, "{label}: 사전 적용 행");
+            rows
+        };
+
+        let (body, secs) = run(&state, csv.as_bytes(), "mode=csv&col=1&header=1");
+        let rows = check("CSV", &body, &[]);
+        let empty = expected.iter().filter(|(_, i)| i.is_none()).count();
+        assert!(
+            body.contains(&format!("\"empty_inputs\":{empty}")),
+            "빈 주소 수"
+        );
+        let count = |s: &str| rows.iter().filter(|r| r.status == s).count();
+        eprintln!(
+            "CSV {}행 ({secs:.2}초): 확정 {} / 모호 {} / 없음 {} (빈 주소 {empty})",
+            rows.len(),
+            count("확정"),
+            count("모호"),
+            count("없음")
+        );
+
+        // 같은 내용을 xlsx로 올려도 행 번호와 결과가 같아야 한다.
+        let mut table: Vec<Vec<String>> = Vec::new();
+        let mut xlsx_line = 1usize;
+        for (src_row, input) in &expected {
+            while xlsx_line + 1 < *src_row {
+                table.push(vec![String::new(); 3]);
+                xlsx_line += 1;
+            }
+            table.push(vec![
+                format!("C{src_row}"),
+                input.unwrap_or("").to_owned(),
+                "메모".to_owned(),
+            ]);
+            xlsx_line += 1;
+        }
+        let headers = vec!["고객번호".to_owned(), "주소".to_owned(), "메모".to_owned()];
+        let xlsx = excel::write_xlsx_bytes("고객", &headers, &table).expect("xlsx");
+        let (xbody, xsecs) = run(&state, &xlsx, "col=1&header=1");
+        check("XLSX", &xbody, &[]);
+        eprintln!("XLSX {}행 ({xsecs:.2}초): CSV와 같음", expected.len());
+
+        // 사전: DB와 이어진 항목은 그 행에만 적용되고, DB에 없는 주소를 가리키는 항목은 적용되지 않는다.
+        let confirmed: Vec<(usize, &str, String)> = rows
+            .iter()
+            .zip(&expected)
+            .filter(|(r, _)| r.status == "확정")
+            .map(|(r, (_, i))| (r.src_row, i.unwrap_or(""), r.mgmt_no.clone()))
+            .collect();
+        let (hit_row, hit_input, hit_mgmt) = confirmed.first().cloned().expect("확정 행");
+        let (_, miss_input, _) = confirmed.get(1).cloned().expect("확정 행 둘");
+        {
+            let mut dict = state.dict.write().unwrap();
+            dict.upsert(DictEntry {
+                pattern: hit_input.to_owned(),
+                mgmt_no: hit_mgmt.clone(),
+                road_address: String::new(),
+                detail: String::new(),
+                note: String::new(),
+            })
+            .unwrap();
+            dict.upsert(DictEntry {
+                pattern: miss_input.to_owned(),
+                mgmt_no: "9999999999999999999999999".to_owned(),
+                road_address: String::new(),
+                detail: String::new(),
+                note: String::new(),
+            })
+            .unwrap();
+        }
+        let same_input_rows: Vec<usize> = expected
+            .iter()
+            .filter(|(_, i)| *i == Some(hit_input))
+            .map(|(r, _)| *r)
+            .collect();
+        assert!(same_input_rows.contains(&hit_row));
+        let (dbody, _) = run(&state, csv.as_bytes(), "mode=csv&col=1&header=1");
+        let drows = check("CSV+사전", &dbody, &same_input_rows);
+        assert!(
+            drows
+                .iter()
+                .filter(|r| r.from_dict)
+                .all(|r| r.mgmt_no == hit_mgmt),
+            "사전 적용 행의 관리번호"
+        );
+        eprintln!(
+            "사전: 이어진 항목 1개 → {}행 적용, DB에 없는 항목 1개 → 적용 0행",
+            same_input_rows.len()
+        );
+    }
 }

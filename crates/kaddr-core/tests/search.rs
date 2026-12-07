@@ -1660,9 +1660,10 @@ fn apartment_name_does_not_rule_out_its_shops() {
     let why = "건물명으로 좁히지 않음: 별빛아파트 (공동주택 단지 안의 상가 건물일 수 있습니다)";
     ambiguous_because(&db, "단지동 7 별빛아파트 상가동 101호", why);
     ambiguous_because(&db, "단지동 7 별빛아파트 근린생활시설 2층", why);
-    // 상가를 가리키는 말이 없으면 공동주택으로 좁힌다.
+    // 같은 지번의 이름 없는 건물은 상가동일 수 있어 상가를 가리키는 말이 없어도 빼지 않는다.
+    ambiguous_because(&db, "단지동 7 별빛아파트 101동 1203호", why);
     assert_eq!(
-        confirmed_mgmt_no(&db, "단지동 7 별빛아파트 101동 1203호"),
+        db.search("단지동 7 별빛아파트 101동 1203호").candidates[0].mgmt_no(),
         STAR_APT
     );
     // 이름에 단지 이름이 들어간 상가는 단지 이름만으로 가를 수 없다.
@@ -2331,16 +2332,17 @@ fn missing_and_extra_syllable_typos_keep_guards() {
         )
         .unwrap();
 
-    // `가럼로`는 한 자모(가람로)와 빠짐(가럼나로)에 모두 가깝지만 한 자모 후보만 쓴다.
+    // `가럼로`는 한 자모(가람로)와 빠짐(가럼나로)에 모두 가깝고 둘 다 9번이 있어 어느 쪽인지 정할 수 없다.
+    // 가까운 단계(한 자모)의 후보를 앞에 둔다.
     let result = guarded_db.search("가상구 가럼로 9");
-    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
     assert_eq!(
         result.best().unwrap().mgmt_no(),
         "1199090100100090000000001"
     );
     assert!(has_line(
         &result,
-        "도로명 오타로 보고 고쳐 읽음: 가럼로 → 가람로"
+        "도로명 오타로 볼 수 있는 도로명이 여럿: 가럼로 → 가람로, 가럼나로"
     ));
 
     // `남빛로 10`은 법정동 `남빛새로 10`(빠짐)으로도 읽히므로 고치지 않는다.
@@ -2505,16 +2507,17 @@ fn two_jamo_typo_requires_region_and_keeps_guards() {
         .unwrap();
     // 두 글자 도로명 `중로`의 자모 둘 오타 `잔로`는 고치지 않는다.
     assert_eq!(guarded_db.search("가상구 잔로 10").code, Code::UnknownRoad);
-    // `가대로 9`는 `가나대로`(빠짐)와 `가당로`(자모 둘)에 모두 가깝지만 2단계(빠짐)만 쓴다.
+    // `가대로 9`는 `가나대로`(빠짐)와 `가당로`(자모 둘)에 모두 가깝고 둘 다 9번이 있어 모호하다.
+    // 가까운 단계(빠짐)의 후보를 앞에 둔다.
     let result = guarded_db.search("가상구 가대로 9");
-    assert_eq!(result.status, Status::Confirmed, "{result:?}");
+    assert_eq!(result.status, Status::Ambiguous, "{result:?}");
     assert_eq!(
         result.best().unwrap().mgmt_no(),
         "1199091100100090000000001"
     );
     assert!(has_line(
         &result,
-        "도로명 오타로 보고 고쳐 읽음: 가대로 → 가나대로 (한 글자 빠짐)"
+        "도로명 오타로 볼 수 있는 도로명이 여럿: 가대로 → 가나대로, 가당로"
     ));
 }
 

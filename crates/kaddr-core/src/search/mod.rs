@@ -1,10 +1,10 @@
 //! 주소 문자열 검색 및 정규화.
 //!
-//! 입력 문자열에서 괄호 참고항목을 제거한 뒤 공백·쉼표로 토큰화하고,
+//! 입력 문자열에서 괄호 참고항목을 제거한 뒤 공백·쉼표·세미콜론으로 토큰화하고,
 //! 붙여 쓴 도로명·건물번호와 지역 이름을 분리해 도로명주소 → 지번주소 → 건물명 순으로 조회한다.
 //!
 //! 주요 처리 범위:
-//! - 공백·쉼표 구분 및 괄호 참고항목 무시
+//! - 공백·쉼표·세미콜론 구분 및 괄호 참고항목 무시
 //! - 붙여 쓴 도로명·건물번호 분리(`세종대로209`, `마바사길지하7`, 도로명 오타 `세종대러209`·`종로구세종대러209`·`서울특별시종로구세종대러209`·`세대로209`·`마바사갈지하7` 포함)
 //! - 시도·시군구·읍면동까지 붙여 쓴 입력 분리(`서울특별시종로구세종대로209`)
 //! - 시도 약칭 및 행정구역 개편 옛 명칭 매핑(`alias` 모듈)
@@ -18,6 +18,7 @@
 //! - `번지`를 붙인 지번(`77-6번지`, `77번지 6호`)과 도로명 건물번호 뒤에 잘못 붙인 `번지`
 //! - 띄어 쓴 도로명(`세종대로 23길`, `중성로32 번길`, `중성로 32 번길`). 이어 붙인 이름이 DB에 있을 때만 잇는다
 //! - 주소DB에 없는 도로명의 오타: 한 글자의 자모 하나(`세종대러`), 숫자 뒤 `번길`·`길`, 한 글자 빠짐·겹침(`세대로`, `세종대대로`), 한 글자 안 자모 둘(`세전대로`, 시군구 이상 지역이 있을 때) (`typo` 모듈)
+//! - 확정하면 안 되는 입력: 한 칸에 적은 두 주소, 다른 건물의 지번을 이어 적은 입력, 고칠 도로명이 둘 이상인 오타는 `Ambiguous`
 //!
 //! 아직 처리하지 않는 입력: 두 음절 이상에서 각각 틀린 오타.
 //! 결과 형식과 설계 배경은 `docs/design.md`를 참고한다.
@@ -389,6 +390,7 @@ impl AddressDb {
             if draft.signals.correction == Correction::None {
                 draft.signals.correction = base_signals.correction;
             }
+            self.check_second_address(&mut draft, tokens);
             return draft.finish_with_key();
         }
         // 도로명·건물번호가 없으면 지번, 한자 없는 동명 법정리, 건물명 순으로 찾고, 그래도 없으면 무엇이 빠졌는지 가린다.
@@ -405,6 +407,7 @@ impl AddressDb {
             if by_jibun.signals.correction == Correction::None {
                 by_jibun.signals.correction = base_signals.correction;
             }
+            self.check_second_address(&mut by_jibun, tokens);
             return by_jibun.finish_with_key();
         }
         explanation.truncate(base_len);
@@ -416,6 +419,7 @@ impl AddressDb {
             if by_hanja.signals.correction == Correction::None {
                 by_hanja.signals.correction = base_signals.correction;
             }
+            self.check_second_address(&mut by_hanja, tokens);
             return by_hanja.finish_with_key();
         }
         if let Some(by_name) = self.search_name(tokens, &explanation, base_signals) {
@@ -469,6 +473,7 @@ impl AddressDb {
                     draft.signals.split_or_joined |=
                         base_signals.split_or_joined || extra_split_or_joined;
                     draft.signals.alias_or_admin |= base_signals.alias_or_admin;
+                    self.check_second_address(&mut draft, &working);
                     return draft.finish_with_key();
                 }
                 return (not_found(explanation, code, reason), None);
@@ -492,16 +497,16 @@ impl AddressDb {
                     |t| self.has_name(t, PLACE | ADMIN),
                 )
                 .depth();
-            for (road, _) in typo.roads {
+            for (road, kind) in typo.roads {
                 if let Some(road) = self.road_part_at(&working, typo.at, road) {
                     next = road.next;
-                    found.extend(
-                        self.search_road(&road, &working, references, Vec::new())
-                            .found,
-                    );
+                    let draft = self.search_road(&road, &working, references, Vec::new());
+                    found.extend(draft.found.into_iter().map(|e| (kind.tier(), e)));
                 }
             }
-            found.sort_by(region_order);
+            // 가까운 교정 단계의 후보를 앞에 둔다.
+            found.sort_by(|(ta, a), (tb, b)| ta.cmp(tb).then_with(|| region_order(a, b)));
+            let found: Vec<AddressEntry<'_>> = found.into_iter().map(|(_, e)| e).collect();
             let mut draft = Draft::new(
                 found,
                 explanation,
@@ -533,6 +538,7 @@ impl AddressDb {
                         draft.signals.correction = Correction::from_typo(tp.kind);
                         draft.signals.split_or_joined |= base_signals.split_or_joined;
                         draft.signals.alias_or_admin |= base_signals.alias_or_admin;
+                        self.check_second_address(&mut draft, &jibun_tokens);
                         return draft.finish_with_key();
                     }
                 } else {
@@ -983,6 +989,60 @@ impl AddressDb {
                 Some(draft)
             }
         }
+    }
+
+    /// 건물번호(지번) 뒤에 주소가 하나 더 적혀 있으면(`… 가나로 1 / 누리시 다라로 5`) 그 주소도 찾는다.
+    /// 다른 건물을 가리키면 임의로 하나를 고르지 않고 두 주소의 후보를 모두 둔다(앞 주소의 후보가 1순위).
+    /// 같은 건물이면 확정을 유지한다. 찾은 뒤의 주소는 상세주소로 읽지 않는다.
+    ///
+    /// 뒤의 주소는 시도·시군구 이름이나 `도로명 건물번호`로 시작하고 도로명·지번 번호가 있는 부분으로 본다.
+    /// 지역 없이 도로명부터 적었으면 앞 주소의 지역(입력 맨 앞의 시도·시군구·읍면)을 붙여 찾는다.
+    fn check_second_address<'a>(&'a self, draft: &mut Draft<'a, '_>, tokens: &[&str]) {
+        if draft.status() != Status::Confirmed {
+            return;
+        }
+        let rest = draft.rest;
+        let Some(at) = (0..rest.len()).find(|&i| {
+            self.is_upper_region_name(rest[i]) || self.road_part_at(rest, i, rest[i]).is_some()
+        }) else {
+            return;
+        };
+        let mut chunk: Vec<&str> = Vec::new();
+        if !self.is_upper_region_name(rest[at]) {
+            chunk.extend(
+                tokens
+                    .iter()
+                    .take_while(|t| self.is_upper_region_name(t) || self.has_name(t, EUP_MYEON)),
+            );
+        }
+        chunk.extend_from_slice(&rest[at..]);
+        // 지역 이름으로 시작하는 건물명(`누리 상가 2층`)은 주소가 아니다. 도로명·지번 번호가 있어야 한다.
+        if self.find_road_part(&chunk).is_none() && self.find_jibun_part(&chunk).is_none() {
+            return;
+        }
+        let (second, _) = self.search_tokens(&chunk, &[], &[], SearchSignals::default());
+        if second.status == Status::NotFound {
+            return;
+        }
+        let written = rest[at..].join(" ");
+        draft.rest = &rest[..at];
+        let first = draft.found[0];
+        if second
+            .candidates
+            .iter()
+            .any(|e| e.cmp_mgmt_no(&first).is_eq())
+        {
+            draft
+                .explanation
+                .push(format!("같은 건물의 주소가 한 번 더 적혀 있음: {written}"));
+            return;
+        }
+        draft
+            .explanation
+            .push(format!("다른 주소도 적혀 있음: {written}"));
+        draft.found.extend(second.candidates);
+        draft.signals.dual_reading = true;
+        draft.set_ambiguous_reason("한 칸에 적힌 두 주소가 서로 다른 건물을 가리킵니다");
     }
 
     /// 장소(법정동·법정리) 이름이면 주소DB에 저장된 그 이름.

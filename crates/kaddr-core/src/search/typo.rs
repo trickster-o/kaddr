@@ -1,7 +1,9 @@
 //! 주소DB에 없는 도로명·동·리·지역 이름을 오타로 보고 고쳐 읽기.
 //!
 //! 도로명주소·지번·건물명 어느 것으로도 찾지 못했고, 대상 이름이 주소DB에 없을 때만 쓴다.
-//! 도로명 오타는 우선순위가 높은 단계에서 후보가 나오면 아래 단계는 보지 않는다.
+//! 도로명 오타는 1–3단계 후보를 함께 모아, 적은 지역에 그 건물번호가 있는 도로명이 둘 이상이면 모두
+//! 후보로 둔다(가까운 단계가 앞). 1단계 후보 없이 2·3단계로만 고칠 때는 같은 자리 한 글자를 통째로 바꾼
+//! 도로명도 경합 후보로 본다. 4단계는 1–3단계 후보가 없을 때만 본다.
 //!
 //! 1. 한 글자에서 초성·중성·종성 가운데 하나만 다름 (`세종대러` → `세종대로`, `백율로` → `백률로`),
 //!    또는 숫자 뒤의 `번길`과 `길` (`사직로8번길` → `사직로8길`)
@@ -43,9 +45,25 @@ pub(super) enum TypoKind {
     SuffixOmitted,
     /// 자모 열 편집 거리 1–2 (`테헤라노` → `테헤란로`, `별빛ㄹ` → `별빛로`)
     JamoSequence,
+    /// 같은 자리의 한 글자가 통째로 다름 (`가나1붙길` → `가나1안길`). 2·3단계 교정과 경합하는 후보로만 쓴다.
+    SyllableSubstituted,
 }
 
 impl TypoKind {
+    /// 교정 단계 (모듈 설명의 1–4). 후보가 여럿일 때 가까운 단계의 후보를 앞에 둔다.
+    pub fn tier(self) -> u8 {
+        match self {
+            TypoKind::OneJamo | TypoKind::GilVariant => 1,
+            TypoKind::MissingSyllable | TypoKind::ExtraSyllable => 2,
+            TypoKind::TwoJamo => 3,
+            // 한 글자를 통째로 바꾼 후보는 자모 둘 차이보다 멀다.
+            TypoKind::SyllableSwap
+            | TypoKind::SuffixOmitted
+            | TypoKind::JamoSequence
+            | TypoKind::SyllableSubstituted => 4,
+        }
+    }
+
     /// 설명 줄 끝에 붙일 방식 표시. 한 자모·`번길`/`길` 교정은 빈 문자열이다.
     pub fn note(self) -> &'static str {
         match self {
@@ -56,6 +74,7 @@ impl TypoKind {
             TypoKind::SyllableSwap => " (글자 순서 바뀜)",
             TypoKind::SuffixOmitted => " (끝 글자 생략)",
             TypoKind::JamoSequence => " (자모 열 유사)",
+            TypoKind::SyllableSubstituted => " (한 글자 다름)",
         }
     }
 }
@@ -107,24 +126,29 @@ impl AddressDb {
         {
             return None;
         }
-        // 1단계: 한 자모 차이·`번길`↔`길`. 지번 읽기가 있으면 더 먼 오타로 넘어가지 않는다.
+        // 1–3단계 후보는 모두 모은다. 가까운 단계에서 후보가 나와도 다른 단계에 같은 건물번호를 가진
+        // 도로명이 있으면(`가나1냐길` → `가나1나길`·`가나1가길`) 어느 쪽을 잘못 적었는지 정할 수 없다.
+        // 후보는 가까운 단계부터 둔다. 후보가 나오기 전 단계에 지번 읽기가 있으면 고치지 않는다.
+        let mut roads: Vec<(&'a str, TypoKind)> = Vec::new();
+        // 1단계: 한 자모 차이·`번길`↔`길`.
         let one_jamo = self.similar_one_jamo(written);
         if self.has_jibun_reading(&one_jamo.places, tokens, at, references) {
             return None;
         }
-        let roads = self.filter_matching_roads(one_jamo.roads, tokens, at, references);
-        if !roads.is_empty() {
-            return Some(TypoRoads { at, roads });
-        }
-        // 2단계: 한 음절 빠짐·겹침. 1단계 후보가 없을 때만 본다.
+        push_new(
+            &mut roads,
+            self.filter_matching_roads(one_jamo.roads, tokens, at, references),
+        );
+        // 2단계: 한 음절 빠짐·겹침.
         let syllable_edit = self.similar_syllable_edit(written);
-        if self.has_jibun_reading(&syllable_edit.places, tokens, at, references) {
+        let found_before = !roads.is_empty();
+        if !found_before && self.has_jibun_reading(&syllable_edit.places, tokens, at, references) {
             return None;
         }
-        let roads = self.filter_matching_roads(syllable_edit.roads, tokens, at, references);
-        if !roads.is_empty() {
-            return Some(TypoRoads { at, roads });
-        }
+        push_new(
+            &mut roads,
+            self.filter_matching_roads(syllable_edit.roads, tokens, at, references),
+        );
         // 3단계 이후는 시군구(또는 단층제 시도·동)가 적혀 있을 때만 본다.
         let region = self.read_region(
             &tokens[..at],
@@ -134,23 +158,42 @@ impl AddressDb {
         let has_sigungu = region.sigungu.is_some() || region.emd.is_some();
         if written.chars().count() > 2 && (has_sigungu || region.areas.is_some()) {
             let two_jamo = self.similar_two_jamo(written);
-            if self.has_jibun_reading(&two_jamo.places, tokens, at, references) {
+            let found_before = !roads.is_empty();
+            if !found_before && self.has_jibun_reading(&two_jamo.places, tokens, at, references) {
                 return None;
             }
-            let roads: Vec<(&'a str, TypoKind)> = two_jamo
-                .roads
-                .into_iter()
-                .filter(|&(road, _)| {
-                    self.road_part_at(tokens, at, road).is_some_and(|part| {
-                        let draft = self.search_road(&part, tokens, references, Vec::new());
-                        !draft.found.is_empty()
-                            && (has_sigungu || draft.found.iter().all(|e| e.sigungu().is_empty()))
+            push_new(
+                &mut roads,
+                two_jamo
+                    .roads
+                    .into_iter()
+                    .filter(|&(road, _)| {
+                        self.road_part_at(tokens, at, road).is_some_and(|part| {
+                            let draft = self.search_road(&part, tokens, references, Vec::new());
+                            !draft.found.is_empty()
+                                && (has_sigungu
+                                    || draft.found.iter().all(|e| e.sigungu().is_empty()))
+                        })
                     })
-                })
-                .collect();
-            if !roads.is_empty() {
-                return Some(TypoRoads { at, roads });
-            }
+                    .collect(),
+            );
+        }
+        // 1단계 후보가 없으면 같은 자리 한 글자를 통째로 바꾼 도로명도 같은 거리로 본다.
+        // `가나1붙길`은 `가나1길`에서 한 글자가 더 들어간 것일 수도, `가나1안길`에서 한 글자를 바꾼 것일 수도 있다.
+        // 이런 도로명은 경합 후보로만 두고 혼자서는 고쳐 읽지 않는다.
+        if !roads.is_empty() && roads.iter().all(|&(_, kind)| kind.tier() >= 2) {
+            push_new(
+                &mut roads,
+                self.filter_matching_roads(
+                    self.similar_syllable_substituted(written),
+                    tokens,
+                    at,
+                    references,
+                ),
+            );
+        }
+        if !roads.is_empty() {
+            return Some(TypoRoads { at, roads });
         }
         // 4단계: 지역(시군구·단층제 시도·특정 동) 한정 자모 열 유사·음절 자리 바꿈·끝 글자 생략.
         self.typo_roads_by_jamo_seq(tokens, at, references, &region)
@@ -700,6 +743,23 @@ impl AddressDb {
         similar
     }
 
+    /// 같은 자리의 한 글자에서 자모가 둘 이상 다른 도로명.
+    fn similar_syllable_substituted(&self, written: &str) -> Vec<(&str, TypoKind)> {
+        let index = self.index();
+        let mut roads: Vec<(&str, TypoKind)> = Vec::new();
+        for sym in self.typo_index().one_syllable_apart(written) {
+            let name = self.names.get(sym);
+            if index.kinds_of(sym) & ROAD == 0
+                || !(jamo_apart(written, name, 2) || jamo_apart(written, name, 3))
+                || roads.iter().any(|&(r, _)| r == name)
+            {
+                continue;
+            }
+            roads.push((name, TypoKind::SyllableSubstituted));
+        }
+        roads
+    }
+
     /// 한 글자 안에서 자모 둘이 다른 도로명·동·리 이름. 두 글자 이하 이름은 제외한다.
     fn similar_two_jamo(&self, written: &str) -> Similar<'_> {
         let index = self.index();
@@ -732,6 +792,15 @@ pub(super) fn has_jibun_number_after(tokens: &[&str], at: usize) -> bool {
             .is_some_and(|t| is_number(t) || parse_jibun_list(t).is_some());
     }
     is_number(next) || parse_jibun_list(next).is_some()
+}
+
+/// `found` 가운데 `roads`에 없는 도로명을 순서대로 덧붙인다.
+fn push_new<'a>(roads: &mut Vec<(&'a str, TypoKind)>, found: Vec<(&'a str, TypoKind)>) {
+    for (road, kind) in found {
+        if !roads.iter().any(|&(r, _)| r == road) {
+            roads.push((road, kind));
+        }
+    }
 }
 
 fn is_spaced_road_piece(tokens: &[&str], at: usize) -> bool {

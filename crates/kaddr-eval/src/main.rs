@@ -8,10 +8,15 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use kaddr_core::AddressDb;
+use kaddr_eval::adversarial::{AdvKind, generate_adversarial};
 use kaddr_eval::calibrate::{collect_samples, cross_validate, fit_table, render_table_rs};
+use kaddr_eval::realset::{Quota, build_cases, read_license_rows};
 use kaddr_eval::report::{read_cases_with_lines, write_cases};
 use kaddr_eval::variants::Kind;
-use kaddr_eval::{evaluate, evaluate_rows, generate};
+use kaddr_eval::{
+    LabelAgreement, WRONG_HEADER, evaluate, evaluate_rows, generate, label_agreement,
+    write_wrong_confirmed,
+};
 
 #[derive(Parser)]
 #[command(name = "kaddr-eval", version, about = "kaddr 정확도 측정 도구")]
@@ -33,6 +38,54 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// 저장할 파일 (예: data/eval/synthetic.tsv). 저장소에 올리지 마세요.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// 주소DB에서 위험 입력 테스트셋을 만듭니다 (전각 숫자, 지역 충돌, 한 칸에 주소 둘,
+    /// 다른 건물 지번 나열, 오타 교정 경합 등).
+    GenAdv {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 뽑을 주소 수. 오타 교정 경합도 최대 이만큼 만듭니다.
+        #[arg(long, default_value_t = 1000)]
+        count: usize,
+        /// 난수 시드. 같은 시드면 같은 테스트셋이 나옵니다.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// 저장할 파일 (예: data/eval/adversarial_dev.tsv). 저장소에 올리지 마세요.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// 공공 인허가 데이터 CSV(도로명주소·지번주소 병기)에서 실제 입력 테스트셋을 만듭니다.
+    /// 한쪽 주소가 확정되면 그 관리번호를 정답으로, 다른 쪽 주소를 입력으로 씁니다.
+    BuildReal {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 인허가 CSV 파일 (여러 개 가능)
+        #[arg(required = true)]
+        csv: Vec<PathBuf>,
+        /// 변형 이름 앞에 붙일 말 (예: license → license_road, license_closed_jibun)
+        #[arg(long, default_value = "license")]
+        prefix: String,
+        /// 영업 중 사업장의 도로명주소 입력 건수
+        #[arg(long, default_value_t = 8000)]
+        road: usize,
+        /// 영업 중 사업장의 지번주소 입력 건수
+        #[arg(long, default_value_t = 8000)]
+        jibun: usize,
+        /// 폐업 등 사업장의 도로명주소 입력 건수
+        #[arg(long, default_value_t = 2000)]
+        closed_road: usize,
+        /// 폐업 등 사업장의 지번주소 입력 건수
+        #[arg(long, default_value_t = 2000)]
+        closed_jibun: usize,
+        /// 정답을 정할 때 다른 쪽 주소 검색 결과에 요구하는 최소 신뢰도
+        #[arg(long, default_value_t = 0.99)]
+        min_confidence: f64,
+        /// 난수 시드
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// 저장할 파일. 저장소에 올리지 마세요.
         #[arg(long, short)]
         out: PathBuf,
     },
@@ -79,6 +132,30 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         examples: usize,
     },
+    /// Dev 테스트셋에서 확정했는데 틀린 사례를 입력·선택 주소·정답 주소와 함께 TSV로 씁니다.
+    /// 입력 문자열이 담기므로 저장소에 올리지 말고, 최종 검증셋에는 쓰지 마세요.
+    Wrong {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 테스트셋 파일 (여러 개 가능)
+        #[arg(required = true)]
+        sets: Vec<PathBuf>,
+        /// 저장할 TSV 파일
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// 실데이터 Dev 테스트셋의 정답 표기를 점검합니다. 입력에 정답 건물의 도로명·건물번호나
+    /// 지번이 보이지 않는 행을 세고 TSV로 씁니다. 최종 검증셋에는 쓰지 마세요.
+    Labels {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 테스트셋 파일 (여러 개 가능)
+        #[arg(required = true)]
+        sets: Vec<PathBuf>,
+        /// 맞지 않는 행을 저장할 TSV 파일
+        #[arg(long, short)]
+        out: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -89,6 +166,37 @@ fn main() -> Result<()> {
             seed,
             out,
         } => gen_cmd(db, count, seed, out),
+        Command::GenAdv {
+            db,
+            count,
+            seed,
+            out,
+        } => gen_adv_cmd(db, count, seed, out),
+        Command::BuildReal {
+            db,
+            csv,
+            prefix,
+            road,
+            jibun,
+            closed_road,
+            closed_jibun,
+            min_confidence,
+            seed,
+            out,
+        } => build_real_cmd(
+            db,
+            csv,
+            &prefix,
+            Quota {
+                road,
+                jibun,
+                closed_road,
+                closed_jibun,
+            },
+            min_confidence,
+            seed,
+            out,
+        ),
         Command::Run {
             db,
             set,
@@ -108,6 +216,8 @@ fn main() -> Result<()> {
             limit,
             examples,
         } => suggest_cmd(db, set, limit, examples),
+        Command::Wrong { db, sets, out } => wrong_cmd(db, sets, out),
+        Command::Labels { db, sets, out } => labels_cmd(db, sets, out),
     }
 }
 
@@ -142,6 +252,83 @@ fn gen_cmd(dir: PathBuf, count: usize, seed: u64, out: PathBuf) -> Result<()> {
         }
     }
     println!("실제 주소DB에서 만든 파일이므로 저장소에 올리지 마세요.");
+    Ok(())
+}
+
+fn gen_adv_cmd(dir: PathBuf, count: usize, seed: u64, out: PathBuf) -> Result<()> {
+    let (db, _) = load(&dir)?;
+    db.build_index();
+    let cases = generate_adversarial(&db, count, seed);
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    }
+    let file = File::create(&out)
+        .with_context(|| format!("파일을 만들지 못했습니다: {}", out.display()))?;
+    let mut writer = BufWriter::new(file);
+    write_cases(&mut writer, &cases)?;
+    writer.flush()?;
+
+    println!(
+        "위험 입력 {}건을 만들었습니다: {}",
+        cases.len(),
+        out.display()
+    );
+    for kind in AdvKind::ALL {
+        let n = cases.iter().filter(|c| c.kind == kind.code()).count();
+        if n > 0 {
+            let answer = if kind.has_answer() {
+                "정답 있음"
+            } else {
+                "확정하면 안 됨"
+            };
+            println!("  {:<20} {n:>7}  ({answer})", kind.label());
+        }
+    }
+    println!("실제 주소DB에서 만든 파일이므로 저장소에 올리지 마세요.");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_real_cmd(
+    dir: PathBuf,
+    csv: Vec<PathBuf>,
+    prefix: &str,
+    quota: Quota,
+    min_confidence: f64,
+    seed: u64,
+    out: PathBuf,
+) -> Result<()> {
+    let mut rows = Vec::new();
+    for path in &csv {
+        let file = File::open(path)
+            .with_context(|| format!("CSV를 열지 못했습니다: {}", path.display()))?;
+        let read = read_license_rows(BufReader::new(file))
+            .with_context(|| format!("CSV를 읽지 못했습니다: {}", path.display()))?;
+        println!("{}: 도로명·지번 병기 행 {}건", path.display(), read.len());
+        rows.extend(read);
+    }
+    let (db, _) = load(&dir)?;
+    db.build_index();
+    let cases = build_cases(&db, &rows, prefix, quota, min_confidence, seed);
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    }
+    let file = File::create(&out)
+        .with_context(|| format!("파일을 만들지 못했습니다: {}", out.display()))?;
+    let mut writer = BufWriter::new(file);
+    write_cases(&mut writer, &cases)?;
+    writer.flush()?;
+    println!("테스트 {}건을 만들었습니다: {}", cases.len(), out.display());
+    let mut kinds: Vec<&str> = cases.iter().map(|c| c.kind.as_str()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    for kind in kinds {
+        let n = cases.iter().filter(|c| c.kind == kind).count();
+        println!("  {kind:<24} {n:>7}");
+    }
+    println!("실제 주소가 담긴 파일이므로 저장소에 올리지 마세요.");
     Ok(())
 }
 
@@ -287,6 +474,115 @@ fn calibrate_cmd(
         file.flush()?;
         println!("보정 표 저장: {}", path.display());
     }
+    Ok(())
+}
+
+fn wrong_cmd(dir: PathBuf, sets: Vec<PathBuf>, out: PathBuf) -> Result<()> {
+    let mut loaded = Vec::new();
+    for path in &sets {
+        let file = File::open(path)
+            .with_context(|| format!("테스트셋을 열지 못했습니다: {}", path.display()))?;
+        let name = path.file_stem().map_or_else(
+            || path.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        loaded.push((name, read_cases_with_lines(BufReader::new(file))?));
+    }
+    let (db, _) = load(&dir)?;
+    db.build_index();
+    let file = File::create(&out)
+        .with_context(|| format!("파일을 만들지 못했습니다: {}", out.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "{WRONG_HEADER}")?;
+    for (name, cases) in &loaded {
+        let n = write_wrong_confirmed(&db, name, cases, &mut writer)?;
+        println!("{name}: 확정 오답 {n}건 (테스트 {}건)", cases.len());
+    }
+    writer.flush()?;
+    println!(
+        "저장: {} (입력이 담긴 파일이므로 저장소에 올리지 마세요)",
+        out.display()
+    );
+    Ok(())
+}
+
+fn labels_cmd(dir: PathBuf, sets: Vec<PathBuf>, out: PathBuf) -> Result<()> {
+    let mut loaded = Vec::new();
+    for path in &sets {
+        let file = File::open(path)
+            .with_context(|| format!("테스트셋을 열지 못했습니다: {}", path.display()))?;
+        let name = path.file_stem().map_or_else(
+            || path.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        loaded.push((name, read_cases_with_lines(BufReader::new(file))?));
+    }
+    let (db, _) = load(&dir)?;
+    let file = File::create(&out)
+        .with_context(|| format!("파일을 만들지 못했습니다: {}", out.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(
+        writer,
+        "set\tline\tkind\tstate\tinput\texpected\texpected_jibun"
+    )?;
+    println!("| 셋 | 변형 | 건수 | 도로명 일치 | 지번 일치 | 불일치 | 폐지 | DB에 없음 |");
+    println!("|---|---|---:|---:|---:|---:|---:|---:|");
+    for (name, cases) in &loaded {
+        let mut by_kind: std::collections::BTreeMap<&str, [usize; 6]> =
+            std::collections::BTreeMap::new();
+        for (line, case) in cases {
+            if case.expected == kaddr_eval::report::NO_ANSWER {
+                continue;
+            }
+            let t = by_kind.entry(case.kind.as_str()).or_default();
+            t[0] += 1;
+            let Some(entry) = db.get(&case.expected) else {
+                t[5] += 1;
+                writeln!(
+                    writer,
+                    "{name}\t{line}\t{}\tmissing\t{}\t\t",
+                    case.kind, case.input
+                )?;
+                continue;
+            };
+            if entry.is_abolished() {
+                t[4] += 1;
+            }
+            let agreement = label_agreement(&entry, &case.input);
+            match agreement {
+                LabelAgreement::Road => t[1] += 1,
+                LabelAgreement::Jibun => t[2] += 1,
+                LabelAgreement::Neither => t[3] += 1,
+            }
+            if agreement == LabelAgreement::Neither {
+                let state = if entry.is_abolished() {
+                    "abolished"
+                } else {
+                    "active"
+                };
+                writeln!(
+                    writer,
+                    "{name}\t{line}\t{}\t{state}\t{}\t{}\t{}",
+                    case.kind,
+                    case.input,
+                    entry.road_address(),
+                    entry.jibun_address().unwrap_or_default()
+                )?;
+            }
+        }
+        for (kind, t) in by_kind {
+            println!(
+                "| {name} | {kind} | {} | {} | {} | {} | {} | {} |",
+                t[0], t[1], t[2], t[3], t[4], t[5]
+            );
+        }
+    }
+    writer.flush()?;
+    println!();
+    println!(
+        "저장: {} (입력이 담긴 파일이므로 저장소에 올리지 마세요)",
+        out.display()
+    );
     Ok(())
 }
 

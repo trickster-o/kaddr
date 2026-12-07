@@ -136,6 +136,19 @@ impl Kind {
         Kind::NotInRegion,
     ];
 
+    /// 도로명에 오타를 낸 변형인지.
+    pub fn is_road_typo(self) -> bool {
+        matches!(
+            self,
+            Kind::Typo
+                | Kind::TypoGlued
+                | Kind::TypoGluedAll
+                | Kind::TypoMissing
+                | Kind::TypoExtra
+                | Kind::TypoTwoJamo
+        )
+    }
+
     /// 테스트셋 파일에 적는 이름.
     pub fn code(self) -> &'static str {
         match self {
@@ -374,7 +387,7 @@ fn sigungu_short(sigungu: &str) -> Option<String> {
 }
 
 /// 공식 표기 본문의 구성 요소. `sido`를 바꾸거나 빼서 변형을 만든다.
-struct Parts<'a> {
+pub(crate) struct Parts<'a> {
     sido: &'a str,
     sigungu: &'a str,
     /// 시군구, 읍면 (있는 것만)
@@ -386,7 +399,7 @@ struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    fn new(e: &AddressEntry<'a>) -> Self {
+    pub(crate) fn new(e: &AddressEntry<'a>) -> Self {
         let mut region = Vec::new();
         if !e.sigungu().is_empty() {
             region.push(e.sigungu());
@@ -406,7 +419,7 @@ impl<'a> Parts<'a> {
     }
 
     /// `sido`가 `None`이면 시도를 뺀다. `road`로 도로명을 바꿀 수 있다.
-    fn body(&self, sido: Option<&str>, road: Option<&str>, glue: bool) -> String {
+    pub(crate) fn body(&self, sido: Option<&str>, road: Option<&str>, glue: bool) -> String {
         let mut out: Vec<&str> = Vec::new();
         out.extend(sido);
         out.extend(self.region.iter().copied());

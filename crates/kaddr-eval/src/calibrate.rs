@@ -355,16 +355,19 @@ pub fn render_table_rs(entries: &[TableEntry]) -> String {
     let mut s = String::new();
     s.push_str("//! 신뢰도 보정 표 (자동 생성).\n");
     s.push_str("//!\n");
-    s.push_str("//! Dev 실데이터를 기본으로 하고, 실데이터에 거의 없는 교정·다지역 모호 버킷만\n");
     s.push_str(
-        "//! 합성 데이터(상한 0.99)로 보완해 계층적 베타-이항 사후 평균(m = 20)으로 추정했다.\n",
+        "//! 음식점·통신판매업·상가정보 Dev 실데이터를 기본으로 하고, 실데이터에 거의 없는\n",
     );
+    s.push_str(
+        "//! 교정·다지역 모호 버킷만 합성 데이터(상한 0.99)로 보완해 계층적 베타-이항 사후\n",
+    );
+    s.push_str("//! 평균(m = 20)으로 추정했다.\n");
     s.push_str(
         "//! 주소나 관리번호 같은 행 단위 정보는 포함하지 않으며 버킷별 집계 수만 담는다.\n",
     );
     s.push_str("//!\n");
     s.push_str("//! 다시 만드는 명령:\n");
-    s.push_str("//! `cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx data/eval/real_dev.tsv --fallback data/eval/synthetic.tsv --out crates/kaddr-core/src/search/confidence_table.rs`\n\n");
+    s.push_str("//! `cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx data/eval/real_dev.tsv data/eval/ecom_dev.tsv data/eval/sangga_dev.tsv --fallback data/eval/synthetic.tsv --folds 5 --out crates/kaddr-core/src/search/confidence_table.rs`\n\n");
     s.push_str("use super::confidence::{\n");
     s.push_str("    BucketKey, CandBin, ConfidenceKey, Correction, MatchSource, OutcomeCode, RegionDepth,\n");
     s.push_str("    TableEntry,\n");

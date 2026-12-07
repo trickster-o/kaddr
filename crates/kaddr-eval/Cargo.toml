@@ -12,6 +12,7 @@ publish = false
 kaddr-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+encoding_rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

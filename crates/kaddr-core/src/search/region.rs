@@ -357,6 +357,14 @@ impl AddressDb {
             || !self.index().sigungus_named(piece).is_empty()
     }
 
+    /// 시도·시군구 이름(약칭 포함)인지. 읍면동·법정동 이름은 넣지 않는다.
+    pub(super) fn is_upper_region_name(&self, piece: &str) -> bool {
+        self.has_name(piece, SIDO | SIGUNGU)
+            || self.alias_reading(piece).is_some()
+            || !sigungu_alias_areas(piece).is_empty()
+            || !self.index().sigungus_named(piece).is_empty()
+    }
+
     /// 시도 별칭 해석 목록 중 적재된 주소DB에 시도가 모두 존재하는 첫 항목을 반환한다.
     fn alias_reading(&self, token: &str) -> Option<&'static [Area<'static>]> {
         sido_alias_readings(token)
