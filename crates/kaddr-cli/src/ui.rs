@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
@@ -19,6 +20,7 @@ use kaddr_core::{AddressDb, AddressEntry, Detail, MatchResult, Stats, Status, Su
 
 use crate::dict::{self, DictEntry, UserDict};
 use crate::excel;
+use crate::update::{self, StagedUpdate};
 use crate::{write_json_opt_str, write_json_str};
 
 const INDEX_HTML: &str = include_str!("ui_assets/index.html");
@@ -34,25 +36,86 @@ pub struct UiConfig {
     pub port: u16,
     pub open_browser: bool,
     pub source_label: String,
+    pub cache_path: Option<PathBuf>,
     pub from_cache: bool,
     pub load_ms: u64,
 }
 
-struct AppState {
-    db: AddressDb,
-    dict: RwLock<UserDict>,
+struct LiveDb {
+    db: Arc<AddressDb>,
     stats: Stats,
-    source_label: String,
-    from_cache: bool,
     load_ms: u64,
     is_sample: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdatePhase {
+    Idle,
+    Running,
+    Ready,
+    Error,
+}
+
+impl UpdatePhase {
+    fn key(self) -> &'static str {
+        match self {
+            UpdatePhase::Idle => "idle",
+            UpdatePhase::Running => "running",
+            UpdatePhase::Ready => "ready",
+            UpdatePhase::Error => "error",
+        }
+    }
+}
+
+struct UpdateManager {
+    phase: UpdatePhase,
+    job_id: u64,
+    source_dir: String,
+    force: bool,
+    step: String,
+    percent: u8,
+    error: Option<String>,
+    staged: Option<StagedUpdate>,
+    last_message: Option<String>,
+}
+
+impl Default for UpdateManager {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            job_id: 0,
+            source_dir: String::new(),
+            force: false,
+            step: String::new(),
+            percent: 0,
+            error: None,
+            staged: None,
+            last_message: None,
+        }
+    }
+}
+
+struct AppState {
+    live: RwLock<LiveDb>,
+    dict: RwLock<UserDict>,
+    source_label: String,
+    cache_path: Option<PathBuf>,
+    from_cache: bool,
     allowed_host: String,
+    updater: Mutex<UpdateManager>,
+}
+
+impl AppState {
+    fn current_db(&self) -> Arc<AddressDb> {
+        Arc::clone(&self.live.read().unwrap_or_else(|e| e.into_inner()).db)
+    }
 }
 
 /// 로컬 HTTP 서버를 띄우고 요청을 처리한다.
 pub fn serve(db: AddressDb, dict: UserDict, config: UiConfig) -> Result<()> {
     let stats = db.stats();
     let is_sample = stats.road_addresses <= 50;
+    let base_date_label = db.meta().base_date_label().to_owned();
     let dict_count = dict.entries().len();
     let dict_path_str = dict
         .path()
@@ -64,22 +127,26 @@ pub fn serve(db: AddressDb, dict: UserDict, config: UiConfig) -> Result<()> {
     let local_addr = listener.local_addr()?;
     let url = display_url(local_addr);
     let state = Arc::new(AppState {
-        db,
+        live: RwLock::new(LiveDb {
+            db: Arc::new(db),
+            stats,
+            load_ms: config.load_ms,
+            is_sample,
+        }),
         dict: RwLock::new(dict),
-        stats,
         source_label: config.source_label,
+        cache_path: config.cache_path,
         from_cache: config.from_cache,
-        load_ms: config.load_ms,
-        is_sample,
         allowed_host: config.host,
+        updater: Mutex::new(UpdateManager::default()),
     });
 
     eprintln!("kaddr GUI 실행 중: {url}");
     eprintln!(
-        "DB: 도로명주소 {}건 ({}, {:.2}초) · 내 사전 {}건 ({dict_path_str}) — 끝내려면 Ctrl+C를 누르세요.",
-        state.stats.road_addresses,
+        "DB: 도로명주소 {}건 (기준일 {base_date_label}, {}, {:.2}초) · 내 사전 {}건 ({dict_path_str}) — 끝내려면 Ctrl+C를 누르세요.",
+        stats.road_addresses,
         if state.from_cache { "캐시" } else { "폴더" },
-        state.load_ms as f64 / 1000.0,
+        config.load_ms as f64 / 1000.0,
         dict_count
     );
 
@@ -221,7 +288,7 @@ fn run_guarded(f: impl FnOnce() + std::panic::UnwindSafe) -> bool {
     std::panic::catch_unwind(f).is_ok()
 }
 
-fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> {
+fn handle_connection(mut stream: TcpStream, state: &Arc<AppState>) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
@@ -448,7 +515,7 @@ fn write_response(stream: &mut TcpStream, resp: &Response) -> io::Result<()> {
     stream.flush()
 }
 
-fn dispatch(req: &Request, state: &AppState) -> Response {
+fn dispatch(req: &Request, state: &Arc<AppState>) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => Response::html(INDEX_HTML.as_bytes()),
         ("GET", "/api/info") => api_info(state),
@@ -496,17 +563,28 @@ fn dispatch(req: &Request, state: &AppState) -> Response {
             api_dict_delete(&req.query, &req.body, state)
         }
         ("GET", "/api/dict/export") => api_dict_export(state),
+        ("GET", "/api/db/status") => api_db_status(state),
+        ("POST", "/api/db/preview") => api_db_preview(&req.body, state),
+        ("POST", "/api/db/apply") => api_db_apply(state),
+        ("POST", "/api/db/cancel") => api_db_cancel(state),
+        ("POST", "/api/db/rollback") => api_db_rollback(state),
         (
             _,
             "/api/info" | "/api/search" | "/api/autocomplete" | "/api/suggest" | "/api/decode"
             | "/api/batch" | "/api/export/xlsx" | "/api/sample/xlsx" | "/api/dict"
-            | "/api/dict/delete" | "/api/dict/export" | "/",
+            | "/api/dict/delete" | "/api/dict/export" | "/api/db/status" | "/api/db/preview"
+            | "/api/db/apply" | "/api/db/cancel" | "/api/db/rollback" | "/",
         ) => Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다"),
         _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
     }
 }
 
 fn api_info(state: &AppState) -> Response {
+    let (db, stats, load_ms, is_sample) = {
+        let g = state.live.read().unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&g.db), g.stats, g.load_ms, g.is_sample)
+    };
+    let meta = db.meta();
     let (dict_count, dict_path) = {
         let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
         (
@@ -517,24 +595,51 @@ fn api_info(state: &AppState) -> Response {
                 .unwrap_or_default(),
         )
     };
-    let mut out = Vec::with_capacity(320);
+    let backup = state.cache_path.as_deref().and_then(update::inspect_backup);
+    let built_at_str = meta.built_at.map(update::format_unix_utc);
+    let checksum_str = meta.body_checksum.map(|c| format!("{c:016x}"));
+    let cache_path_str = state
+        .cache_path
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(512);
     let _ = out.write_all(b"{\"version\":");
     let _ = write_json_str(&mut out, env!("CARGO_PKG_VERSION"));
     let _ = out.write_all(b",\"source\":");
     let _ = write_json_str(&mut out, &state.source_label);
+    let _ = out.write_all(b",\"cache_path\":");
+    let _ = write_json_str(&mut out, &cache_path_str);
     let _ = out.write_all(b",\"dict_path\":");
     let _ = write_json_str(&mut out, &dict_path);
+    let _ = out.write_all(b",\"base_date\":");
+    let _ = write_json_opt_str(&mut out, meta.base_date.as_deref());
+    let _ = out.write_all(b",\"base_date_label\":");
+    let _ = write_json_str(&mut out, meta.base_date_label());
+    let _ = out.write_all(b",\"built_at\":");
+    let _ = write_json_opt_str(&mut out, built_at_str.as_deref());
+    let _ = out.write_all(b",\"body_checksum\":");
+    let _ = write_json_opt_str(&mut out, checksum_str.as_deref());
+    let _ = out.write_all(b",\"backup_base_date\":");
+    let _ = write_json_opt_str(
+        &mut out,
+        backup.as_ref().and_then(|b| b.meta.base_date.as_deref()),
+    );
+    let _ = out.write_all(b",\"backup_base_date_label\":");
+    let _ = write_json_opt_str(&mut out, backup.as_ref().map(|b| b.meta.base_date_label()));
     let _ = write!(
         out,
-        ",\"dict_count\":{dict_count},\"from_cache\":{},\"load_ms\":{},\"is_sample\":{},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
+        ",\"cache_version\":{},\"can_update\":{},\"has_backup\":{},\"dict_count\":{dict_count},\"from_cache\":{},\"load_ms\":{load_ms},\"is_sample\":{is_sample},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{},\"orphan_addresses\":{}}}}}",
+        meta.cache_version,
+        state.cache_path.is_some(),
+        backup.is_some(),
         state.from_cache,
-        state.load_ms,
-        state.is_sample,
-        state.stats.road_codes,
-        state.stats.road_addresses,
-        state.stats.jibuns,
-        state.stats.extra_infos,
-        state.stats.orphan_addresses
+        stats.road_codes,
+        stats.road_addresses,
+        stats.jibuns,
+        stats.extra_infos,
+        stats.orphan_addresses
     );
     Response::json(200, "OK", out)
 }
@@ -542,10 +647,11 @@ fn api_info(state: &AppState) -> Response {
 fn api_search(raw: &str, state: &AppState) -> Response {
     let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let started = Instant::now();
+    let db = state.current_db();
 
     if !query.is_empty() {
         let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = guard.find(&state.db, query) {
+        if let Some(hit) = guard.find(&db, query) {
             let elapsed_us = started.elapsed().as_micros();
             let mut out = Vec::with_capacity(1024);
             let _ = write_dict_hit_json(
@@ -563,9 +669,9 @@ fn api_search(raw: &str, state: &AppState) -> Response {
         }
     }
 
-    let result = state.db.search(query);
+    let result = db.search(query);
     let suggestions = if result.status == Status::NotFound && !query.is_empty() {
-        state.db.suggest(query, 5)
+        db.suggest(query, 5)
     } else {
         Vec::new()
     };
@@ -586,7 +692,8 @@ fn api_search(raw: &str, state: &AppState) -> Response {
 fn api_autocomplete(raw: &str, limit: usize, state: &AppState) -> Response {
     let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let started = Instant::now();
-    let items = state.db.autocomplete(query, limit);
+    let db = state.current_db();
+    let items = db.autocomplete(query, limit);
     let elapsed_us = started.elapsed().as_micros();
 
     let mut out = Vec::with_capacity(1024);
@@ -633,7 +740,8 @@ fn api_autocomplete(raw: &str, limit: usize, state: &AppState) -> Response {
 fn api_suggest(raw: &str, limit: usize, state: &AppState) -> Response {
     let query = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let started = Instant::now();
-    let suggestions = state.db.suggest(query, limit);
+    let db = state.current_db();
+    let suggestions = db.suggest(query, limit);
     let elapsed_us = started.elapsed().as_micros();
 
     let mut out = Vec::with_capacity(1024);
@@ -646,6 +754,7 @@ fn api_suggest(raw: &str, limit: usize, state: &AppState) -> Response {
 }
 
 fn api_dict_list(state: &AppState) -> Response {
+    let db = state.current_db();
     let (path_str, entries) = {
         let guard = state.dict.read().unwrap_or_else(|e| e.into_inner());
         (
@@ -664,13 +773,14 @@ fn api_dict_list(state: &AppState) -> Response {
         if i > 0 {
             let _ = out.write_all(b",");
         }
-        let _ = write_dict_entry_json(&mut out, e, dict::link_entry(&state.db, e));
+        let _ = write_dict_entry_json(&mut out, e, dict::link_entry(&db, e));
     }
     let _ = out.write_all(b"]}");
     Response::json(200, "OK", out)
 }
 
 fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
+    let db = state.current_db();
     let text = decode(body);
     let fields = parse_json_object_strings(text.trim());
     let pattern = fields
@@ -707,11 +817,11 @@ fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
 
     // DB에 연결 가능한 주소면 영구 불변 25자리 건물관리번호와 공식 기본 도로명주소를 자동으로 채운다.
     if !mgmt_no.is_empty() {
-        if let Some(found) = state.db.get(&mgmt_no) {
+        if let Some(found) = db.get(&mgmt_no) {
             road_address = found.road_address();
         }
     } else if !road_address.is_empty() {
-        let res = state.db.search(&road_address);
+        let res = db.search(&road_address);
         if res.status == Status::Confirmed {
             if let Some(best) = res.best() {
                 mgmt_no = best.mgmt_no();
@@ -743,7 +853,7 @@ fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
         (guard.entries().len(), previous)
     };
 
-    let link = dict::link_entry(&state.db, &entry);
+    let link = dict::link_entry(&db, &entry);
     let mut out = Vec::with_capacity(256);
     let _ = write!(out, "{{\"ok\":true,\"count\":{count},\"entry\":");
     let _ = write_dict_entry_json(&mut out, &entry, link);
@@ -751,7 +861,7 @@ fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
     let _ = out.write_all(b",\"previous\":");
     match &previous {
         Some(prev) => {
-            let _ = write_dict_entry_json(&mut out, prev, dict::link_entry(&state.db, prev));
+            let _ = write_dict_entry_json(&mut out, prev, dict::link_entry(&db, prev));
         }
         None => {
             let _ = out.write_all(b"null");
@@ -792,6 +902,431 @@ fn api_dict_export(state: &AppState) -> Response {
         guard.to_tsv()
     };
     Response::tsv("kaddr-dict.tsv", tsv.into_bytes())
+}
+
+fn api_db_status(state: &AppState) -> Response {
+    let backup = state.cache_path.as_deref().and_then(update::inspect_backup);
+    let mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(1024);
+    let _ = out.write_all(b"{\"phase\":");
+    let _ = write_json_str(&mut out, mgr.phase.key());
+    let _ = write!(
+        out,
+        ",\"can_update\":{},\"job_id\":{},\"percent\":{},\"force\":{},\"has_backup\":{}",
+        state.cache_path.is_some(),
+        mgr.job_id,
+        mgr.percent,
+        mgr.force,
+        backup.is_some()
+    );
+    let _ = out.write_all(b",\"source_dir\":");
+    let _ = write_json_str(&mut out, &mgr.source_dir);
+    let _ = out.write_all(b",\"step\":");
+    let _ = write_json_str(&mut out, &mgr.step);
+    let _ = out.write_all(b",\"error\":");
+    let _ = write_json_opt_str(&mut out, mgr.error.as_deref());
+    let _ = out.write_all(b",\"last_message\":");
+    let _ = write_json_opt_str(&mut out, mgr.last_message.as_deref());
+    let _ = out.write_all(b",\"backup_base_date_label\":");
+    let _ = write_json_opt_str(&mut out, backup.as_ref().map(|b| b.meta.base_date_label()));
+    let _ = out.write_all(b",\"preview\":");
+    match &mgr.staged {
+        Some(staged) => {
+            let _ = write_staged_preview_json(&mut out, staged);
+        }
+        None => {
+            let _ = out.write_all(b"null");
+        }
+    }
+    let _ = out.write_all(b"}");
+    Response::json(200, "OK", out)
+}
+
+fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
+    let Some(cache_path) = state.cache_path.clone() else {
+        return Response::error(
+            400,
+            "Bad Request",
+            "캐시 파일로 실행한 경우에만 GUI에서 DB를 교체할 수 있습니다 (예: kaddr ui data/kaddr.idx)",
+        );
+    };
+
+    let text = decode(body);
+    let trimmed = text.trim();
+    let fields = parse_json_object_strings(trimmed);
+    let dir = fields
+        .get("dir")
+        .or_else(|| fields.get("path"))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let force = parse_json_bool_field(trimmed, "force");
+
+    // 존재하는 폴더인지 즉시 검증한다(읽기 전용 경로). 쓰기는 서버가 가진 cache_path 위치에만 한다.
+    if let Err(err) = update::validate_source_dir(Path::new(&dir)) {
+        return Response::error(400, "Bad Request", &err.to_string());
+    }
+
+    let job_id = {
+        let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.phase == UpdatePhase::Running {
+            return Response::error(
+                409,
+                "Conflict",
+                "이미 다른 DB 검증·빌드가 진행 중입니다. 완료된 뒤 다시 시도해 주세요",
+            );
+        }
+        mgr.job_id += 1;
+        mgr.phase = UpdatePhase::Running;
+        mgr.source_dir = dir.clone();
+        mgr.force = force;
+        mgr.step = "폴더와 자료건수 파일 확인 중".to_owned();
+        mgr.percent = 5;
+        mgr.error = None;
+        mgr.staged = None;
+        mgr.last_message = None;
+        mgr.job_id
+    };
+
+    let bg_state = Arc::clone(state);
+    thread::spawn(move || {
+        let state_for_run = Arc::clone(&bg_state);
+        let dir_path = PathBuf::from(&dir);
+        let ok = run_guarded(std::panic::AssertUnwindSafe(move || {
+            let cur_db = state_for_run.current_db();
+            let dict_snap = state_for_run
+                .dict
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            let result = update::prepare_update(
+                &dir_path,
+                &cache_path,
+                Some(&cur_db),
+                Some(&dict_snap),
+                force,
+                |step, pct| {
+                    let mut mgr = state_for_run
+                        .updater
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if mgr.job_id == job_id {
+                        mgr.step = step.to_owned();
+                        mgr.percent = pct;
+                    }
+                },
+            );
+
+            let mut mgr = state_for_run
+                .updater
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if mgr.job_id != job_id {
+                return;
+            }
+            match result {
+                Ok(staged) => {
+                    mgr.phase = UpdatePhase::Ready;
+                    mgr.step = "검증 완료 — 교체 준비됨".to_owned();
+                    mgr.percent = 100;
+                    mgr.error = None;
+                    mgr.staged = Some(staged);
+                }
+                Err(err) => {
+                    mgr.phase = UpdatePhase::Error;
+                    mgr.step = "검증 실패".to_owned();
+                    mgr.error = Some(err.to_string());
+                    mgr.staged = None;
+                }
+            }
+        }));
+        if !ok {
+            let mut mgr = bg_state.updater.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.job_id == job_id && mgr.phase == UpdatePhase::Running {
+                mgr.phase = UpdatePhase::Error;
+                mgr.step = "예기치 않은 오류".to_owned();
+                mgr.error = Some("DB 빌드 중 예기치 않은 오류가 발생했습니다".to_owned());
+                mgr.staged = None;
+            }
+        }
+    });
+
+    let mut out = Vec::with_capacity(128);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"phase\":\"running\",\"job_id\":{job_id}}}"
+    );
+    Response::json(202, "Accepted", out)
+}
+
+fn api_db_apply(state: &AppState) -> Response {
+    let staged = {
+        let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.phase == UpdatePhase::Running {
+            return Response::error(
+                409,
+                "Conflict",
+                "DB 빌드가 진행 중입니다. 검증이 끝난 뒤 교체해 주세요",
+            );
+        }
+        let Some(staged) = mgr.staged.take() else {
+            return Response::error(
+                400,
+                "Bad Request",
+                "교체할 검증 완료 DB가 없습니다. 먼저 검증 및 미리 보기를 실행해 주세요",
+            );
+        };
+        mgr.phase = UpdatePhase::Running;
+        mgr.step = "캐시 교체 중".to_owned();
+        mgr.percent = 98;
+        staged
+    };
+
+    let verify_ms = (staged.verify_secs * 1000.0).round() as u64;
+    match staged.commit() {
+        Ok((new_db, backup_path)) => {
+            let stats = new_db.stats();
+            let base_label = new_db.meta().base_date_label().to_owned();
+            let cache_version = new_db.meta().cache_version;
+            {
+                let mut live = state.live.write().unwrap_or_else(|e| e.into_inner());
+                live.db = Arc::new(new_db);
+                live.stats = stats;
+                live.load_ms = verify_ms;
+                live.is_sample = stats.road_addresses <= 50;
+            }
+            let msg =
+                format!("새 주소DB(기준일 {base_label}, 캐시 v{cache_version})로 교체했습니다");
+            {
+                let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.phase = UpdatePhase::Idle;
+                mgr.step = "교체 완료".to_owned();
+                mgr.percent = 100;
+                mgr.error = None;
+                mgr.last_message = Some(msg.clone());
+            }
+            let mut out = Vec::with_capacity(256);
+            let _ = out.write_all(b"{\"ok\":true,\"message\":");
+            let _ = write_json_str(&mut out, &msg);
+            let _ = out.write_all(b",\"base_date_label\":");
+            let _ = write_json_str(&mut out, &base_label);
+            let _ = write!(
+                out,
+                ",\"cache_version\":{cache_version},\"has_backup\":{}}}",
+                backup_path.is_some()
+            );
+            Response::json(200, "OK", out)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.phase = UpdatePhase::Error;
+            mgr.step = "교체 실패".to_owned();
+            mgr.error = Some(msg.clone());
+            Response::error(500, "Internal Server Error", &msg)
+        }
+    }
+}
+
+fn api_db_cancel(state: &AppState) -> Response {
+    let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+    if mgr.phase == UpdatePhase::Running {
+        return Response::error(
+            409,
+            "Conflict",
+            "빌드가 진행 중에는 취소할 수 없습니다. 완료된 뒤 취소해 주세요",
+        );
+    }
+    mgr.staged = None;
+    mgr.phase = UpdatePhase::Idle;
+    mgr.step.clear();
+    mgr.percent = 0;
+    mgr.error = None;
+    Response::json(200, "OK", b"{\"ok\":true}".to_vec())
+}
+
+fn api_db_rollback(state: &AppState) -> Response {
+    let Some(cache_path) = state.cache_path.clone() else {
+        return Response::error(
+            400,
+            "Bad Request",
+            "캐시 파일로 실행한 경우에만 되돌리기를 사용할 수 있습니다",
+        );
+    };
+
+    {
+        let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.phase == UpdatePhase::Running {
+            return Response::error(
+                409,
+                "Conflict",
+                "DB 작업이 진행 중입니다. 완료된 뒤 되돌리기를 실행해 주세요",
+            );
+        }
+        mgr.staged = None;
+        mgr.phase = UpdatePhase::Running;
+        mgr.step = "이전 백업 캐시 검증 및 되돌리기 중".to_owned();
+        mgr.percent = 50;
+        mgr.error = None;
+    }
+
+    let started = Instant::now();
+    match update::rollback_cache(&cache_path) {
+        Ok((restored_db, _backup_path)) => {
+            let load_ms = started.elapsed().as_millis() as u64;
+            let stats = restored_db.stats();
+            let base_label = restored_db.meta().base_date_label().to_owned();
+            let cache_version = restored_db.meta().cache_version;
+            {
+                let mut live = state.live.write().unwrap_or_else(|e| e.into_inner());
+                live.db = Arc::new(restored_db);
+                live.stats = stats;
+                live.load_ms = load_ms;
+                live.is_sample = stats.road_addresses <= 50;
+            }
+            let msg =
+                format!("이전 주소DB(기준일 {base_label}, 캐시 v{cache_version})로 되돌렸습니다");
+            {
+                let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.phase = UpdatePhase::Idle;
+                mgr.step = "되돌리기 완료".to_owned();
+                mgr.percent = 100;
+                mgr.error = None;
+                mgr.last_message = Some(msg.clone());
+            }
+            let mut out = Vec::with_capacity(256);
+            let _ = out.write_all(b"{\"ok\":true,\"message\":");
+            let _ = write_json_str(&mut out, &msg);
+            let _ = out.write_all(b",\"base_date_label\":");
+            let _ = write_json_str(&mut out, &base_label);
+            let _ = write!(out, ",\"cache_version\":{cache_version}}}");
+            Response::json(200, "OK", out)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.phase = UpdatePhase::Error;
+            mgr.step = "되돌리기 실패".to_owned();
+            mgr.error = Some(msg.clone());
+            Response::error(400, "Bad Request", &msg)
+        }
+    }
+}
+
+fn write_staged_preview_json(out: &mut impl Write, staged: &StagedUpdate) -> io::Result<()> {
+    let checksum_str = staged.meta.body_checksum.map(|c| format!("{c:016x}"));
+    let built_at_str = staged.meta.built_at.map(update::format_unix_utc);
+    let stats = staged.verified_db.stats();
+
+    out.write_all(b"{\"new_base_date\":")?;
+    write_json_opt_str(out, staged.meta.base_date.as_deref())?;
+    out.write_all(b",\"new_base_date_label\":")?;
+    write_json_str(out, staged.meta.base_date_label())?;
+    out.write_all(b",\"built_at\":")?;
+    write_json_opt_str(out, built_at_str.as_deref())?;
+    out.write_all(b",\"body_checksum\":")?;
+    write_json_opt_str(out, checksum_str.as_deref())?;
+    write!(
+        out,
+        ",\"cache_version\":{},\"file_size\":{},\"timings\":{{\"load_secs\":{:.2},\"index_secs\":{:.2},\"save_secs\":{:.2},\"verify_secs\":{:.2}}},\"stats\":{{\"road_codes\":{},\"road_addresses\":{},\"jibuns\":{},\"extra_infos\":{}}},\"warnings\":[",
+        staged.meta.cache_version,
+        staged.file_size,
+        staged.load_secs,
+        staged.index_secs,
+        staged.save_secs,
+        staged.verify_secs,
+        stats.road_codes,
+        stats.road_addresses,
+        stats.jibuns,
+        stats.extra_infos
+    )?;
+    for (i, w) in staged.warnings.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        write_json_str(out, w)?;
+    }
+    out.write_all(b"],\"verification\":")?;
+    match &staged.verification {
+        Some(ver) => {
+            write!(
+                out,
+                "{{\"ok\":{},\"checked_items\":{},\"mismatches\":{}}}",
+                ver.is_ok(),
+                ver.items.len(),
+                ver.mismatches.len()
+            )?;
+        }
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b",\"diff\":")?;
+    match &staged.diff {
+        Some(diff) => {
+            out.write_all(b"{\"old_base_date\":")?;
+            write_json_opt_str(out, diff.old_base_date.as_deref())?;
+            out.write_all(b",\"new_base_date\":")?;
+            write_json_opt_str(out, diff.new_base_date.as_deref())?;
+            write!(
+                out,
+                ",\"old_total\":{},\"new_total\":{},\"added\":{},\"abolished\":{},\"changed\":{},\"unchanged\":{},\"by_sido\":[",
+                diff.old_total,
+                diff.new_total,
+                diff.added,
+                diff.abolished,
+                diff.changed,
+                diff.unchanged
+            )?;
+            for (i, s) in diff.by_sido.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(b"{\"sido\":")?;
+                write_json_str(out, &s.sido)?;
+                write!(
+                    out,
+                    ",\"old_total\":{},\"new_total\":{},\"added\":{},\"abolished\":{},\"changed\":{}}}",
+                    s.old_total, s.new_total, s.added, s.abolished, s.changed
+                )?;
+            }
+            out.write_all(b"]}")?;
+        }
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b",\"dict_impact\":")?;
+    match &staged.dict_impact {
+        Some(imp) => {
+            write!(
+                out,
+                "{{\"total_entries\":{},\"active_in_new\":{},\"abolished_in_new\":{},\"missing_in_new\":{},\"newly_broken\":{},\"broken\":[",
+                imp.total_entries,
+                imp.active_in_new,
+                imp.abolished_in_new,
+                imp.missing_in_new,
+                imp.newly_broken
+            )?;
+            for (i, e) in imp.broken.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(b"{\"pattern\":")?;
+                write_json_str(out, &e.pattern)?;
+                out.write_all(b",\"mgmt_no\":")?;
+                write_json_str(out, &e.mgmt_no)?;
+                out.write_all(b",\"road_address\":")?;
+                write_json_str(out, &e.road_address)?;
+                out.write_all(b",\"note\":")?;
+                write_json_str(out, &e.note)?;
+                out.write_all(b",\"old_state\":")?;
+                write_json_str(out, e.old_state)?;
+                out.write_all(b",\"new_state\":")?;
+                write_json_str(out, e.new_state)?;
+                out.write_all(b"}")?;
+            }
+            out.write_all(b"]}")?;
+        }
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b"}")
 }
 
 fn write_dict_entry_json(
@@ -1012,6 +1547,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut skipped_header = false;
     let mut orig_headers: Vec<String> = Vec::new();
     let mut dup_counts: HashMap<String, usize> = HashMap::new();
+    let db = state.current_db();
     let dict_snapshot = state.dict.read().unwrap_or_else(|e| e.into_inner()).clone();
 
     // `src_row`: 원본 표의 행 번호(1부터, 헤더·빈 행 포함). 결과를 원본과 맞춰 볼 때 쓴다.
@@ -1038,7 +1574,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         let row_start = out.len();
         if input.is_empty() {
             // 다른 열에 고객 데이터가 있는 행이므로 결과에서 빼지 않고 `없음`으로 남긴다.
-            let mut result = state.db.search("");
+            let mut result = db.search("");
             result.reason = Some("주소 칸이 비어 있습니다".to_owned());
             not_found += 1;
             empty_inputs += 1;
@@ -1049,7 +1585,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         }
 
         if !dict_snapshot.is_empty() {
-            if let Some(hit) = dict_snapshot.find(&state.db, input) {
+            if let Some(hit) = dict_snapshot.find(&db, input) {
                 let resolved = Some(hit.address);
                 let detail_text = hit.detail_text.clone();
                 let detail_parsed = hit.detail.clone();
@@ -1083,7 +1619,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
             }
         }
 
-        let result = state.db.search(input);
+        let result = db.search(input);
         match result.status {
             Status::Confirmed => {
                 confirmed += 1;
@@ -1916,6 +2452,62 @@ fn parse_json_string_iter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) 
     None
 }
 
+/// 평탄한 JSON 객체에서 지정한 불리언 필드(`true` 또는 `"true"`)를 읽는다.
+fn parse_json_bool_field(s: &str, target_key: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    skip_json_ws(&mut chars);
+    if chars.next() != Some('{') {
+        return false;
+    }
+    loop {
+        skip_json_ws(&mut chars);
+        if matches!(chars.peek(), None | Some('}')) {
+            break;
+        }
+        let Some(key) = parse_json_string_iter(&mut chars) else {
+            break;
+        };
+        skip_json_ws(&mut chars);
+        if chars.next() != Some(':') {
+            break;
+        }
+        skip_json_ws(&mut chars);
+        match chars.peek().copied() {
+            Some('"') => {
+                let Some(val) = parse_json_string_iter(&mut chars) else {
+                    break;
+                };
+                if key == target_key {
+                    return val.eq_ignore_ascii_case("true") || val == "1";
+                }
+            }
+            Some(_) => {
+                let mut lit = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == ',' || c == '}' {
+                        break;
+                    }
+                    lit.push(c);
+                    chars.next();
+                }
+                if key == target_key {
+                    return lit.trim().eq_ignore_ascii_case("true");
+                }
+            }
+            None => break,
+        }
+        skip_json_ws(&mut chars);
+        match chars.peek().copied() {
+            Some(',') => {
+                chars.next();
+            }
+            Some('}') | None => break,
+            Some(_) => break,
+        }
+    }
+    false
+}
+
 fn parse_json_string(s: &str) -> Option<String> {
     let mut chars = s.chars().peekable();
     parse_json_string_iter(&mut chars)
@@ -1927,21 +2519,25 @@ mod tests {
 
     use super::*;
 
-    fn sample_state() -> AppState {
+    fn sample_state() -> Arc<AppState> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
         let db = AddressDb::load_dir(dir).expect("sample loads");
         db.build_index();
         let stats = db.stats();
-        AppState {
-            db,
+        Arc::new(AppState {
+            live: RwLock::new(LiveDb {
+                db: Arc::new(db),
+                stats,
+                load_ms: 1,
+                is_sample: true,
+            }),
             dict: RwLock::new(UserDict::in_memory()),
-            stats,
             source_label: "sample".to_string(),
+            cache_path: None,
             from_cache: false,
-            load_ms: 1,
-            is_sample: true,
             allowed_host: "127.0.0.1".to_string(),
-        }
+            updater: Mutex::new(UpdateManager::default()),
+        })
     }
 
     #[test]
@@ -2137,7 +2733,7 @@ C003,가나다로 15-3
 
     #[test]
     fn live_tcp_http_round_trip() {
-        let state = Arc::new(sample_state());
+        let state = sample_state();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -2162,7 +2758,7 @@ C003,가나다로 15-3
     #[test]
     fn http_limits_host_validation_and_worker_panic_guard() {
         let send_raw = |payload: &[u8]| -> String {
-            let state = Arc::new(sample_state());
+            let state = sample_state();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let handle = thread::spawn(move || {
@@ -2248,7 +2844,7 @@ C003,가나다로 15-3
         assert!(!is_same_origin_request(host, None, Some("same-site")));
 
         // 실제 TCP 요청: 다른 사이트에서 보낸 사전 등록은 403이고 사전이 바뀌지 않는다.
-        let state = Arc::new(sample_state());
+        let state = sample_state();
         let send = |payload: String| -> String {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2563,6 +3159,323 @@ Sec-Fetch-Site: same-origin
         assert!(del_str.contains("\"count\":0"), "{del_str}");
     }
 
+    fn make_gui_month_fixtures(root: &Path) -> (PathBuf, PathBuf) {
+        let prev = root.join("gui_prev");
+        std::fs::create_dir_all(&prev).unwrap();
+        let roads = "910001000001|은하로|Eunha-ro|01|가상특별시|Gasang|가상구|Gasang-gu|별빛동|Byeolbit-dong|1|101|0||||\n";
+        std::fs::write(prev.join("road_code.txt"), roads).unwrap();
+        std::fs::write(
+            prev.join("address.txt"),
+            "9100010100100010000000001|910001000001|01|0|10|0|91001||||0\n\
+             9100010100100020000000001|910001000001|01|0|20|0|91002||||0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prev.join("jibun.txt"),
+            "9100010100100010000000001|1|9100010100|가상특별시|가상구|별빛동||0|10|0|1\n\
+             9100010100100020000000001|1|9100010100|가상특별시|가상구|별빛동||0|20|0|1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prev.join("extra.txt"),
+            "9100010100100010000000001|9100051000|별빛1동|91001||||구빌딩|0\n\
+             9100010100100020000000001|9100051000|별빛1동|91002||||옛상가|0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prev.join("[자료건수]주소DB(2026년 10월 31일 기준).txt"),
+            "2026년 10월 31일 기준 주소DB\n1.도로명코드\n전체분 : 1\n2. 주소\n전체분 : 2\n가상 : 2\n3. 지번\n전체분 : 2\n가상 : 2\n4. 부가정보\n전체분 : 2\n가상 : 2\n",
+        )
+        .unwrap();
+
+        let next = root.join("gui_next");
+        std::fs::create_dir_all(&next).unwrap();
+        std::fs::write(next.join("road_code.txt"), roads).unwrap();
+        std::fs::write(
+            next.join("address.txt"),
+            "9100010100100010000000001|910001000001|01|0|10|0|91001||||0\n\
+             9100010100100030000000001|910001000001|01|0|30|0|91003||||0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            next.join("jibun.txt"),
+            "9100010100100010000000001|1|9100010100|가상특별시|가상구|별빛동||0|10|0|1\n\
+             9100010100100030000000001|1|9100010100|가상특별시|가상구|별빛동||0|30|0|1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            next.join("extra.txt"),
+            "9100010100100010000000001|9100051000|별빛1동|91001||||신빌딩|0\n\
+             9100010100100030000000001|9100051000|별빛1동|91003||||별빛센터|0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            next.join("[자료건수]주소DB(2026년 11월 30일 기준).txt"),
+            "2026년 11월 30일 기준 주소DB\n1.도로명코드\n전체분 : 1\n2. 주소\n전체분 : 2\n가상 : 2\n3. 지번\n전체분 : 2\n가상 : 2\n4. 부가정보\n전체분 : 2\n가상 : 2\n",
+        )
+        .unwrap();
+        (prev, next)
+    }
+
+    #[test]
+    fn db_update_api_preview_apply_rollback_and_security_guards() {
+        let root = std::env::temp_dir().join(format!(
+            "kaddr-ui-update-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (prev_dir, next_dir) = make_gui_month_fixtures(&root);
+        let cache_path = root.join("kaddr.idx");
+
+        // 이전 달 캐시 v4 구축
+        let staged =
+            update::prepare_update(&prev_dir, &cache_path, None, None, false, |_, _| {}).unwrap();
+        let (init_db, _) = staged.commit().unwrap();
+        let stats = init_db.stats();
+
+        let mut dict = UserDict::in_memory();
+        dict.upsert(DictEntry {
+            pattern: "가상구 옛상가".to_owned(),
+            mgmt_no: "9100010100100020000000001".to_owned(),
+            road_address: String::new(),
+            detail: String::new(),
+            note: "없어질 건물".to_owned(),
+        })
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            live: RwLock::new(LiveDb {
+                db: Arc::new(init_db),
+                stats,
+                load_ms: 1,
+                is_sample: true,
+            }),
+            dict: RwLock::new(dict),
+            source_label: "kaddr.idx".to_owned(),
+            cache_path: Some(cache_path.clone()),
+            from_cache: true,
+            allowed_host: "127.0.0.1".to_owned(),
+            updater: Mutex::new(UpdateManager::default()),
+        });
+
+        // 1. 존재하지 않는 폴더 및 파일 경로 거절 (400)
+        let bad_dir = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/db/preview".into(),
+                query: String::new(),
+                body: r#"{"dir":"no_such_dir_xyz_999"}"#.as_bytes().to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(bad_dir.status, 400);
+
+        let mut body_file = Vec::new();
+        let _ = body_file.write_all(b"{\"dir\":");
+        let _ = write_json_str(&mut body_file, &cache_path.to_string_lossy());
+        let _ = body_file.write_all(b"}");
+        let not_a_dir = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/db/preview".into(),
+                query: String::new(),
+                body: body_file,
+            },
+            &state,
+        );
+        assert_eq!(not_a_dir.status, 400);
+
+        // 2. CSRF 차단 확인: 외부 출처의 /api/db/preview·/api/db/apply·/api/db/rollback 모두 403
+        for ep in ["/api/db/preview", "/api/db/apply", "/api/db/rollback"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let s_clone = Arc::clone(&state);
+            let h = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_connection(stream, &s_clone);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST {ep} HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            h.join().unwrap();
+            assert!(
+                raw.starts_with("HTTP/1.1 403 Forbidden"),
+                "{ep} must reject CSRF: {raw}"
+            );
+        }
+
+        // 3. 동시 빌드 잠금 확인: Running 상태에서는 두 번째 요청을 409로 거절
+        {
+            let mut mgr = state.updater.lock().unwrap();
+            mgr.phase = UpdatePhase::Running;
+        }
+        let mut next_body = Vec::new();
+        let _ = next_body.write_all(b"{\"dir\":");
+        let _ = write_json_str(&mut next_body, &next_dir.to_string_lossy());
+        let _ = next_body.write_all(b",\"force\":false}");
+        let busy = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/db/preview".into(),
+                query: String::new(),
+                body: next_body.clone(),
+            },
+            &state,
+        );
+        assert_eq!(busy.status, 409);
+        {
+            let mut mgr = state.updater.lock().unwrap();
+            mgr.phase = UpdatePhase::Idle;
+        }
+
+        // 4. 미리 보기 시작 → 기존 DB 검색은 그대로 유지 → 완료 후 diff·사전 영향 확인
+        let started = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/db/preview".into(),
+                query: String::new(),
+                body: next_body,
+            },
+            &state,
+        );
+        assert_eq!(started.status, 202);
+
+        // 미리 보기 중에도 기존 DB 검색이 정상 동작해야 한다.
+        let live_search = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/search".into(),
+                query: "q=%EC%9D%80%ED%95%98%EB%A1%9C%2020".into(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(live_search.status, 200);
+        assert!(
+            String::from_utf8(live_search.body)
+                .unwrap()
+                .contains("\"status_key\":\"confirmed\"")
+        );
+
+        let mut status_json = String::new();
+        for _ in 0..100 {
+            let st = dispatch(
+                &Request {
+                    method: "GET".into(),
+                    path: "/api/db/status".into(),
+                    query: String::new(),
+                    body: Vec::new(),
+                },
+                &state,
+            );
+            status_json = String::from_utf8(st.body).unwrap();
+            if status_json.contains("\"phase\":\"ready\"") {
+                break;
+            }
+            assert!(
+                !status_json.contains("\"phase\":\"error\""),
+                "unexpected error: {status_json}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(status_json.contains("\"phase\":\"ready\""), "{status_json}");
+        assert!(
+            status_json.contains("\"new_base_date\":\"2026-11-30\""),
+            "{status_json}"
+        );
+        assert!(status_json.contains("\"added\":1"), "{status_json}");
+        assert!(status_json.contains("\"abolished\":1"), "{status_json}");
+        assert!(status_json.contains("\"changed\":1"), "{status_json}");
+        assert!(
+            status_json.contains("\"missing_in_new\":1"),
+            "{status_json}"
+        );
+        assert!(status_json.contains("가상구 옛상가"), "{status_json}");
+
+        // 5. 교체 적용 → /api/info 기준일 갱신, 새 주소 검색 가능, 이전 백업 생성 확인
+        let applied = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/db/apply".into(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(applied.status, 200);
+        let info = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/info".into(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        let info_str = String::from_utf8(info.body).unwrap();
+        assert!(
+            info_str.contains("\"base_date\":\"2026-11-30\""),
+            "{info_str}"
+        );
+        assert!(info_str.contains("\"has_backup\":true"), "{info_str}");
+        assert!(
+            info_str.contains("\"backup_base_date\":\"2026-10-31\""),
+            "{info_str}"
+        );
+
+        let new_search = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/search".into(),
+                query: "q=%EC%9D%80%ED%95%98%EB%A1%9C%2030".into(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert!(
+            String::from_utf8(new_search.body)
+                .unwrap()
+                .contains("\"status_key\":\"confirmed\"")
+        );
+
+        // 6. 한 번의 API 호출로 이전 DB(2026-10-31)로 되돌리기
+        let rolled = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/db/rollback".into(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(rolled.status, 200);
+        let info_after = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/info".into(),
+                query: String::new(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert!(
+            String::from_utf8(info_after.body)
+                .unwrap()
+                .contains("\"base_date\":\"2026-10-31\"")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 일괄 정제 결과의 행 하나에서 검사에 쓰는 값.
     #[derive(Debug)]
     struct BatchRow {
@@ -2629,16 +3542,20 @@ Sec-Fetch-Site: same-origin
             .unwrap_or(20_000);
         let db = AddressDb::load_cache(&db_path).expect("cache loads");
         let stats = db.stats();
-        let state = AppState {
-            db,
+        let state = Arc::new(AppState {
+            live: RwLock::new(LiveDb {
+                db: Arc::new(db),
+                stats,
+                load_ms: 0,
+                is_sample: false,
+            }),
             dict: RwLock::new(UserDict::in_memory()),
-            stats,
             source_label: "e2e".to_string(),
+            cache_path: None,
             from_cache: true,
-            load_ms: 0,
-            is_sample: false,
             allowed_host: "127.0.0.1".to_string(),
-        };
+            updater: Mutex::new(UpdateManager::default()),
+        });
         let text = std::fs::read_to_string(&set_path).expect("set");
         let inputs: Vec<&str> = text
             .lines()
@@ -2665,7 +3582,7 @@ Sec-Fetch-Site: same-origin
             csv.push_str(&format!("C{i},{},메모, \"쉼표\"\r\n", csv_field(input)));
             expected.push((line, Some(input)));
         }
-        let run = |state: &AppState, body: &[u8], query: &str| {
+        let run = |state: &Arc<AppState>, body: &[u8], query: &str| {
             let started = Instant::now();
             let resp = dispatch(
                 &Request {
@@ -2681,6 +3598,7 @@ Sec-Fetch-Site: same-origin
             (body, started.elapsed().as_secs_f64())
         };
         let check = |label: &str, body: &str, dict_hits_expected: &[usize]| {
+            let db = state.current_db();
             let rows = parse_batch_rows(body);
             assert!(body.contains("\"truncated\":false"), "{label}: 잘림");
             assert_eq!(rows.len(), expected.len(), "{label}: 행 수");
@@ -2696,7 +3614,7 @@ Sec-Fetch-Site: same-origin
                         let _ = input;
                     }
                     Some(input) => {
-                        let direct = state.db.search(input);
+                        let direct = db.search(input);
                         let mgmt = direct.best().map(|e| e.mgmt_no()).unwrap_or_default();
                         if row.status != direct.status.label() || row.mgmt_no != mgmt {
                             mismatched += 1;

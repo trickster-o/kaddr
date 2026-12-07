@@ -433,6 +433,76 @@ pub fn link_entry<'a>(db: &'a AddressDb, entry: &DictEntry) -> DbLink<'a> {
     DbLink::Missing
 }
 
+/// 새 DB에서 폐지 또는 미수록이 되는 사용자 사전 항목 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictImpactEntry {
+    pub pattern: String,
+    pub mgmt_no: String,
+    pub road_address: String,
+    pub note: String,
+    /// 이전 DB에서의 연결 상태 (`active`, `abolished`, `missing`, 이전 DB가 없으면 `unknown`)
+    pub old_state: &'static str,
+    /// 새 DB에서의 연결 상태 (`abolished`, `missing`)
+    pub new_state: &'static str,
+}
+
+/// 새 주소DB로 교체할 때 사용자 사전 항목에 미치는 영향 요약.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DictImpact {
+    pub total_entries: usize,
+    pub active_in_new: usize,
+    pub abolished_in_new: usize,
+    pub missing_in_new: usize,
+    /// 이전 DB에서는 유효(`active`)했으나 새 DB에서 폐지·미수록이 되는 항목 수
+    pub newly_broken: usize,
+    /// 새 DB에서 폐지 또는 미수록이 되는 항목 목록
+    pub broken: Vec<DictImpactEntry>,
+}
+
+/// 새 DB로 바꿀 때 사용자 사전 항목 중 폐지·미수록이 되는 항목을 점검한다.
+pub fn inspect_impact(
+    old_db: Option<&AddressDb>,
+    new_db: &AddressDb,
+    dict: &UserDict,
+) -> DictImpact {
+    let mut impact = DictImpact {
+        total_entries: dict.entries().len(),
+        ..DictImpact::default()
+    };
+    for entry in dict.entries() {
+        let new_link = link_entry(new_db, entry);
+        let new_state = match new_link {
+            DbLink::Active(_) => {
+                impact.active_in_new += 1;
+                continue;
+            }
+            DbLink::Abolished => {
+                impact.abolished_in_new += 1;
+                "abolished"
+            }
+            DbLink::Missing => {
+                impact.missing_in_new += 1;
+                "missing"
+            }
+        };
+        let old_state = old_db
+            .map(|old| link_entry(old, entry).key())
+            .unwrap_or("unknown");
+        if old_state == "active" {
+            impact.newly_broken += 1;
+        }
+        impact.broken.push(DictImpactEntry {
+            pattern: entry.pattern.clone(),
+            mgmt_no: entry.mgmt_no.clone(),
+            road_address: entry.road_address.clone(),
+            note: entry.note.clone(),
+            old_state,
+            new_state,
+        });
+    }
+    impact
+}
+
 /// 주소DB와 이어지지 않아 적용되지 않는 사전 항목을 알리는 경고문. 모두 이어지면 `None`.
 ///
 /// 폐지되었거나 DB에 없는 주소를 가리키는 항목은 검색에 쓰이지 않으므로, 사전을 읽을 때

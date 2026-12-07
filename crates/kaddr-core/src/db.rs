@@ -17,6 +17,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::cache::CacheMeta;
 use crate::error::{Error, Result};
 use crate::format::{self, EnglishRoadParts, RoadParts};
 use crate::index::{Index, NONE, TypoIndex};
@@ -154,6 +155,8 @@ pub struct AddressDb {
     pub(crate) typo_index: OnceLock<TypoIndex>,
     /// 관리번호 순으로 정렬한 `addrs` 행 번호. 관리번호로 처음 찾을 때 만든다. 데이터를 더하면 지운다.
     pub(crate) mgmt_order: OnceLock<Vec<u32>>,
+    /// 캐시 버전, 기준일, 빌드 시각, 원본 건수 요약 등 메타데이터.
+    pub(crate) meta: CacheMeta,
 }
 
 /// 도로명주소 한 건. 주소DB 안의 값을 가리키기만 하므로 복사해도 싸다.
@@ -551,6 +554,11 @@ impl AddressDb {
             }
         }
         db.shrink_to_fit();
+        if let Ok(crate::manifest::ManifestLoad::Loaded(manifest)) =
+            crate::manifest::load_manifest_from_dir(dir.as_ref())
+        {
+            db.meta.base_date = manifest.base_date;
+        }
         Ok((db, report))
     }
 
@@ -726,6 +734,21 @@ impl AddressDb {
         }
     }
 
+    /// 캐시 버전, 기준일, 빌드 시각, 체크섬 등 DB 메타데이터.
+    pub fn meta(&self) -> &CacheMeta {
+        &self.meta
+    }
+
+    /// 주소DB 기준일 (`YYYY-MM-DD`). 알 수 없으면 `None`.
+    pub fn base_date(&self) -> Option<&str> {
+        self.meta.base_date.as_deref()
+    }
+
+    /// 주소DB 기준일을 설정한다 (`kaddr build` 등에서 `[자료건수]` 기준일을 반영할 때 사용).
+    pub fn set_base_date(&mut self, base_date: Option<String>) {
+        self.meta.base_date = base_date;
+    }
+
     /// 부가정보 `e`행의, 시군구 건물명과 다른 건축물대장 건물명. 없으면 [`EMPTY`].
     pub(crate) fn other_registry_name(&self, e: u32) -> Sym {
         if self.extras[e as usize].registry != Registry::Other {
@@ -748,18 +771,23 @@ impl AddressDb {
             .filter_map(|i| self.entry_at(i))
     }
 
+    /// 관리번호 순으로 정렬한 `addrs` 행 번호. 처음 부를 때 만들고 재사용한다.
+    pub(crate) fn mgmt_order(&self) -> &[u32] {
+        self.mgmt_order.get_or_init(|| {
+            let mut order: Vec<u32> = (0..to_u32(self.addr_mgmt.len())).collect();
+            // 안정 정렬이라 같은 관리번호끼리는 파일 순서가 유지된다.
+            order.sort_by_key(|&i| self.addr_mgmt[i as usize]);
+            order
+        })
+    }
+
     /// 관리번호로 찾는다. 폐지된 주소도 돌려주므로 현재 주소만 원하면 [`AddressEntry::is_abolished`]를 확인한다.
     /// 같은 관리번호가 여러 행이면 파일에서 먼저 읽은 행이다.
     ///
     /// 처음 부를 때 관리번호 정렬 순서(행당 4바이트)를 만들고, 이후에는 이진 탐색한다.
     pub fn get(&self, mgmt_no: &str) -> Option<AddressEntry<'_>> {
         let key = mgmt_key(mgmt_no)?;
-        let order = self.mgmt_order.get_or_init(|| {
-            let mut order: Vec<u32> = (0..to_u32(self.addr_mgmt.len())).collect();
-            // 안정 정렬이라 같은 관리번호끼리는 파일 순서가 유지된다.
-            order.sort_by_key(|&i| self.addr_mgmt[i as usize]);
-            order
-        });
+        let order = self.mgmt_order();
         let first = order.partition_point(|&i| self.addr_mgmt[i as usize] < key);
         let &i = order.get(first)?;
         (self.addr_mgmt[i as usize] == key).then_some(())?;

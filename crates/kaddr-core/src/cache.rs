@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::db::{AddrRec, AddressDb, ExtraRec, JibunPlace, JibunRec, Registry, RoadRec};
+use crate::checksum::Xxh64;
+use crate::db::{AddrRec, AddressDb, ExtraRec, JibunPlace, JibunRec, Registry, RoadRec, Stats};
 use crate::error::{Error, Result};
 use crate::index::{Index, NONE};
 use crate::model::{BuildingLevel, EmdKind};
@@ -20,73 +22,137 @@ use crate::pool::{EMPTY, StrPool, Sym};
 
 const MAGIC: &[u8; 8] = b"KADDRIDX";
 const FOOTER: &[u8; 8] = b"KADDREND";
-const VERSION: u32 = 3;
+/// 현재 바이너리 캐시 파일 형식 버전.
+pub const CACHE_VERSION: u32 = 4;
+const VERSION: u32 = CACHE_VERSION;
+const CHECKSUM_XXH64: u8 = 1;
+const MAX_BASE_DATE_LEN: usize = 32;
 const BUF_CAP: usize = 4 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 캐시 헤더에 기록하는 원본 테이블 건수 요약.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceCounts {
+    pub road_codes: usize,
+    pub road_addresses: usize,
+    pub jibuns: usize,
+    pub extra_infos: usize,
+}
+
+impl From<Stats> for SourceCounts {
+    fn from(s: Stats) -> Self {
+        Self {
+            road_codes: s.road_codes,
+            road_addresses: s.road_addresses,
+            jibuns: s.jibuns,
+            extra_infos: s.extra_infos,
+        }
+    }
+}
+
+/// 캐시 파일의 헤더 메타데이터.
+///
+/// v1~v3 캐시나 폴더에서 직접 적재한 DB는 기준일·빌드 시각·체크섬이 비어 있을 수 있다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheMeta {
+    /// 캐시 형식 버전 (폴더 직접 적재는 0, v1~v4 캐시는 해당 버전)
+    pub cache_version: u32,
+    /// 기준일 (`YYYY-MM-DD`, 예: `2026-11-30`). 알 수 없으면 `None`.
+    pub base_date: Option<String>,
+    /// 캐시 빌드 시각 (Unix 초, UTC). 알 수 없으면 `None`.
+    pub built_at: Option<u64>,
+    /// 헤더에 기록된 원본 건수 요약. v1~v3이면 `None`.
+    pub source_counts: Option<SourceCounts>,
+    /// 본문 XXH64 체크섬. v1~v3이면 `None`.
+    pub body_checksum: Option<u64>,
+}
+
+impl CacheMeta {
+    /// 사람이 읽기 쉬운 기준일 문자열. 없으면 `"알 수 없음"`.
+    pub fn base_date_label(&self) -> &str {
+        self.base_date.as_deref().unwrap_or("알 수 없음")
+    }
+}
+
 impl AddressDb {
-    /// 적재된 주소DB와 색인을 바이너리 캐시 파일로 저장한다.
+    /// 캐시 파일 전체를 적재하지 않고 헤더 메타데이터와 끝 표식만 빠르게 읽는다.
+    pub fn read_cache_meta(path: impl AsRef<Path>) -> Result<CacheMeta> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let file_len = file
+            .metadata()
+            .map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .len();
+        if file_len < (MAGIC.len() + 4 + FOOTER.len()) as u64 {
+            return Err(Error::InvalidCache {
+                path: path.to_path_buf(),
+                reason: "캐시 파일이 너무 작거나 잘렸습니다".to_owned(),
+            });
+        }
+        let mut r = Reader::new(path, BufReader::with_capacity(64 * 1024, file), file_len);
+        let mut magic = [0u8; 8];
+        r.read_raw(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(r.corrupt("kaddr 캐시 파일 형식이 아닙니다"));
+        }
+        let version = r.read_u32()?;
+        if !(1..=VERSION).contains(&version) {
+            return Err(r.corrupt(format!(
+                "지원하지 않는 캐시 버전입니다 (파일: v{version}, 지원: v1~v{VERSION}). 캐시를 다시 생성해 주세요"
+            )));
+        }
+        let meta = if version >= 4 {
+            r.read_v4_header(version)?.0
+        } else {
+            CacheMeta {
+                cache_version: version,
+                base_date: None,
+                built_at: None,
+                source_counts: None,
+                body_checksum: None,
+            }
+        };
+
+        // 파일 끝 표식(FOOTER)만 빠르게 확인해 명백히 잘린 파일을 걸러 낸다.
+        let mut inner = r.input.into_inner();
+        inner
+            .seek(SeekFrom::End(-(FOOTER.len() as i64)))
+            .map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let mut footer = [0u8; 8];
+        inner.read_exact(&mut footer).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if &footer != FOOTER {
+            return Err(Error::InvalidCache {
+                path: path.to_path_buf(),
+                reason: "캐시 파일 끝 표식이 올바르지 않습니다".to_owned(),
+            });
+        }
+        Ok(meta)
+    }
+
+    /// 적재된 주소DB와 색인을 바이너리 캐시 v4 파일로 저장한다.
     ///
     /// 색인이 아직 만들어지지 않았다면 먼저 색인을 구축한다.
     /// 같은 폴더의 임시 파일에 기록한 뒤 이름을 바꾸므로, 저장 도중 실패해도 기존 파일이 깨지지 않는다.
     pub fn save_cache(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let index = self.index();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp_path = PathBuf::from(tmp_os);
 
-        let write_res = (|| -> Result<()> {
-            let file = File::create(&tmp_path).map_err(|source| Error::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-            let mut w = Writer::new(&tmp_path, BufWriter::with_capacity(BUF_CAP, file));
-
-            w.write_raw(MAGIC)?;
-            w.write_u32(VERSION)?;
-
-            // AddressDb 본체
-            w.write_pool(&self.names)?;
-            w.write_roads(&self.roads)?;
-            let mut road_keys: Vec<(u64, u32)> =
-                self.road_by_key.iter().map(|(&k, &v)| (k, v)).collect();
-            road_keys.sort_unstable_by_key(|&(k, _)| k);
-            w.write_u64_u32_slice(&road_keys)?;
-            w.write_u128_slice(&self.addr_mgmt)?;
-            w.write_addrs(&self.addrs)?;
-            w.write_u128_slice(&self.jibun_mgmt)?;
-            w.write_jibuns(&self.jibuns)?;
-            w.write_jibun_places(&self.jibun_places)?;
-            w.write_u64_slice(&self.jibun_place_codes)?;
-            w.write_u128_slice(&self.extra_mgmt)?;
-            w.write_extras(&self.extras)?;
-            w.write_u32_pair_slice(&self.registry_names)?;
-
-            // Index
-            w.write_u32_slice(&index.road_of)?;
-            w.write_u32_slice(&index.extra_of)?;
-            w.write_u32_slice(&index.jibun_order)?;
-            w.write_u32_pair_slice(&index.jibun_range)?;
-            w.write_u32_slice(&index.by_road)?;
-            w.write_u32_slice(&index.road_start)?;
-            w.write_u32_pair_slice(&index.by_jibun)?;
-            w.write_u32_slice(&index.place_start)?;
-            w.write_u32_pair_slice(&index.by_admin)?;
-            w.write_u32_slice(&index.admin_start)?;
-            w.write_bytes(&index.kinds)?;
-            w.write_pool(&index.sigungu_keys)?;
-            w.write_sigungu_targets(&index.sigungu_targets)?;
-            w.write_pool(&index.building_keys)?;
-            w.write_u32_slice(&index.by_building)?;
-            w.write_u32_slice(&index.building_start)?;
-
-            w.write_raw(FOOTER)?;
-            w.flush()
-        })();
-
-        if let Err(err) = write_res {
+        if let Err(err) = self.write_cache_file(&tmp_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -100,9 +166,117 @@ impl AddressDb {
         Ok(())
     }
 
-    /// [`AddressDb::save_cache`]로 저장한 바이너리 캐시 파일을 불러온다.
+    /// 적재된 주소DB와 색인을 지정 경로에 직접 v4 형식으로 기록하고 기록한 메타데이터를 돌려준다.
+    ///
+    /// 교체 전 검증 흐름에서 임시 파일에 직접 쓴 뒤 다시 로드해 검증할 때 사용한다.
+    pub fn write_cache_file(&self, path: impl AsRef<Path>) -> Result<CacheMeta> {
+        let path = path.as_ref();
+        let index = self.index();
+        let built_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let source_counts = SourceCounts::from(self.stats());
+        let base_date_str = self.meta.base_date.as_deref().unwrap_or("");
+        let base_date_bytes = base_date_str.as_bytes();
+        if base_date_bytes.len() > MAX_BASE_DATE_LEN {
+            return Err(Error::InvalidCache {
+                path: path.to_path_buf(),
+                reason: "기준일 문자열이 너무 깁니다".to_owned(),
+            });
+        }
+
+        let file = File::create(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut w = Writer::new(path, BufWriter::with_capacity(BUF_CAP, file));
+
+        // v4 헤더
+        w.write_raw(MAGIC)?;
+        w.write_u32(VERSION)?;
+        w.write_u32(base_date_bytes.len() as u32)?;
+        w.write_raw(base_date_bytes)?;
+        w.write_u64(built_at)?;
+        w.write_u64(source_counts.road_codes as u64)?;
+        w.write_u64(source_counts.road_addresses as u64)?;
+        w.write_u64(source_counts.jibuns as u64)?;
+        w.write_u64(source_counts.extra_infos as u64)?;
+        w.write_raw(&[CHECKSUM_XXH64])?;
+        let checksum_offset = (MAGIC.len() + 4 + 4 + base_date_bytes.len() + 8 + 32 + 1) as u64;
+        w.write_u64(0)?;
+
+        // 본문 체크섬 계산 시작 (헤더 뒤 ~ FOOTER 직전)
+        w.start_hash();
+
+        // AddressDb 본체
+        w.write_pool(&self.names)?;
+        w.write_roads(&self.roads)?;
+        let mut road_keys: Vec<(u64, u32)> =
+            self.road_by_key.iter().map(|(&k, &v)| (k, v)).collect();
+        road_keys.sort_unstable_by_key(|&(k, _)| k);
+        w.write_u64_u32_slice(&road_keys)?;
+        w.write_u128_slice(&self.addr_mgmt)?;
+        w.write_addrs(&self.addrs)?;
+        w.write_u128_slice(&self.jibun_mgmt)?;
+        w.write_jibuns(&self.jibuns)?;
+        w.write_jibun_places(&self.jibun_places)?;
+        w.write_u64_slice(&self.jibun_place_codes)?;
+        w.write_u128_slice(&self.extra_mgmt)?;
+        w.write_extras(&self.extras)?;
+        w.write_u32_pair_slice(&self.registry_names)?;
+
+        // Index
+        w.write_u32_slice(&index.road_of)?;
+        w.write_u32_slice(&index.extra_of)?;
+        w.write_u32_slice(&index.jibun_order)?;
+        w.write_u32_pair_slice(&index.jibun_range)?;
+        w.write_u32_slice(&index.by_road)?;
+        w.write_u32_slice(&index.road_start)?;
+        w.write_u32_pair_slice(&index.by_jibun)?;
+        w.write_u32_slice(&index.place_start)?;
+        w.write_u32_pair_slice(&index.by_admin)?;
+        w.write_u32_slice(&index.admin_start)?;
+        w.write_bytes(&index.kinds)?;
+        w.write_pool(&index.sigungu_keys)?;
+        w.write_sigungu_targets(&index.sigungu_targets)?;
+        w.write_pool(&index.building_keys)?;
+        w.write_u32_slice(&index.by_building)?;
+        w.write_u32_slice(&index.building_start)?;
+
+        let body_checksum = w.finish_hash();
+        w.write_raw(FOOTER)?;
+        let mut file = w.into_file()?;
+
+        // 헤더의 본문 체크섬 자리를 계산된 XXH64 값으로 채운다.
+        file.seek(SeekFrom::Start(checksum_offset))
+            .map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        file.write_all(&body_checksum.to_le_bytes())
+            .map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        file.flush().map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+        Ok(CacheMeta {
+            cache_version: VERSION,
+            base_date: self.meta.base_date.clone(),
+            built_at: (built_at != 0).then_some(built_at),
+            source_counts: Some(source_counts),
+            body_checksum: Some(body_checksum),
+        })
+    }
+
+    /// [`AddressDb::save_cache`]로 저장한 바이너리 캐시 파일(v1~v4)을 불러온다.
     ///
     /// 색인까지 함께 복원되므로 첫 검색 시 별도 색인 시간이 들지 않는다.
+    /// v4 캐시는 본문 XXH64 체크섬과 헤더 건수 요약을 검증해 손상·잘림을 거절한다.
     pub fn load_cache(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path).map_err(|source| Error::Io {
@@ -129,6 +303,23 @@ impl AddressDb {
                 "지원하지 않는 캐시 버전입니다 (파일: v{version}, 지원: v1~v{VERSION}). 캐시를 다시 생성해 주세요"
             )));
         }
+
+        let (meta, expected_checksum) = if version >= 4 {
+            let (meta, checksum) = r.read_v4_header(version)?;
+            r.start_hash();
+            (meta, Some(checksum))
+        } else {
+            (
+                CacheMeta {
+                    cache_version: version,
+                    base_date: None,
+                    built_at: None,
+                    source_counts: None,
+                    body_checksum: None,
+                },
+                None,
+            )
+        };
 
         // AddressDb 본체
         let names = r.read_pool()?;
@@ -267,10 +458,29 @@ impl AddressDb {
             "건물명",
         )?;
 
+        let actual_checksum = r.finish_hash();
+
         let mut footer = [0u8; 8];
         r.read_raw(&mut footer)?;
         if &footer != FOOTER || r.remaining != 0 {
             return Err(r.corrupt("캐시 파일 끝 표식이 올바르지 않습니다"));
+        }
+        if let Some(expected) = expected_checksum {
+            let actual = actual_checksum.unwrap_or(0);
+            if actual != expected {
+                return Err(r.corrupt(format!(
+                    "캐시 본문 체크섬이 일치하지 않습니다 (기대: {expected:016x}, 실제: {actual:016x}). 파일이 손상되었을 수 있으니 캐시를 다시 생성해 주세요"
+                )));
+            }
+        }
+        if let Some(counts) = meta.source_counts {
+            if counts.road_codes != n_roads
+                || counts.road_addresses != n_addrs
+                || counts.jibuns != n_jibuns
+                || counts.extra_infos != n_extras
+            {
+                return Err(r.corrupt("캐시 헤더의 원본 건수 요약이 본문과 일치하지 않습니다"));
+            }
         }
 
         let built = Index {
@@ -311,6 +521,7 @@ impl AddressDb {
             index,
             typo_index: OnceLock::new(),
             mgmt_order: OnceLock::new(),
+            meta,
         })
     }
 }
@@ -392,21 +603,31 @@ fn decode_bool(b: u8) -> Option<bool> {
     }
 }
 
-struct Writer<'p, W: Write> {
+struct Writer<'p> {
     path: PathBuf,
-    out: W,
+    out: BufWriter<File>,
     scratch: Vec<u8>,
+    hasher: Option<Xxh64>,
     _marker: std::marker::PhantomData<&'p ()>,
 }
 
-impl<'p, W: Write> Writer<'p, W> {
-    fn new(path: &'p Path, out: W) -> Self {
+impl<'p> Writer<'p> {
+    fn new(path: &'p Path, out: BufWriter<File>) -> Self {
         Writer {
             path: path.to_path_buf(),
             out,
             scratch: Vec::with_capacity(BUF_CAP),
+            hasher: None,
             _marker: std::marker::PhantomData,
         }
+    }
+
+    fn start_hash(&mut self) {
+        self.hasher = Some(Xxh64::new(0));
+    }
+
+    fn finish_hash(&mut self) -> u64 {
+        self.hasher.take().map_or(0, |h| h.finish())
     }
 
     fn io(&self, source: std::io::Error) -> Error {
@@ -417,14 +638,26 @@ impl<'p, W: Write> Writer<'p, W> {
     }
 
     fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
-        self.out.write_all(bytes).map_err(|e| self.io(e))
+        self.out.write_all(bytes).map_err(|e| self.io(e))?;
+        if let Some(h) = self.hasher.as_mut() {
+            h.update(bytes);
+        }
+        Ok(())
     }
 
-    fn flush(&mut self) -> Result<()> {
-        self.out.flush().map_err(|e| self.io(e))
+    fn into_file(self) -> Result<File> {
+        let path = self.path;
+        self.out.into_inner().map_err(|err| Error::Io {
+            path,
+            source: err.into_error(),
+        })
     }
 
     fn write_u32(&mut self, v: u32) -> Result<()> {
+        self.write_raw(&v.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, v: u64) -> Result<()> {
         self.write_raw(&v.to_le_bytes())
     }
 
@@ -451,6 +684,9 @@ impl<'p, W: Write> Writer<'p, W> {
                 encode(item, &mut self.scratch);
             }
             self.out.write_all(&self.scratch).map_err(|e| self.io(e))?;
+            if let Some(h) = self.hasher.as_mut() {
+                h.update(&self.scratch);
+            }
         }
         Ok(())
     }
@@ -555,6 +791,7 @@ struct Reader<'p> {
     input: BufReader<File>,
     remaining: u64,
     scratch: Vec<u8>,
+    hasher: Option<Xxh64>,
     _marker: std::marker::PhantomData<&'p ()>,
 }
 
@@ -565,8 +802,17 @@ impl<'p> Reader<'p> {
             input,
             remaining: file_len,
             scratch: Vec::new(),
+            hasher: None,
             _marker: std::marker::PhantomData,
         }
+    }
+
+    fn start_hash(&mut self) {
+        self.hasher = Some(Xxh64::new(0));
+    }
+
+    fn finish_hash(&mut self) -> Option<u64> {
+        self.hasher.take().map(|h| h.finish())
     }
 
     fn corrupt(&self, reason: impl Into<String>) -> Error {
@@ -586,6 +832,9 @@ impl<'p> Reader<'p> {
             source,
         })?;
         self.remaining -= need;
+        if let Some(h) = self.hasher.as_mut() {
+            h.update(buf);
+        }
         Ok(())
     }
 
@@ -593,6 +842,58 @@ impl<'p> Reader<'p> {
         let mut b = [0u8; 4];
         self.read_raw(&mut b)?;
         Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let mut b = [0u8; 8];
+        self.read_raw(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_v4_header(&mut self, version: u32) -> Result<(CacheMeta, u64)> {
+        let date_len = self.read_u32()? as usize;
+        if date_len > MAX_BASE_DATE_LEN {
+            return Err(self.corrupt("캐시 헤더의 기준일 길이가 올바르지 않습니다"));
+        }
+        let mut date_bytes = vec![0u8; date_len];
+        if date_len > 0 {
+            self.read_raw(&mut date_bytes)?;
+        }
+        let base_date = String::from_utf8(date_bytes)
+            .map_err(|_| self.corrupt("캐시 헤더의 기준일이 올바른 UTF-8이 아닙니다"))?;
+        let base_date = (!base_date.is_empty()).then_some(base_date);
+
+        let built_at_raw = self.read_u64()?;
+        let built_at = (built_at_raw != 0).then_some(built_at_raw);
+
+        let to_usize = |v: u64, r: &Reader<'_>| -> Result<usize> {
+            usize::try_from(v).map_err(|_| r.corrupt("헤더 건수가 메모리 범위를 벗어났습니다"))
+        };
+        let road_codes = to_usize(self.read_u64()?, self)?;
+        let road_addresses = to_usize(self.read_u64()?, self)?;
+        let jibuns = to_usize(self.read_u64()?, self)?;
+        let extra_infos = to_usize(self.read_u64()?, self)?;
+
+        let mut kind = [0u8; 1];
+        self.read_raw(&mut kind)?;
+        if kind[0] != CHECKSUM_XXH64 {
+            return Err(self.corrupt(format!("지원하지 않는 체크섬 형식입니다 ({})", kind[0])));
+        }
+        let body_checksum = self.read_u64()?;
+
+        let meta = CacheMeta {
+            cache_version: version,
+            base_date,
+            built_at,
+            source_counts: Some(SourceCounts {
+                road_codes,
+                road_addresses,
+                jibuns,
+                extra_infos,
+            }),
+            body_checksum: Some(body_checksum),
+        };
+        Ok((meta, body_checksum))
     }
 
     fn read_count(&mut self, item_size: usize) -> Result<usize> {
@@ -638,6 +939,9 @@ impl<'p> Reader<'p> {
                     source,
                 })?;
             self.remaining -= byte_len as u64;
+            if let Some(h) = self.hasher.as_mut() {
+                h.update(&self.scratch[..byte_len]);
+            }
             for raw in self.scratch[..byte_len].chunks_exact(item_size) {
                 let item =
                     decode(raw).ok_or_else(|| self.corrupt("레코드 값이 올바르지 않습니다"))?;
@@ -964,5 +1268,81 @@ mod tests {
             AddressDb::load_cache(&trailing_path),
             Err(Error::InvalidCache { .. })
         ));
+
+        // v4 본문 1바이트 손상(길이나 경계를 깨지 않는 문자열·우편번호 영역) → 체크섬 불일치 거절
+        let mut bitflip = good.clone();
+        let needle = "가상파크".as_bytes();
+        let pos = bitflip
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("문자열 풀에 건물명이 들어 있어야 한다");
+        // UTF-8 유효성을 유지하도록 ASCII 우편번호 '09902'를 '09903'으로 1바이트만 변조한다.
+        let z_needle = b"09902";
+        let z_pos = bitflip
+            .windows(z_needle.len())
+            .position(|w| w == z_needle)
+            .unwrap_or(pos);
+        bitflip[z_pos + 4] ^= 0x01;
+        let bitflip_path = tmp.path().join("bitflip.idx");
+        std::fs::write(&bitflip_path, &bitflip).unwrap();
+        let err = AddressDb::load_cache(&bitflip_path).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, Error::InvalidCache { .. }) && msg.contains("체크섬"),
+            "체크섬 불일치로 거절되어야 한다: {msg}"
+        );
+    }
+
+    #[test]
+    fn v4_header_metadata_round_trips_and_fast_meta_reads() {
+        let mut db = sample();
+        db.set_base_date(Some("2026-11-30".to_owned()));
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("v4.idx");
+        let written = db.write_cache_file(&cache).unwrap();
+        assert_eq!(written.cache_version, 4);
+        assert_eq!(written.base_date.as_deref(), Some("2026-11-30"));
+        assert!(written.built_at.is_some());
+        assert!(written.body_checksum.is_some());
+        assert_eq!(written.source_counts, Some(SourceCounts::from(db.stats())));
+
+        let fast = AddressDb::read_cache_meta(&cache).unwrap();
+        assert_eq!(fast, written);
+
+        let loaded = AddressDb::load_cache(&cache).unwrap();
+        assert_eq!(loaded.meta(), &written);
+        assert_eq!(loaded.base_date(), Some("2026-11-30"));
+    }
+
+    #[test]
+    fn v3_cache_loads_with_unknown_base_date() {
+        let mut db = sample();
+        db.set_base_date(Some("2026-11-30".to_owned()));
+        let tmp = tempfile::tempdir().unwrap();
+        let v4_path = tmp.path().join("v4.idx");
+        db.save_cache(&v4_path).unwrap();
+        let v4_bytes = std::fs::read(&v4_path).unwrap();
+
+        // v4 헤더를 빼고 버전을 3으로 바꾸면 v3 바이트와 본문 구조가 완전히 같다.
+        let date_len = u32::from_le_bytes(v4_bytes[12..16].try_into().unwrap()) as usize;
+        let body_start = 12 + 4 + date_len + 8 + 32 + 1 + 8;
+        let mut v3_bytes = Vec::with_capacity(12 + v4_bytes.len() - body_start);
+        v3_bytes.extend_from_slice(MAGIC);
+        v3_bytes.extend_from_slice(&3u32.to_le_bytes());
+        v3_bytes.extend_from_slice(&v4_bytes[body_start..]);
+
+        let v3_path = tmp.path().join("v3.idx");
+        std::fs::write(&v3_path, &v3_bytes).unwrap();
+
+        let fast = AddressDb::read_cache_meta(&v3_path).unwrap();
+        assert_eq!(fast.cache_version, 3);
+        assert_eq!(fast.base_date, None);
+        assert_eq!(fast.base_date_label(), "알 수 없음");
+
+        let loaded = AddressDb::load_cache(&v3_path).unwrap();
+        assert_eq!(loaded.meta().cache_version, 3);
+        assert_eq!(loaded.base_date(), None);
+        assert_eq!(loaded.meta().base_date_label(), "알 수 없음");
+        assert_eq!(loaded.stats(), db.stats());
     }
 }

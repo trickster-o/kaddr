@@ -23,22 +23,31 @@
 //! 이 라이브러리는 주소 데이터를 포함하지 않는다. 데이터는 사용자가 직접 내려받는다.
 
 pub mod alias;
-mod cache;
+pub mod cache;
 pub mod check;
+mod checksum;
 pub mod db;
 pub mod detail;
+pub mod diff;
 pub mod error;
 pub mod format;
 mod index;
+pub mod manifest;
 pub mod model;
 pub mod parse;
 mod pool;
 pub mod search;
 
+pub use cache::{CACHE_VERSION, CacheMeta, SourceCounts};
 pub use check::{CheckReport, check_dir};
 pub use db::{AddressDb, AddressEntry, JibunRef, LoadReport, RoadQuery, Stats};
 pub use detail::Detail;
+pub use diff::{DbDiff, SidoDiff};
 pub use error::{Error, Result};
+pub use manifest::{
+    CountItem, CountManifest, CountVerification, ManifestLoad, compare_base_dates,
+    is_older_base_date, load_manifest_from_dir, parse_manifest_text, verify_counts,
+};
 pub use model::{BuildingLevel, ChangeCode, EmdKind, ExtraInfo, Jibun, RoadAddress, RoadCode};
 pub use parse::FileKind;
 pub use search::{Code, MAX_CANDIDATES, MatchResult, Status, Suggestion, parse_building_number};

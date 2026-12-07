@@ -9,12 +9,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use kaddr_core::parse::decode;
 use kaddr_core::{
-    AddressDb, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
+    AddressDb, DbDiff, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
 };
 
 mod dict;
 mod excel;
 mod ui;
+mod update;
 
 #[derive(Parser)]
 #[command(
@@ -51,12 +52,36 @@ enum Command {
         /// 주소DB 파일(.txt)이 들어 있는 폴더
         db: PathBuf,
     },
-    /// 주소DB 폴더를 적재·색인해 빠른 재실행용 바이너리 캐시 파일을 만듭니다.
+    /// 주소DB 폴더를 적재·색인해 빠른 재실행용 바이너리 캐시(v4) 파일을 만듭니다.
     Build {
         /// 주소DB 파일(.txt)이 들어 있는 폴더
         db: PathBuf,
         /// 생성할 캐시 파일 경로 (예: data/kaddr.idx)
         out: PathBuf,
+        /// `[자료건수]` 파일이 없거나 형식을 읽지 못해도 경고만 내고 계속 진행합니다
+        #[arg(long)]
+        force: bool,
+    },
+    /// 새 월별 주소DB 폴더를 검증하고 영향 미리 보기를 확인한 뒤 안전하게 캐시를 교체합니다.
+    Update {
+        /// 새 주소DB 파일(.txt)이 들어 있는 폴더
+        db: PathBuf,
+        /// 교체할 대상 캐시 파일 경로 (예: data/kaddr.idx)
+        cache: PathBuf,
+        /// 교체하지 않고 자료건수 검증과 변경 영향 미리 보기만 출력합니다
+        #[arg(long)]
+        preview: bool,
+        /// `[자료건수]` 파일이 없거나 형식을 읽지 못해도 경고만 내고 계속 진행합니다
+        #[arg(long)]
+        force: bool,
+        /// 영향을 함께 점검할 로컬 사용자 사전 파일 (생략하면 캐시 옆의 kaddr-dict.tsv 자동 확인)
+        #[arg(long)]
+        dict: Option<PathBuf>,
+    },
+    /// 직전에 보관한 백업 캐시(`<캐시>.prev`)를 검증한 뒤 한 번에 되돌립니다.
+    Rollback {
+        /// 되돌릴 캐시 파일 경로 (예: data/kaddr.idx)
+        cache: PathBuf,
     },
     /// 주소 문자열로 찾습니다. 약칭·옛 이름, 행정동, 붙여 쓰기, 지번, 건물명, 상세주소(동·층·호)를 읽습니다.
     ///
@@ -125,7 +150,15 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Stats { db } => stats(db),
         Command::Check { db } => check(db),
-        Command::Build { db, out } => build_cache(db, out),
+        Command::Build { db, out, force } => build_cache(db, out, force),
+        Command::Update {
+            db,
+            cache,
+            preview,
+            force,
+            dict,
+        } => update_cache(db, cache, preview, force, dict),
+        Command::Rollback { cache } => rollback_cmd(cache),
         Command::Search {
             db,
             address,
@@ -195,6 +228,7 @@ fn run_ui(
             port,
             open_browser,
             source_label,
+            cache_path: from_cache.then_some(db_path),
             from_cache,
             load_ms,
         },
@@ -222,30 +256,249 @@ fn load(path: &Path, quiet: bool) -> Result<(AddressDb, bool)> {
     Ok((db, false))
 }
 
-fn build_cache(dir: PathBuf, out: PathBuf) -> Result<()> {
-    if !dir.is_dir() {
-        bail!("주소DB 폴더 경로를 지정해 주세요: {}", dir.display());
-    }
-    let (db, _) = load(&dir, false)?;
-    let started = Instant::now();
-    db.build_index();
-    eprintln!("색인: {:.2}초", started.elapsed().as_secs_f64());
+fn build_cache(dir: PathBuf, out: PathBuf, force: bool) -> Result<()> {
+    let existing_db = if out.is_file() {
+        match AddressDb::load_cache(&out) {
+            Ok(db) => Some(db),
+            Err(err) => {
+                eprintln!("참고: 기존 캐시를 읽지 못해 기준일·영향 비교를 생략합니다: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    let staged = update::prepare_update(
+        &dir,
+        &out,
+        existing_db.as_ref(),
+        None,
+        force,
+        |step, pct| eprintln!("[{pct:>3}%] {step}"),
+    )?;
+
+    for w in &staged.warnings {
+        eprintln!("{w}");
     }
-    let started = Instant::now();
-    db.save_cache(&out)
-        .with_context(|| format!("캐시 파일을 저장하지 못했습니다: {}", out.display()))?;
-    let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if let Some(ver) = &staged.verification {
+        eprintln!(
+            "자료건수 검증 통과: {}개 항목 모두 일치 (기준일 {})",
+            ver.items.len(),
+            staged.meta.base_date_label()
+        );
+    }
+
+    let meta = staged.meta.clone();
+    let file_size = staged.file_size;
+    let load_secs = staged.load_secs;
+    let index_secs = staged.index_secs;
+    let save_secs = staged.save_secs;
+    let verify_secs = staged.verify_secs;
+
+    let (_db, backup) = staged.commit()?;
     eprintln!(
-        "저장: {:.2}초 ({:.1}MB) → {}",
-        started.elapsed().as_secs_f64(),
-        bytes as f64 / (1024.0 * 1024.0),
+        "완료: 적재 {load_secs:.2}초 · 색인 {index_secs:.2}초 · 저장 {save_secs:.2}초 · 검증 {verify_secs:.2}초"
+    );
+    eprintln!(
+        "캐시 v{} ({:.1}MB, 기준일 {}) → {}",
+        meta.cache_version,
+        file_size as f64 / (1024.0 * 1024.0),
+        meta.base_date_label(),
         out.display()
     );
+    if let Some(bp) = backup {
+        eprintln!("이전 캐시 백업: {}", bp.display());
+    }
     Ok(())
+}
+
+fn update_cache(
+    dir: PathBuf,
+    cache: PathBuf,
+    preview_only: bool,
+    force: bool,
+    dict_path: Option<PathBuf>,
+) -> Result<()> {
+    let current_db = if cache.is_file() {
+        let (db, _) = load(&cache, false)?;
+        Some(db)
+    } else {
+        eprintln!(
+            "참고: 기존 캐시 파일이 없어 새로 생성합니다 ({})",
+            cache.display()
+        );
+        None
+    };
+
+    let resolved_dict = match dict_path {
+        Some(p) => Some(dict::UserDict::load(p)?),
+        None => {
+            let default_p = dict::UserDict::default_path_for(&cache);
+            if default_p.is_file() {
+                Some(dict::UserDict::load(default_p)?)
+            } else {
+                None
+            }
+        }
+    };
+
+    let staged = update::prepare_update(
+        &dir,
+        &cache,
+        current_db.as_ref(),
+        resolved_dict.as_ref(),
+        force,
+        |step, pct| eprintln!("[{pct:>3}%] {step}"),
+    )?;
+
+    print_update_preview(&staged);
+
+    if preview_only {
+        println!();
+        println!("미리 보기 모드(--preview)이므로 캐시 파일을 교체하지 않았습니다.");
+        drop(staged);
+        return Ok(());
+    }
+
+    let meta = staged.meta.clone();
+    let file_size = staged.file_size;
+    let (_new_db, backup) = staged.commit()?;
+    println!();
+    println!(
+        "교체 완료: {} (캐시 v{}, {:.1}MB, 기준일 {})",
+        cache.display(),
+        meta.cache_version,
+        file_size as f64 / (1024.0 * 1024.0),
+        meta.base_date_label()
+    );
+    if let Some(bp) = backup {
+        println!("이전 캐시 백업: {}", bp.display());
+        println!("되돌리기 명령: kaddr rollback {}", cache.display());
+    }
+    Ok(())
+}
+
+fn rollback_cmd(cache: PathBuf) -> Result<()> {
+    let (restored, backup_path) = update::rollback_cache(&cache)?;
+    let s = restored.stats();
+    println!(
+        "되돌리기 완료: {} (기준일 {}, 캐시 v{})",
+        cache.display(),
+        restored.meta().base_date_label(),
+        restored.meta().cache_version
+    );
+    println!(
+        "복원 건수: 도로명코드 {} / 도로명주소 {} / 지번 {} / 부가정보 {}",
+        s.road_codes, s.road_addresses, s.jibuns, s.extra_infos
+    );
+    println!("직전 캐시 보관 위치: {}", backup_path.display());
+    Ok(())
+}
+
+fn print_update_preview(staged: &update::StagedUpdate) {
+    println!("=== 갱신 검증 및 영향 미리 보기 ===");
+    println!(
+        "새 캐시     v{} ({:.1}MB, 기준일 {})",
+        staged.meta.cache_version,
+        staged.file_size as f64 / (1024.0 * 1024.0),
+        staged.meta.base_date_label()
+    );
+    if let Some(ts) = staged.meta.built_at {
+        println!("빌드 시각   {}", update::format_unix_utc(ts));
+    }
+    if let Some(sum) = staged.meta.body_checksum {
+        println!("본문 체크섬 {sum:016x} (XXH64)");
+    }
+    if let Some(ver) = &staged.verification {
+        println!("자료건수    {}개 항목 모두 일치", ver.items.len());
+    } else {
+        println!("자료건수    검증 생략 (--force)");
+    }
+    for w in &staged.warnings {
+        println!("{w}");
+    }
+
+    if let Some(diff) = &staged.diff {
+        print_db_diff(diff);
+    }
+    if let Some(impact) = &staged.dict_impact {
+        print_dict_impact(impact);
+    }
+}
+
+fn print_db_diff(diff: &DbDiff) {
+    println!();
+    println!(
+        "건물 변경 요약 ({} → {})",
+        diff.old_base_date.as_deref().unwrap_or("알 수 없음"),
+        diff.new_base_date.as_deref().unwrap_or("알 수 없음")
+    );
+    println!("  이전 유효 건물  {:>10}", diff.old_total);
+    println!("  새 유효 건물    {:>10}", diff.new_total);
+    println!("  추가            {:>10}", diff.added);
+    println!("  폐지            {:>10}", diff.abolished);
+    println!("  변경            {:>10}", diff.changed);
+    println!("  변동 없음       {:>10}", diff.unchanged);
+
+    if !diff.by_sido.is_empty() {
+        println!();
+        println!("시도별 요약");
+        println!(
+            "  {:<14} {:>10} {:>10} {:>8} {:>8} {:>8}",
+            "시도", "이전", "새 DB", "추가", "폐지", "변경"
+        );
+        for s in &diff.by_sido {
+            println!(
+                "  {:<14} {:>10} {:>10} {:>8} {:>8} {:>8}",
+                s.sido, s.old_total, s.new_total, s.added, s.abolished, s.changed
+            );
+        }
+    }
+}
+
+fn print_dict_impact(impact: &dict::DictImpact) {
+    println!();
+    println!(
+        "사용자 사전 영향 (전체 {}건: 유지 {}, 폐지 {}, DB에 없음 {}, 새로 끊김 {})",
+        impact.total_entries,
+        impact.active_in_new,
+        impact.abolished_in_new,
+        impact.missing_in_new,
+        impact.newly_broken
+    );
+    if impact.broken.is_empty() {
+        println!("  새 DB에서 폐지·미수록이 되는 사전 항목이 없습니다.");
+    } else {
+        for item in &impact.broken {
+            let state_kr = if item.new_state == "abolished" {
+                "폐지"
+            } else {
+                "미수록"
+            };
+            let prev_note = if item.old_state == "active" {
+                " (이전 유효)"
+            } else {
+                ""
+            };
+            let mgmt = if item.mgmt_no.is_empty() {
+                "-"
+            } else {
+                &item.mgmt_no
+            };
+            if item.road_address.is_empty() {
+                println!(
+                    "  - [{}]{} \"{}\" (관리번호 {})",
+                    state_kr, prev_note, item.pattern, mgmt
+                );
+            } else {
+                println!(
+                    "  - [{}]{} \"{}\" (관리번호 {}, 저장주소 {})",
+                    state_kr, prev_note, item.pattern, mgmt, item.road_address
+                );
+            }
+        }
+    }
 }
 
 fn check(dir: PathBuf) -> Result<()> {
@@ -303,8 +556,19 @@ fn check(dir: PathBuf) -> Result<()> {
 }
 
 fn stats(path: PathBuf) -> Result<()> {
-    let (db, _) = load(&path, false)?;
+    let (db, from_cache) = load(&path, false)?;
     let s = db.stats();
+    let meta = db.meta();
+    if from_cache {
+        println!("캐시 버전   v{}", meta.cache_version);
+    }
+    println!("기준일      {}", meta.base_date_label());
+    if let Some(ts) = meta.built_at {
+        println!("빌드 시각   {}", update::format_unix_utc(ts));
+    }
+    if let Some(sum) = meta.body_checksum {
+        println!("본문 체크섬 {sum:016x} (XXH64)");
+    }
     println!("도로명코드  {:>10}", s.road_codes);
     println!("도로명주소  {:>10}", s.road_addresses);
     println!("지번        {:>10}", s.jibuns);
