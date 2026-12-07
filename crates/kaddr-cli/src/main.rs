@@ -1214,9 +1214,7 @@ fn sanitize_tsv(s: &str) -> String {
 
 fn write_tsv_row(out: &mut impl Write, input: &str, result: &MatchResult<'_>) -> io::Result<()> {
     // 모호한 결과에서 1순위 후보를 정답처럼 채우지 않는다.
-    let confirmed = (result.status == Status::Confirmed)
-        .then(|| result.best())
-        .flatten();
+    let confirmed = result.confirmed();
     // 미해석 상세주소 꼬리(`별관 접수처` 등)도 정제 결과에 함께 보존한다.
     let full_detail = result.detail.full_text();
     let road = confirmed
@@ -1277,9 +1275,7 @@ fn write_jsonl_row(
     suggestions: &[Suggestion<'_>],
 ) -> io::Result<()> {
     // 확정일 때만 대표 주소 필드를 채우고, 모호일 때는 candidates 배열로 후보를 모두 넘긴다.
-    let confirmed = (result.status == Status::Confirmed)
-        .then(|| result.best())
-        .flatten();
+    let confirmed = result.confirmed();
     let full_detail = result.detail.full_text();
     let normalized = confirmed.map(|e| e.road_address_with_detail(&full_detail));
     let jibun = confirmed.and_then(|e| e.jibun_address());

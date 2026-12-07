@@ -516,6 +516,29 @@ impl<'a> AddressEntry<'a> {
     }
 }
 
+/// 행을 DB에 넣기 전에 [`AddressDb::push`]가 거절할 값이 있는지 미리 검사한다.
+fn check_row(row: Row<'_>, ctx: &Ctx<'_>) -> Result<()> {
+    let road = |code: &str, seq: &str| {
+        road_key(code, seq)
+            .map(|_| ())
+            .ok_or_else(|| ctx.invalid("도로명코드·읍면동일련번호", &format!("{code}|{seq}")))
+    };
+    let mgmt = |no: &str| {
+        mgmt_key(no)
+            .map(|_| ())
+            .ok_or_else(|| ctx.invalid("관리번호", no))
+    };
+    match row {
+        Row::RoadCode(r) => road(r.road_code, r.emd_seq),
+        Row::RoadAddress(r) => {
+            mgmt(r.mgmt_no)?;
+            road(r.road_code, r.emd_seq)
+        }
+        Row::Jibun(r) => mgmt(r.mgmt_no),
+        Row::ExtraInfo(r) => mgmt(r.mgmt_no),
+    }
+}
+
 /// 도로명과 건물번호로 찾는 조건.
 #[derive(Debug, Clone, Default)]
 pub struct RoadQuery<'q> {
@@ -565,7 +588,10 @@ impl AddressDb {
     /// 파일 하나의 내용을 더한다. 어떤 테이블이었는지 돌려준다.
     ///
     /// 관리번호와 도로명코드는 숫자여야 한다 (저장할 때 숫자로 바꾼다).
+    /// 먼저 파일 전체를 검사하고, 한 행이라도 잘못되었으면 아무 행도 더하지 않고 오류를 돌려준다.
+    /// 그래서 오류를 고친 파일을 다시 더해도 앞부분이 두 번 들어가지 않는다.
     pub fn add_text(&mut self, text: &str, label: &str) -> Result<FileKind> {
+        parse::visit_rows(text, label, check_row)?;
         Ok(self.add_rows(text, label)?.0)
     }
 

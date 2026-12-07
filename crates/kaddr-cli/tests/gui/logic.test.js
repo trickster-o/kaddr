@@ -1,0 +1,176 @@
+// GUI 계산 함수(logic.js) 테스트. 실행: node --test crates/kaddr-cli/tests/gui/logic.test.js
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+
+const L = require(path.join(__dirname, "../../src/ui/assets/logic.js"));
+
+function confirmedRow(extra = {}) {
+  return Object.assign(
+    {
+      status_key: "confirmed",
+      confidence: 0.999,
+      normalized: "가상특별시 가상구 가나다로 12",
+      jibun: "가상특별시 가상구 가상동 1",
+      postal_code: "09901",
+      mgmt_no: "1199010100100010000000001",
+      detail: "3층",
+      building_key: "b1",
+      delivery_key: "d1",
+      delivery_state: "exact",
+      candidates: [],
+    },
+    extra
+  );
+}
+
+test("확정 행의 후보는 행 필드로 만들어진다", () => {
+  const row = confirmedRow();
+  const cands = L.rowCandidates(row);
+  assert.equal(cands.length, 1);
+  assert.equal(cands[0].road_address, row.normalized);
+  assert.equal(cands[0].mgmt_no, row.mgmt_no);
+  assert.equal(cands[0].delivery_state, "exact");
+});
+
+test("모호·없음 행은 후보를 지어내지 않는다", () => {
+  assert.deepEqual(L.rowCandidates({ status_key: "ambiguous", total: 2 }), []);
+  assert.deepEqual(L.rowCandidates({ status_key: "not_found", normalized: "x" }), []);
+  assert.deepEqual(L.rowCandidates(null), []);
+});
+
+test("확정은 임계값 이상일 때만 자동 승인이다", () => {
+  const row = confirmedRow({ confidence: 0.97 });
+  assert.equal(L.effectiveRow(row, undefined, 0.95).category, "auto");
+  const low = L.effectiveRow(row, undefined, 0.99);
+  assert.equal(low.category, "review");
+  assert.equal(low.badgeText, "저신뢰 확정");
+  assert.equal(L.approvalLabel(low), "검토 대기");
+});
+
+test("모호 행은 주소를 채우지 않고 검토 대기로 남는다", () => {
+  const row = {
+    status_key: "ambiguous",
+    total: 2,
+    confidence: 0.5,
+    detail: "101호",
+    candidates: [
+      { road_address: "가상특별시 가상구 중앙로 10", mgmt_no: "a" },
+      { road_address: "누리시 누리구 중앙로 10", mgmt_no: "b" },
+    ],
+  };
+  const eff = L.effectiveRow(row, undefined, 0.95);
+  assert.equal(eff.category, "review");
+  assert.equal(eff.road, "");
+  assert.equal(eff.mgmt_no, "");
+  assert.equal(eff.detail, "101호");
+  assert.equal(eff.badgeText, "모호 (2)");
+});
+
+test("수동 확정은 고른 후보의 값을 쓴다", () => {
+  const row = {
+    status_key: "ambiguous",
+    total: 2,
+    detail: "101호",
+    candidates: [
+      { road_address: "가상특별시 가상구 중앙로 10", mgmt_no: "a", building_key: "ka" },
+      { road_address: "누리시 누리구 중앙로 10", mgmt_no: "b", building_key: "kb" },
+    ],
+  };
+  const eff = L.effectiveRow(row, 1, 0.95);
+  assert.equal(eff.category, "manual");
+  assert.equal(eff.road, "누리시 누리구 중앙로 10");
+  assert.equal(eff.mgmt_no, "b");
+  assert.equal(eff.buildingKey, "kb");
+  assert.equal(eff.detail, "101호");
+  assert.equal(L.approvalLabel(eff), "수동 승인");
+  // 없는 후보 번호는 무시한다.
+  assert.equal(L.effectiveRow(row, 5, 0.95).category, "review");
+});
+
+test("채택한 추천은 추천의 상세주소를 우선한다", () => {
+  const row = { status_key: "not_found", detail: "원래 상세" };
+  const eff = L.effectiveRow(
+    row,
+    { road_address: "가상특별시 가상구 가나다로 12", detail: "2층", postal_code: "09901" },
+    0.95
+  );
+  assert.equal(eff.badgeText, "추천 채택");
+  assert.equal(eff.detail, "2층");
+  assert.equal(eff.postal, "09901");
+});
+
+test("없음·인코딩 오류 행은 미해결이다", () => {
+  const nf = L.effectiveRow({ status_key: "not_found" }, undefined, 0.95);
+  assert.equal(nf.category, "not_found");
+  assert.equal(L.approvalLabel(nf), "미해결");
+  const enc = L.effectiveRow({ status_key: "not_found", encoding_error: true }, undefined, 0.95);
+  assert.equal(enc.badgeText, "인코딩 오류");
+});
+
+test("같은 건물·같은 배송 지점 묶음은 두 행 이상일 때만 만든다", () => {
+  const eff = (buildingKey, deliveryKey, deliveryState) => ({
+    buildingKey,
+    deliveryKey,
+    deliveryState,
+  });
+  const rows = [
+    eff("b1", "d1", "exact"), // 0
+    eff("b1", "d1", "exact"), // 1  같은 배송 지점
+    eff("b1", "d2", "exact"), // 2  같은 건물, 다른 호
+    eff("b2", "d3", "exact"), // 3  혼자
+    eff("b1", "d4", "needs_check"), // 4  상세를 해석하지 못함 → 사람이 확인
+    eff("b3", "d5", "none"), // 5  배송 키 없음
+    eff("", "", "none"), // 6  주소 없음
+  ];
+  const g = L.groupDuplicates(rows);
+  assert.equal(g.buildingGroupsCount, 1);
+  assert.equal(g.buildingRowsCount, 4);
+  assert.deepEqual(g.buildingInfo.get(0), { group: "B001", count: 4 });
+  assert.equal(g.buildingInfo.has(3), false);
+  assert.equal(g.deliveryGroupsCount, 1);
+  assert.equal(g.deliveryRowsCount, 2);
+  assert.deepEqual(g.deliveryInfo.get(1), { group: "D001", count: 2 });
+  assert.equal(g.deliveryInfo.has(2), false);
+  assert.deepEqual([...g.deliveryCheckIndices], [4]);
+});
+
+test("needs_check 행도 꼬리가 같은 행이 있으면 같은 배송 지점이 된다", () => {
+  const rows = [
+    { buildingKey: "b1", deliveryKey: "dx", deliveryState: "needs_check" },
+    { buildingKey: "b1", deliveryKey: "dx", deliveryState: "needs_check" },
+  ];
+  const g = L.groupDuplicates(rows);
+  assert.equal(g.deliveryGroupsCount, 1);
+  assert.equal(g.deliveryCheckIndices.size, 0);
+});
+
+test("수식으로 해석될 첫 글자는 무력화한다", () => {
+  for (const s of ["=SUM(A1)", "+1", "-1", "@x", "\tx", "\rx"]) {
+    assert.equal(L.neutralizeFormula(s), `'${s}`);
+  }
+  assert.equal(L.neutralizeFormula("가나다로 12"), "가나다로 12");
+  assert.equal(L.neutralizeFormula(null), "");
+});
+
+test("CSV 따옴표와 셀 정리", () => {
+  assert.equal(L.csvQuote("가나다로 12"), "가나다로 12");
+  assert.equal(L.csvQuote('a,"b"'), '"a,""b"""');
+  assert.equal(L.csvQuote("a\nb"), '"a\nb"');
+  assert.equal(L.sanitizeCell("a\tb\r\nc"), "a b  c");
+});
+
+test("HTML 이스케이프", () => {
+  assert.equal(L.escapeHtml('<b a="1">&</b>'), "&lt;b a=&quot;1&quot;&gt;&amp;&lt;/b&gt;");
+  assert.equal(L.escapeHtml(undefined), "");
+});
+
+test("신뢰도 표시", () => {
+  assert.equal(L.fmtConf(0.5), "0.5000");
+  assert.equal(L.fmtConf(undefined), "—");
+  assert.equal(L.confClass(0.99), "");
+  assert.equal(L.confClass(0.7), "mid");
+  assert.equal(L.confClass(0.1), "low");
+});

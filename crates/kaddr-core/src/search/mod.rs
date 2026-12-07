@@ -225,16 +225,50 @@ pub struct MatchResult<'a> {
 }
 
 impl MatchResult<'_> {
-    /// 1순위 후보.
+    /// 확정([`Status::Confirmed`])이면 `true`.
+    pub fn is_confirmed(&self) -> bool {
+        self.status == Status::Confirmed
+    }
+
+    /// 확정된 주소. 모호하거나 없으면 `None`이다.
+    ///
+    /// 결과를 저장하거나 자동으로 처리할 때는 이 메서드를 쓴다. 후보가 있어도 하나로 특정하지 못했으면
+    /// 주소를 돌려주지 않는다.
+    pub fn confirmed(&self) -> Option<&AddressEntry<'_>> {
+        if self.is_confirmed() {
+            self.candidates.first()
+        } else {
+            None
+        }
+    }
+
+    /// 확정된 주소의 공식 표기에 읽어 낸 상세주소를 넣은 것.
+    /// 예: `서울특별시 종로구 세종대로 209, 3층 (세종로)`. 모호하거나 없으면 `None`.
+    pub fn confirmed_normalized(&self) -> Option<String> {
+        self.confirmed()
+            .map(|e| e.road_address_with_detail(&self.detail.full_text()))
+    }
+
+    /// 1순위 후보. **모호해도 첫 후보를 돌려주므로** 화면에 후보를 보여 줄 때만 쓴다.
+    /// 확정된 주소만 원하면 [`MatchResult::confirmed`]를 쓴다.
     pub fn best(&self) -> Option<&AddressEntry<'_>> {
         self.candidates.first()
     }
 
-    /// 1순위 후보의 공식 표기에 읽어 낸 동·층·호를 넣은 것.
-    /// 예: `서울특별시 종로구 세종대로 209, 3층 (세종로)`. 후보가 없으면 `None`.
-    pub fn normalized(&self) -> Option<String> {
+    /// 1순위 후보의 공식 표기에 읽어 낸 동·층·호를 넣은 미리 보기.
+    /// **모호해도 첫 후보로 만든다.** 확정된 주소만 원하면 [`MatchResult::confirmed_normalized`]를 쓴다.
+    pub fn preview_normalized(&self) -> Option<String> {
         self.best()
             .map(|e| e.road_address_with_detail(&self.detail.text()))
+    }
+
+    /// [`MatchResult::preview_normalized`]의 예전 이름. 모호해도 첫 후보를 돌려준다.
+    #[deprecated(
+        since = "0.4.0",
+        note = "모호한 결과도 주소를 돌려줍니다. 확정만 원하면 `confirmed_normalized`, 후보 미리 보기는 `preview_normalized`를 쓰세요"
+    )]
+    pub fn normalized(&self) -> Option<String> {
+        self.preview_normalized()
     }
 }
 

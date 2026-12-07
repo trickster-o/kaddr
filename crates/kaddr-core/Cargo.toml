@@ -6,8 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/kaddr-core"
+readme = "README.md"
 keywords.workspace = true
-categories.workspace = true
+categories = ["text-processing", "parser-implementations"]
+include = ["src/**/*", "examples/**/*", "tests/**/*", "README.md"]
 
 [dependencies]
 encoding_rs.workspace = true

@@ -1,2 +1,6 @@
 # 줄바꿈을 LF로 통일한다 (Windows·macOS·Linux 공동 작업용)
 * text=auto eol=lf
+
+# 캐시 파일은 바이너리로 다룬다
+*.idx binary
+*.xlsx binary

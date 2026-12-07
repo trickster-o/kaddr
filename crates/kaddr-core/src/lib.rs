@@ -8,17 +8,28 @@
 //! ```no_run
 //! use kaddr_core::{AddressDb, Status};
 //!
-//! let db = AddressDb::load_dir("data/")?;
-//! let result = db.search("서울특별시 종로구 세종대로 209");
-//! match result.status {
-//!     Status::Confirmed => println!("{}", result.candidates[0].road_address()),
-//!     Status::Ambiguous => println!("후보 {}개: {:?}", result.total, result.reason),
-//!     Status::NotFound => println!("없음: {:?}", result.reason),
+//! // 폴더(`AddressDb::load_dir`)보다 `kaddr build`로 만든 캐시가 훨씬 빨리 열린다.
+//! let db = AddressDb::load_cache("data/kaddr.idx")?;
+//! let result = db.search("서울특별시 종로구 세종대로 209, 3층");
+//!
+//! // 저장하거나 자동으로 처리할 때는 확정된 결과만 쓴다.
+//! if let Some(address) = result.confirmed_normalized() {
+//!     println!("확정: {address} (신뢰도 {:?})", result.confidence);
+//! } else if result.status == Status::Ambiguous {
+//!     // 하나로 특정하지 못했으면 후보를 보여 주고 사람이 고르게 한다.
+//!     for candidate in &result.candidates {
+//!         println!("후보: {}", candidate.road_address());
+//!     }
+//! } else {
+//!     println!("없음: {:?}", result.reason);
 //! }
 //! // 처리 코드: `road`, `multiple_regions`, `missing_number` 등
 //! println!("{}", result.code.code());
 //! # Ok::<(), kaddr_core::Error>(())
 //! ```
+//!
+//! [`MatchResult::best`]와 [`MatchResult::preview_normalized`]는 모호한 결과에서도 첫 후보를 돌려주는
+//! 미리 보기용이다. 확정 여부는 [`MatchResult::confirmed`]로 확인한다.
 //!
 //! 이 라이브러리는 주소 데이터를 포함하지 않는다. 데이터는 사용자가 직접 내려받는다.
 

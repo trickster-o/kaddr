@@ -1219,7 +1219,7 @@ mod tests {
             assert_eq!(a.status, b.status, "{query}");
             assert_eq!(a.code, b.code, "{query}");
             assert_eq!(a.total, b.total, "{query}");
-            assert_eq!(a.normalized(), b.normalized(), "{query}");
+            assert_eq!(a.preview_normalized(), b.preview_normalized(), "{query}");
             assert_eq!(a.explanation, b.explanation, "{query}");
             assert_eq!(a.reason, b.reason, "{query}");
             assert_eq!(a.detail, b.detail, "{query}");
@@ -1251,7 +1251,7 @@ mod tests {
             .unwrap();
         assert_eq!(kind, crate::parse::FileKind::RoadAddress);
         assert_eq!(
-            loaded.search("가나다로 99").normalized().as_deref(),
+            loaded.search("가나다로 99").preview_normalized().as_deref(),
             Some("서울특별시 가상구 가나다로 99 (가상동)")
         );
     }

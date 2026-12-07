@@ -114,7 +114,11 @@ fn detail_address_is_split_and_written_officially() {
             "{input}: {:?}",
             result.detail
         );
-        assert_eq!(result.normalized().as_deref(), Some(official), "{input}");
+        assert_eq!(
+            result.preview_normalized().as_deref(),
+            Some(official),
+            "{input}"
+        );
     }
     let result = db.search("가나다로 15-3 가상파크 101동 1203호 가상동");
     assert_eq!(result.detail.building_name.as_deref(), Some("가상파크"));
@@ -135,14 +139,14 @@ fn detail_address_is_split_and_written_officially() {
     let result = db.search("가나다로 12");
     assert!(result.detail.is_empty());
     assert_eq!(
-        result.normalized(),
+        result.preview_normalized(),
         Some(result.best().unwrap().road_address())
     );
     // 찾지 못하면 나누지 않는다.
     let result = db.search("없는로 1 3층");
     assert_eq!(result.status, Status::NotFound);
     assert!(result.detail.is_empty());
-    assert_eq!(result.normalized(), None);
+    assert_eq!(result.preview_normalized(), None);
 }
 
 #[test]
@@ -171,10 +175,10 @@ fn shop_style_detail_addresses() {
     assert_eq!(result.detail.other, ["102", "103호"]);
     assert!(
         result
-            .normalized()
+            .preview_normalized()
             .is_some_and(|n| n.contains(", 1층") && !n.contains("103호")),
         "{:?}",
-        result.normalized()
+        result.preview_normalized()
     );
 }
 
@@ -2088,7 +2092,7 @@ fn one_jamo_typo_in_a_road_name_is_corrected() {
     }
     assert_eq!(
         db.search("누리시 새터면 들판러 7, 2층")
-            .normalized()
+            .preview_normalized()
             .as_deref(),
         Some("가상도 누리시 새터면 들판로 7, 2층")
     );
@@ -2140,7 +2144,7 @@ fn glued_road_typo_is_corrected() {
     );
     assert_eq!(
         db.search("누리시 새터면 들판러7, 2층")
-            .normalized()
+            .preview_normalized()
             .as_deref(),
         Some("가상도 누리시 새터면 들판로 7, 2층")
     );
@@ -2575,7 +2579,7 @@ fn region_glued_road_typo_is_corrected() {
     // 상세주소와 지하 붙여 쓰기에도 동작한다.
     assert_eq!(
         db.search("가상도누리시새터면들판러7, 2층")
-            .normalized()
+            .preview_normalized()
             .as_deref(),
         Some("가상도 누리시 새터면 들판로 7, 2층")
     );

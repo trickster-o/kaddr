@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="ko" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>kaddr — 오프라인 도로명주소 엔진</title>
+<link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <!-- Luminous Topographic Liquid Glass Backdrop -->
+  <div class="backdrop" aria-hidden="true">
+    <div class="backdrop-orb orb-1"></div>
+    <div class="backdrop-orb orb-2"></div>
+    <div class="backdrop-orb orb-3"></div>
+    <svg class="topo" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+      <!-- Abstract Han River ribbon -->
+      <path d="M-80 610 C 160 540, 320 690, 560 630 C 800 570, 960 440, 1220 480 C 1410 510, 1520 420, 1680 390"
+            fill="none" stroke="var(--map-river)" stroke-width="52" stroke-linecap="round" />
+      <!-- Subtle urban arterial grid -->
+      <g fill="none" stroke="var(--map-stroke)" stroke-width="1.6">
+        <path d="M-40 240 Q 280 280, 620 190 T 1340 260 T 1660 180" />
+        <path d="M-60 410 Q 340 360, 740 430 T 1640 310" />
+        <path d="M-40 780 Q 420 710, 860 760 T 1660 670" />
+        <path d="M220 -40 Q 290 300, 190 620 T 260 1040" />
+        <path d="M540 -40 Q 490 290, 610 560 T 520 1040" />
+        <path d="M920 -40 Q 980 260, 880 540 T 970 1040" />
+        <path d="M1280 -40 Q 1210 310, 1340 620 T 1260 1040" />
+      </g>
+      <g fill="none" stroke="var(--map-road)" stroke-width="2.4" opacity="0.65">
+        <path d="M120 120 L 420 340 L 820 280 L 1180 410 L 1490 240" />
+        <path d="M310 860 L 660 610 L 980 690 L 1390 540" />
+        <circle cx="420" cy="340" r="6" fill="var(--map-road)" />
+        <circle cx="820" cy="280" r="5" fill="var(--map-road)" />
+        <circle cx="1180" cy="410" r="6" fill="var(--map-road)" />
+      </g>
+    </svg>
+  </div>
+
+  <div class="viewport">
+    <div class="app-shell">
+      <!-- Floating Glass Sidebar -->
+      <aside class="sidebar">
+        <div>
+          <div class="window-dots" aria-hidden="true">
+            <span class="dot red"></span>
+            <span class="dot yellow"></span>
+            <span class="dot green"></span>
+          </div>
+          <div class="brand">
+            <div class="brand-row">
+              <div class="brand-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" stroke="#1d7afc" />
+                  <path d="M12 22V12M21 7L12 12L3 7" stroke="#64748b" opacity="0.8" />
+                </svg>
+              </div>
+              <span class="brand-title">kaddr</span>
+              <span class="version-pill" id="appVersion">v0.3</span>
+            </div>
+            <div class="db-status">
+              <span class="status-led"></span>
+              <span id="dbStatusText">오프라인 DB 연결 중…</span>
+            </div>
+            <div class="db-date-badge" id="dbBaseDateBadge">기준일 확인 중…</div>
+          </div>
+        </div>
+
+        <nav class="nav" aria-label="주요 메뉴">
+          <button class="nav-btn active" data-tab="single">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <circle cx="11" cy="11" r="7" /><path d="M20 20L16.2 16.2" />
+            </svg>
+            <span>단건 조회</span>
+          </button>
+          <button class="nav-btn" data-tab="batch">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="4" y="4" width="16" height="16" rx="3" /><path d="M8 9H16M8 13H16M8 17H12" />
+            </svg>
+            <span>일괄 정제</span>
+          </button>
+          <button class="nav-btn" data-tab="review">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 11L12 14L20 6" /><path d="M20 12V18A2 2 0 0 1 18 20H6A2 2 0 0 1 4 18V6A2 2 0 0 1 6 4H15" />
+            </svg>
+            <span>모호 검토</span>
+            <span class="nav-badge" id="reviewNavBadge" style="display:none;">0</span>
+          </button>
+          <button class="nav-btn" data-tab="dict">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+              <path d="M6.5 2H20V22H6.5A2.5 2.5 0 0 1 4 19.5V4.5A2.5 2.5 0 0 1 6.5 2Z" />
+            </svg>
+            <span>내 사전</span>
+            <span class="nav-badge dict" id="dictNavBadge" style="display:none;">0</span>
+          </button>
+          <button class="nav-btn" data-tab="cache">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="6" rx="8" ry="3" />
+              <path d="M4 6V12C4 13.7 7.6 15 12 15C16.4 15 20 13.7 20 12V6" />
+              <path d="M4 12V18C4 19.7 7.6 21 12 21C16.4 21 20 19.7 20 18V12" />
+            </svg>
+            <span>DB · 갱신</span>
+            <span class="nav-badge" id="dbUpdateNavBadge" style="display:none;">진행</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button class="theme-toggle" id="themeToggle" type="button">
+            <span id="themeLabel">라이트 글래스</span>
+            <span id="themeIcon" aria-hidden="true">☀</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Main Content -->
+      <main class="main">
+        <!-- TAB 1: SINGLE LOOKUP -->
+        <section class="view active" id="view-single">
+          <div class="search-wrap" id="searchWrap">
+            <form class="search-shell" id="searchForm" autocomplete="off">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <circle cx="11" cy="11" r="7" /><path d="M20 20L16.2 16.2" />
+              </svg>
+              <input
+                id="searchInput"
+                class="search-input"
+                type="text"
+                placeholder="도로명·지번·건물명·오타·상세주소를 입력하세요 (예: 서울 종로구 세종대러209, 3층)"
+                spellcheck="false"
+                aria-autocomplete="list"
+                aria-controls="acDropdown"
+              />
+              <button type="submit" class="btn subtle-glass">검색</button>
+            </form>
+            <div class="ac-dropdown" id="acDropdown" role="listbox" aria-label="실시간 주소 자동완성"></div>
+          </div>
+
+          <div class="sample-chips" id="sampleChips">
+            <span class="sample-label">빠른 예시</span>
+          </div>
+
+          <div class="glass-card sheen" id="heroResultCard">
+            <div class="empty-state">주소를 입력하면 오프라인 엔진이 즉시 정규화하고 영문 주소·정부 코드·신뢰도 점수를 계산합니다.</div>
+          </div>
+
+          <div class="glass-card" id="lowerPreviewCard">
+            <div class="card-header">
+              <span class="card-title" id="previewTitle">일괄 정제 미리보기</span>
+              <span class="stat-pill" id="previewStat1">자동 승인 ≥0.99 · —</span>
+              <span class="stat-pill" id="previewStat2">모호 · —</span>
+              <span class="stat-pill" id="previewStat3">없음 · —</span>
+              <div class="header-actions">
+                <button class="btn sm" id="previewDemoBtn" type="button">예시 배치 실행</button>
+                <button class="btn sm primary" id="previewExportBtn" type="button" disabled>엑셀(.xlsx) 받기</button>
+              </div>
+            </div>
+            <div class="table-wrap" id="previewTableWrap">
+              <div class="empty-state">
+                <strong>일괄 정제</strong> 탭에서 엑셀(.xlsx)·CSV·TSV·TXT 파일을 올리거나 <strong>예시 배치 실행</strong>을 눌러 보세요.
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: BATCH CLEANSING -->
+        <section class="view" id="view-batch">
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">일괄 정제 (엑셀 .xlsx · CSV · TSV · UTF-8/CP949)</span>
+              <div class="header-actions">
+                <a class="btn sm" href="/api/sample/xlsx" download="kaddr-sample.xlsx" style="text-decoration:none;">예제 엑셀 받기</a>
+                <button class="btn sm" id="loadDemoBatchBtn" type="button">예제 표 바로 넣기</button>
+                <button class="btn sm primary" id="runBatchBtn" type="button">일괄 정제 실행</button>
+              </div>
+            </div>
+
+            <div class="batch-grid">
+              <div>
+                <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="파일 선택 또는 드래그 앤 드롭">
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" style="color:var(--accent);">
+                    <path d="M12 16V4M12 4L7 9M12 4L17 9" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M4 16V18A2 2 0 0 0 6 20H18A2 2 0 0 0 20 18V16" stroke-linecap="round" />
+                  </svg>
+                  <div class="dropzone-title" id="dropzoneTitle">엑셀(.xlsx) · CSV · TSV · TXT 파일을 끌어다 놓거나 클릭</div>
+                  <div class="dropzone-sub" id="dropzoneSub">원본 열(이름·주문번호 등)은 그대로 두고 정제 결과 열만 골라 붙일 수 있습니다</div>
+                  <input type="file" id="fileInput" accept=".xlsx,.csv,.tsv,.txt" hidden />
+                </div>
+              </div>
+              <div>
+                <textarea
+                  id="batchTextarea"
+                  class="paste-area"
+                  placeholder="또는 주소를 한 줄에 하나씩 붙여 넣으세요&#10;서울 종로구 세종대러209, 3층&#10;서울특별시 종로구 세종로 77-6 3층&#10;세종특별자치시 한누리대로 2130"
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="batch-controls">
+              <div class="control-group" id="sheetControl" style="display:none;">
+                <span>시트</span>
+                <select id="batchSheet" class="glass-select"></select>
+              </div>
+              <div class="control-group" id="modeControl">
+                <span>형식</span>
+                <select id="batchMode" class="glass-select">
+                  <option value="lines">한 줄에 주소 하나 (TXT)</option>
+                  <option value="tsv">탭 구분 (TSV)</option>
+                  <option value="csv">쉼표 구분 (CSV)</option>
+                  <option value="xlsx">엑셀 (.xlsx)</option>
+                </select>
+              </div>
+              <div class="control-group" id="encodingControl">
+                <span>인코딩</span>
+                <select id="batchEncoding" class="glass-select">
+                  <option value="auto">자동 (UTF-8 / CP949)</option>
+                  <option value="utf8">UTF-8 강제</option>
+                  <option value="cp949">CP949 (EUC-KR) 강제</option>
+                </select>
+              </div>
+              <div class="control-group" id="colControl" style="display:none;">
+                <span>주소 열</span>
+                <select id="batchCol" class="glass-select"></select>
+              </div>
+              <label class="control-group" id="headerControl" style="display:none; cursor:pointer;">
+                <input type="checkbox" id="batchHeader" checked />
+                <span>첫 행 헤더 제외</span>
+              </label>
+              <label class="control-group" id="allowLossyControl" style="display:none; cursor:pointer;" title="체크하면 깨진 바이트가 있는 행만 인코딩 오류로 따로 표시하고 나머지 행을 정제합니다">
+                <input type="checkbox" id="batchAllowLossy" />
+                <span>손상 행 별도 표시 후 진행</span>
+              </label>
+              <div class="control-group">
+                <span>자동 승인 임계값</span>
+                <div style="display:flex; gap:5px;" id="thresholdPills">
+                  <button type="button" class="chip" data-th="0.90">≥0.90</button>
+                  <button type="button" class="chip" data-th="0.95">≥0.95</button>
+                  <button type="button" class="chip active" data-th="0.99">≥0.99</button>
+                  <button type="button" class="chip" data-th="0.999">≥0.999</button>
+                </div>
+              </div>
+              <span class="stat-pill" id="batchEncodingBadge" style="display:none;"></span>
+            </div>
+            <div class="update-banner err" id="batchErrorBanner" role="alert" style="display:none;"></div>
+            <div class="update-banner warn" id="batchEncodingWarn" role="status" style="display:none;"></div>
+          </div>
+
+          <div class="glass-card" id="batchResultsCard" style="display:none;">
+            <div class="card-header">
+              <span class="card-title">정제 결과</span>
+              <span class="stat-pill" id="bStatTotal">전체 0건</span>
+              <span class="stat-pill" id="bStatAuto">자동 승인 0%</span>
+              <span class="stat-pill" id="bStatReview">검토 필요 0건</span>
+              <span class="stat-pill" id="bStatTruncated" style="display:none; background:var(--err-soft); border-color:var(--err-bg); font-weight:600;"></span>
+              <span class="stat-pill" id="bStatEncErr" style="display:none; background:var(--err-soft); border-color:var(--err-border); color:var(--err-text); font-weight:600;"></span>
+              <span class="stat-pill" id="bStatEmpty" style="display:none;"></span>
+              <span class="stat-pill" id="bStatDict" style="display:none;">내 사전 0건</span>
+              <span class="stat-pill" id="bStatBldg" style="display:none;">같은 건물 0건</span>
+              <span class="stat-pill" id="bStatDup" style="display:none;">같은 배송지 0건</span>
+              <span class="stat-pill" id="bStatDeliveryCheck" style="display:none; background:var(--warn-soft); border-color:var(--warn-border); color:var(--warn-text); font-weight:600;"></span>
+              <span class="stat-pill" id="bStatSpeed">0ms</span>
+              <div class="header-actions">
+                <button class="btn sm" id="goReviewBtn" type="button">모호 검토</button>
+                <button class="btn sm" id="exportCsvBtn" type="button">CSV</button>
+                <button class="btn sm" id="exportTsvBtn" type="button">TSV</button>
+                <button class="btn sm" id="exportJsonlBtn" type="button">JSONL</button>
+                <button class="btn sm primary" id="exportXlsxBtn" type="button">엑셀 (.xlsx)</button>
+              </div>
+            </div>
+
+            <div class="export-panel">
+              <div class="export-panel-top">
+                <span>내보낼 열 선택 (체크한 항목만 엑셀·CSV·TSV에 포함)</span>
+                <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+                  <input type="checkbox" id="keepOrigCols" checked />
+                  <span>원본 표 열 모두 유지</span>
+                </label>
+              </div>
+              <div class="col-chip-list" id="exportColChips"></div>
+            </div>
+
+            <div class="batch-controls" style="margin-top:0; margin-bottom:14px;">
+              <div style="display:flex; flex-wrap:wrap; gap:6px;" id="batchFilterPills">
+                <button type="button" class="chip active" data-filter="all">전체</button>
+                <button type="button" class="chip" data-filter="auto">자동 승인</button>
+                <button type="button" class="chip" data-filter="review">검토 필요</button>
+                <button type="button" class="chip" data-filter="manual">수동 확정</button>
+                <button type="button" class="chip" data-filter="bldg">같은 건물</button>
+                <button type="button" class="chip" data-filter="dup">같은 배송지</button>
+                <button type="button" class="chip" data-filter="delivery_check">배송지 확인 필요</button>
+                <button type="button" class="chip" data-filter="not_found">없음</button>
+              </div>
+              <input
+                type="text"
+                id="batchFilterQuery"
+                class="glass-select"
+                style="margin-left:auto; min-width:210px; padding:7px 12px;"
+                placeholder="결과·건물/배송지 그룹 검색…"
+              />
+            </div>
+
+            <div class="table-wrap">
+              <table class="glass-table">
+                <thead>
+                  <tr>
+                    <th style="width:56px;" title="원본 파일의 행 번호">행</th>
+                    <th>입력 주소</th>
+                    <th>정규화 도로명주소</th>
+                    <th style="width:205px;">상태 · 건물/배송지</th>
+                    <th style="width:118px;">코드</th>
+                    <th style="width:82px; text-align:right;">신뢰도</th>
+                  </tr>
+                </thead>
+                <tbody id="batchTableBody"></tbody>
+              </table>
+            </div>
+            <div id="batchPagination" style="margin-top:12px; display:flex; align-items:center; justify-content:space-between; font-size:12.5px; color:var(--text-muted);"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: AMBIGUOUS REVIEW QUEUE -->
+        <section class="view" id="view-review">
+          <div class="glass-card" style="padding:18px 22px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <span class="card-title">모호 · 저신뢰 검토 대기열</span>
+              <span class="stat-pill" id="reviewProgressPill">대기 0건</span>
+              <span class="stat-pill">단축키: ↑/↓ 이동 · 1~5 후보 선택</span>
+              <label class="remember-toggle" title="체크해 두면 후보를 고를 때 내 사전(kaddr-dict.tsv)에도 함께 저장해 다음부터 자동으로 찾아 줍니다">
+                <input type="checkbox" id="reviewRememberCheck" />
+                <span>다음에도 기억하기</span>
+              </label>
+              <div class="header-actions">
+                <button class="btn sm primary" id="reviewExportBtn" type="button" disabled>검토 반영 엑셀(.xlsx) 받기</button>
+              </div>
+            </div>
+            <div id="auditPathNote" class="mono-num" style="font-size:12px; color:var(--text-muted); margin-top:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+            <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">검토 결과는 이 화면에만 있습니다. 새로고침하거나 창을 닫기 전에 결과를 내려받아 주세요.</div>
+          </div>
+
+          <div class="review-split" id="reviewWorkspace">
+            <div class="glass-card" style="padding:14px;">
+              <div class="review-list" id="reviewList">
+                <div class="empty-state">일괄 정제를 실행하면 모호하거나 임계값 미만인 행이 여기에 모입니다.</div>
+              </div>
+            </div>
+            <div class="glass-card sheen" id="reviewDetailCard">
+              <div class="empty-state">왼쪽 목록에서 검토할 주소를 선택해 후보 중 하나를 수동 확정할 수 있습니다.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: LOCAL USER DICTIONARY -->
+        <section class="view" id="view-dict">
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">내 사전 — 내가 고친 주소 기억하기</span>
+              <span class="stat-pill" id="dictCountPill">저장 0건</span>
+              <span class="stat-pill mono-num" id="dictPathPill" style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">kaddr-dict.tsv</span>
+              <div class="header-actions">
+                <a class="btn sm" href="/api/dict/export" download="kaddr-dict.tsv" style="text-decoration:none;">사전 파일(.tsv) 받기</a>
+              </div>
+            </div>
+            <p style="font-size:13.5px; color:var(--text-secondary); line-height:1.6;">
+              자주 쓰는 거래처·약칭이나 검토 화면에서 내가 고친 주소를 이 PC의 파일에 저장해 두면, 다음부터 단건 조회와 일괄 정제에서 바로 자동으로 찾아 줍니다.
+              뒤에 <code>3F</code>·<code>101동 1203호</code> 같은 상세주소가 붙어도 이어서 정리합니다.
+            </p>
+            <p style="font-size:12.5px; color:var(--text-muted); line-height:1.6; margin-top:-4px;">
+              사전은 위에 보이는 경로의 파일 하나에만 저장되며 인터넷으로 보내지 않습니다.
+              전부 지우려면 kaddr를 끈 뒤 그 파일을 지우면 됩니다. 항목 하나는 아래 목록에서 삭제할 수 있습니다.
+            </p>
+            <form class="dict-form-grid" id="dictAddForm">
+              <div class="dict-field">
+                <label for="dictPatternInput">입력 패턴 (약칭·자주 틀리는 주소)</label>
+                <input id="dictPatternInput" class="glass-input" type="text" placeholder="예: 우리회사 본사" required />
+              </div>
+              <div class="dict-field">
+                <label for="dictRoadInput">연결할 표준 도로명주소</label>
+                <input id="dictRoadInput" class="glass-input" type="text" placeholder="예: 서울특별시 종로구 세종대로 209" required />
+              </div>
+              <div class="dict-field">
+                <label for="dictNoteInput">메모 (선택)</label>
+                <input id="dictNoteInput" class="glass-input" type="text" placeholder="예: 사내 약칭" />
+              </div>
+              <button type="submit" class="btn primary">기억하기</button>
+            </form>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">저장된 주소 목록</span>
+              <input
+                type="text"
+                id="dictFilterInput"
+                class="glass-select"
+                style="margin-left:auto; min-width:220px; padding:7px 12px;"
+                placeholder="패턴·표준주소·메모 검색…"
+              />
+            </div>
+            <div class="table-wrap" id="dictTableWrap">
+              <div class="empty-state">아직 기억해 둔 주소가 없습니다. 위 입력 칸에서 추가하거나, 단건 조회·모호 검토 화면에서 <strong>기억하기</strong>를 눌러 보세요.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: INDEX CACHE & LOCAL API -->
+        <section class="view" id="view-cache">
+          <div class="kpi-grid">
+            <div class="kpi-tile">
+              <div class="kpi-label">도로명주소</div>
+              <div class="kpi-value" id="kpiAddresses">—</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">지번 레코드</div>
+              <div class="kpi-value" id="kpiJibuns">—</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">도로명코드</div>
+              <div class="kpi-value" id="kpiRoadCodes">—</div>
+            </div>
+            <div class="kpi-tile">
+              <div class="kpi-label">적재 시간</div>
+              <div class="kpi-value" id="kpiLoadTime">—</div>
+            </div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">로컬 DB 상태</span>
+              <span class="stat-pill" id="cacheSourcePill">—</span>
+              <span class="stat-pill" id="cacheBaseDatePill">기준일 —</span>
+              <span class="stat-pill" id="cacheVersionPill">버전 —</span>
+              <div class="header-actions">
+                <button class="btn sm danger" id="dbRollbackBtn" type="button" style="display:none;">이전 DB로 되돌리기</button>
+              </div>
+            </div>
+            <p style="font-size:14px; color:var(--text-secondary); line-height:1.65;">
+              모든 주소 조회와 일괄 정제는 이 PC 내부의 <code>kaddr-core</code> 엔진에서만 실행되며, 외부 네트워크로 어떤 주소 데이터도 전송하지 않습니다.
+              <span id="cacheMetaExtra"></span>
+            </p>
+            <div class="update-banner ok" id="dbLastMessageBox" style="display:none;"></div>
+          </div>
+
+          <div class="glass-card" id="dbUpdateCard">
+            <div class="card-header">
+              <span class="card-title">월별 주소DB 갱신</span>
+              <span class="stat-pill" id="dbBackupPill">백업 없음</span>
+            </div>
+            <p style="font-size:13.5px; color:var(--text-secondary); line-height:1.6;" id="dbUpdateHint">
+              행정안전부 주소DB 전체분 압축을 푼 이 PC의 로컬 폴더 경로를 입력하세요. 약 1.4GB 파일을 브라우저로 올리지 않고 로컬 서버가 디스크에서 직접 읽습니다.
+              검증·빌드 중에도 기존 DB로 단건 조회와 일괄 정제를 계속 사용할 수 있으며, 실패하면 기존 DB가 그대로 유지됩니다.
+            </p>
+            <form id="dbUpdateForm">
+              <div class="update-form-row">
+                <input
+                  id="dbUpdateDirInput"
+                  class="glass-input"
+                  type="text"
+                  placeholder="예: C:\주소DB\202612_주소DB_전체분"
+                  spellcheck="false"
+                />
+                <button type="submit" class="btn primary" id="dbPreviewBtn">검증 및 미리 보기</button>
+              </div>
+              <label style="display:inline-flex; align-items:center; gap:7px; margin-top:10px; font-size:12.5px; color:var(--text-secondary); cursor:pointer;">
+                <input type="checkbox" id="dbUpdateForceCheck" />
+                <span>[자료건수] 파일이 없거나 형식을 읽지 못해도 경고만 표시하고 진행 (건수 불일치는 항상 중단)</span>
+              </label>
+            </form>
+
+            <div class="update-progress-wrap" id="dbProgressBox" style="display:none;">
+              <div class="update-progress-head">
+                <span id="dbProgressStep">준비 중…</span>
+                <span class="mono-num" id="dbProgressPct">0%</span>
+              </div>
+              <div class="update-progress-track">
+                <div class="update-progress-bar" id="dbProgressBar" style="width:0%;"></div>
+              </div>
+              <div style="margin-top:8px; font-size:12px; color:var(--text-secondary); display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <span>진행 중에도 다른 탭에서 기존 DB로 주소 검색을 계속할 수 있습니다.</span>
+                <button type="button" class="btn sm" id="dbBuildCancelBtn" style="display:none;">검증·빌드 취소</button>
+              </div>
+            </div>
+
+            <div class="update-banner err" id="dbErrorBox" style="display:none;"></div>
+            <div id="dbPreviewBox" style="display:none; margin-top:14px;"></div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <span class="card-title">로컬 HTTP JSON API</span>
+              <span class="stat-pill" id="apiOriginPill">http://127.0.0.1:7878</span>
+              <div class="header-actions">
+                <button class="btn sm" id="copyCurlBtn" type="button">curl 예시 복사</button>
+              </div>
+            </div>
+            <p style="font-size:13.5px; color:var(--text-secondary); line-height:1.6;">
+              이 화면과 동일한 로컬 서버를 Python, 스크립트, 사내 도구에서 바로 호출할 수 있습니다.
+            </p>
+            <div class="code-block" id="apiCurlBlock"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="/assets/logic.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

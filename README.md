@@ -6,7 +6,7 @@
 
 *An offline Korean road-name address lookup and normalization engine written in Rust.*
 
-행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 v0.3입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`kaddr ui`)를 함께 제공합니다.
+행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 v0.4입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`kaddr ui`)를 함께 제공합니다.
 
 ## 배경
 
@@ -93,6 +93,28 @@ $ kaddr ui data/kaddr.idx
 내 사전(`kaddr-dict.tsv`)과 작업 기록(`kaddr-audit.jsonl`)은 사용자 데이터 폴더(Windows `%LOCALAPPDATA%\kaddr`, macOS `~/Library/Application Support/kaddr`, Linux `~/.local/share/kaddr`)에 저장되며, 예전처럼 주소DB 옆에 사전이 있으면 처음 실행할 때 새 위치로 복사합니다. 작업 기록에는 일괄 정제·수동 확정·사전 변경·내보내기를 작업 ID·행 번호·건물관리번호로만 남기고 입력 주소 원문은 남기지 않습니다(`--audit-log`로 위치 변경, `--no-audit-log`로 끄기). 일괄 정제는 한 번에 100,000행, 업로드 파일 32MB까지 처리합니다.
 
 `--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, 깨진 바이트(디코딩 오류)가 있으면 손상 행 수와 첫 위치를 알리고 중단합니다(`--encoding utf8|cp949`로 인코딩을 지정하거나 `--allow-lossy`로 손상 행만 오류 표시 후 계속 진행할 수 있습니다). `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`kaddr search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
+
+## 라이브러리로 쓰기
+
+핵심 엔진은 `kaddr-core` crate로 따로 쓸 수 있습니다.
+
+```rust
+use kaddr_core::{AddressDb, Status};
+
+let db = AddressDb::load_cache("data/kaddr.idx")?;
+let result = db.search("서울특별시 종로구 세종대로 209, 3층");
+match result.confirmed_normalized() {
+    Some(address) => println!("확정: {address}"),
+    None if result.status == Status::Ambiguous => {
+        for c in &result.candidates {
+            println!("후보: {}", c.road_address());
+        }
+    }
+    None => println!("없음: {:?}", result.reason),
+}
+```
+
+확정 주소는 `confirmed`·`confirmed_normalized`로만 꺼냅니다. `best`·`preview_normalized`는 `모호` 결과에서도 첫 후보를 돌려주는 미리 보기용입니다. 자세한 내용은 [crates/kaddr-core/README.md](crates/kaddr-core/README.md)를 참고하세요.
 
 ## 현재 지원 기능
 
@@ -183,6 +205,13 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 cargo deny check
+node --test crates/kaddr-cli/tests/gui/logic.test.js
+```
+
+배포 압축 파일 확인(릴리스 워크플로가 자동 실행):
+
+```console
+python scripts/release_smoke.py <kaddr-버전-대상.zip 또는 .tar.gz> crates/kaddr-core/tests/fixtures/sample
 ```
 
 정확도 벤치마크(`data/`에 주소DB 필요):
