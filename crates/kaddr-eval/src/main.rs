@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use kaddr_core::AddressDb;
 use kaddr_eval::adversarial::{AdvKind, generate_adversarial};
 use kaddr_eval::calibrate::{collect_samples, cross_validate, fit_table, render_table_rs};
+use kaddr_eval::consumer::{ConsKind, generate_consumer};
 use kaddr_eval::realset::{Quota, build_cases, read_license_rows};
 use kaddr_eval::report::{read_cases_with_lines, write_cases};
 use kaddr_eval::variants::Kind;
@@ -52,6 +53,21 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// 저장할 파일 (예: data/eval/adversarial_dev.tsv). 저장소에 올리지 마세요.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// 주소DB에서 손님 주소 모양 테스트셋을 만듭니다 (단지 이름 + 동·호, 배송 메모,
+    /// 호·동 순서, `서울시` 표기 등 주문서에 흔한 모양).
+    GenConsumer {
+        /// 주소DB 폴더 또는 캐시 파일
+        db: PathBuf,
+        /// 뽑을 주소 수. 일반 건물과 이름 있는 공동주택을 각각 이만큼 뽑습니다.
+        #[arg(long, default_value_t = 1000)]
+        count: usize,
+        /// 난수 시드. 같은 시드면 같은 테스트셋이 나옵니다.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// 저장할 파일 (예: data/eval/consumer_dev.tsv). 저장소에 올리지 마세요.
         #[arg(long, short)]
         out: PathBuf,
     },
@@ -174,6 +190,12 @@ fn main() -> Result<()> {
             seed,
             out,
         } => gen_adv_cmd(db, count, seed, out),
+        Command::GenConsumer {
+            db,
+            count,
+            seed,
+            out,
+        } => gen_consumer_cmd(db, count, seed, out),
         Command::BuildReal {
             db,
             csv,
@@ -286,6 +308,35 @@ fn gen_adv_cmd(dir: PathBuf, count: usize, seed: u64, out: PathBuf) -> Result<()
                 "확정하면 안 됨"
             };
             println!("  {:<20} {n:>7}  ({answer})", kind.label());
+        }
+    }
+    println!("실제 주소DB에서 만든 파일이므로 저장소에 올리지 마세요.");
+    Ok(())
+}
+
+fn gen_consumer_cmd(dir: PathBuf, count: usize, seed: u64, out: PathBuf) -> Result<()> {
+    let (db, _) = load(&dir)?;
+    db.build_index();
+    let cases = generate_consumer(&db, count, seed);
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("폴더를 만들지 못했습니다: {}", parent.display()))?;
+    }
+    let file = File::create(&out)
+        .with_context(|| format!("파일을 만들지 못했습니다: {}", out.display()))?;
+    let mut writer = BufWriter::new(file);
+    write_cases(&mut writer, &cases)?;
+    writer.flush()?;
+
+    println!(
+        "손님 주소 모양 {}건을 만들었습니다: {}",
+        cases.len(),
+        out.display()
+    );
+    for kind in ConsKind::ALL {
+        let n = cases.iter().filter(|c| c.kind == kind.code()).count();
+        if n > 0 {
+            println!("  {:<28} {n:>7}", kind.label());
         }
     }
     println!("실제 주소DB에서 만든 파일이므로 저장소에 올리지 마세요.");

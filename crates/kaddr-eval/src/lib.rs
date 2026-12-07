@@ -8,6 +8,7 @@
 pub mod adversarial;
 pub mod calibrate;
 pub mod classify;
+pub mod consumer;
 pub mod realset;
 pub mod report;
 pub mod rng;

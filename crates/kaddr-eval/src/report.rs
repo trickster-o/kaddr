@@ -93,6 +93,7 @@ fn kind_label(code: &str) -> &str {
     Kind::from_code(code)
         .map(Kind::label)
         .or_else(|| crate::adversarial::AdvKind::from_code(code).map(|k| k.label()))
+        .or_else(|| crate::consumer::ConsKind::from_code(code).map(|k| k.label()))
         .unwrap_or(code)
 }
 

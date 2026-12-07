@@ -72,22 +72,88 @@ impl AddressDb {
             return None;
         }
         let mut explanation = base_explanation.to_vec();
+        let mut force_unsure = false;
         let name = &tokens[at..at + len];
         explanation.push(format!(
             "도로명·지번이 없어 건물명으로 찾음: {}",
             name.join(" ")
         ));
-        let mut found: Vec<AddressEntry<'_>> = self
-            .index()
-            .buildings_named(&name.concat())
+        let in_region = |e: &AddressEntry<'_>| {
+            region.matches(e.sido(), e.sigungu())
+                && region.emd_matches(e.emd_name(), e.sigungu())
+                && (roads.is_empty() || roads.contains(&e.road_name()))
+        };
+        let index = self.index();
+        let written = name.concat();
+        let mut found: Vec<AddressEntry<'_>> = index
+            .buildings_named(&written)
             .iter()
             .filter_map(|&i| self.entry_at(i))
-            .filter(|e| {
-                region.matches(e.sido(), e.sigungu())
-                    && region.emd_matches(e.emd_name(), e.sigungu())
-                    && (roads.is_empty() || roads.contains(&e.road_name()))
-            })
+            .filter(|e| in_region(e))
             .collect();
+        // 단지 이름 끝의 `아파트`는 붙여 쓰기도 빼기도 하므로 다른 쪽 이름의 건물도 후보로 둔다.
+        // 같은 지역에 두 이름이 다 있으면(`은하`, `은하아파트`) 하나로 정하지 않는다.
+        if let Some((other, stripped)) = apartment_toggled(&written) {
+            let exact = !found.is_empty();
+            for e in index
+                .buildings_named(&other)
+                .iter()
+                .filter_map(|&i| self.entry_at(i))
+            {
+                // `아파트`를 적었는데 주소DB 이름에 없으면 공동주택인 건물만 그 단지로 본다.
+                if in_region(&e)
+                    && (!stripped || e.is_apartment())
+                    && !found.iter().any(|f| f.cmp_mgmt_no(&e).is_eq())
+                {
+                    found.push(e);
+                }
+            }
+            if !exact && !found.is_empty() {
+                explanation.push(if stripped {
+                    format!("건물명 끝의 `아파트`를 빼고 찾음: {other}")
+                } else {
+                    format!("건물명 끝에 `아파트`를 붙여 찾음: {other}")
+                });
+                // 적은 이름으로 시작하는 다른 건물(`은하타운`, `은하2차아파트`)이 같은 지역에 있으면
+                // 어느 쪽인지 알 수 없으므로 함께 후보로 둔다.
+                let base = if stripped {
+                    other.as_str()
+                } else {
+                    written.as_str()
+                };
+                let areas = self.area_syms_of(&region);
+                let typo = self.typo_index();
+                let mut keys: Vec<&str> = Vec::new();
+                for &area in &areas {
+                    for bsym in typo.buildings_in_area(self, area) {
+                        let key = index.building_keys.get(bsym);
+                        if key.starts_with(base)
+                            && key != written
+                            && key != other
+                            && !keys.contains(&key)
+                        {
+                            keys.push(key);
+                        }
+                    }
+                }
+                for key in keys {
+                    for e in index
+                        .buildings_named(key)
+                        .iter()
+                        .filter_map(|&i| self.entry_at(i))
+                    {
+                        if in_region(&e) && !found.iter().any(|f| f.cmp_mgmt_no(&e).is_eq()) {
+                            found.push(e);
+                        }
+                    }
+                }
+                // 지역을 시군구로 좁히지 못해 비슷한 이름을 다 볼 수 없으면 확정하지 않는다.
+                if areas.is_empty() {
+                    explanation.push("지역이 넓어 비슷한 이름을 다 확인하지 못함".to_owned());
+                    force_unsure = true;
+                }
+            }
+        }
         if !roads.is_empty() {
             explanation.push(format!("도로명: {}", roads.join(", ")));
         }
@@ -133,6 +199,9 @@ impl AddressDb {
             |n| format!("같은 건물명이 {n}곳에 있습니다"),
         );
         draft.signals = signals;
+        if force_unsure {
+            draft.force_ambiguous = true;
+        }
         Some(draft.finish_with_key())
     }
 
@@ -159,7 +228,10 @@ impl AddressDb {
                 }
                 key.clear();
                 tokens[at..at + len].iter().for_each(|t| key.push_str(t));
-                if !index.buildings_named(&key).is_empty() {
+                let named = !index.buildings_named(&key).is_empty()
+                    || apartment_toggled(&key)
+                        .is_some_and(|(other, _)| !index.buildings_named(&other).is_empty());
+                if named {
                     parts.push((at, len, address[at]));
                     if !address[at] {
                         return parts;
@@ -376,6 +448,18 @@ impl AddressDb {
         }
         draft.signals = signals;
         Some(draft.finish_with_key())
+    }
+}
+
+/// 단지 이름 끝의 `아파트`를 붙이거나 뗀 이름 키와, 뗀 쪽인지.
+/// 뗀 뒤 두 글자가 안 남거나 붙일 이름이 두 글자가 안 되면 `None`.
+fn apartment_toggled(key: &str) -> Option<(String, bool)> {
+    const SUFFIX: &str = "아파트";
+    match key.strip_suffix(SUFFIX) {
+        Some(head) if head.chars().count() >= 2 => Some((head.to_owned(), true)),
+        Some(_) => None,
+        None if key.chars().count() >= 2 => Some((format!("{key}{SUFFIX}"), false)),
+        None => None,
     }
 }
 
