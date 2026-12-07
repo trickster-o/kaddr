@@ -259,11 +259,28 @@ impl AddressDb {
             other_lots = !others.is_empty();
             found.extend(others);
         }
+        // 지번 뒤에 적은 건물명이 같은 읍면동의 다른 건물 이름이면 어느 건물인지 정할 수 없다.
+        let mut other_name = false;
+        if let [first] = found[..] {
+            let others = self.other_buildings_named(&first, &[&tokens[jibun.next..], references]);
+            if !others.is_empty() {
+                explanation.push(format!(
+                    "적은 건물명은 이 지번이 아닌 다른 건물의 이름임 ({}곳)",
+                    others.len()
+                ));
+                found.extend(others);
+                other_name = true;
+            }
+        }
         region.explain_old_sigungu(&found, explanation);
         let signals = SearchSignals {
             region_depth: region.depth(),
             narrowed_by_name,
-            dual_reading: ho_reading == Some(true) || both || parts.len() > 1 || other_lots,
+            dual_reading: ho_reading == Some(true)
+                || both
+                || parts.len() > 1
+                || other_lots
+                || other_name,
             alias_or_admin: region.used_alias(&found) || used_admin,
             ..SearchSignals::default()
         };
@@ -288,7 +305,9 @@ impl AddressDb {
                 }
             },
             |n| {
-                if other_lots {
+                if other_name {
+                    format!("적은 건물명이 이 지번의 건물이 아닌 다른 건물을 가리킵니다 ({n}곳)")
+                } else if other_lots {
                     format!("이어 적은 지번들이 서로 다른 건물을 가리킵니다 ({n}곳)")
                 } else if parts.len() > 1 {
                     format!("적은 지번들에 건물이 {n}개 있습니다")

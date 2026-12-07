@@ -427,6 +427,126 @@ fn building_partial_match(
     false
 }
 
+/// 건물 종류나 단지 안 시설을 가리키는 흔한 이름. 이런 이름은 다른 건물을 가리키는 근거로 쓰지 않는다.
+const GENERIC_NAMES: [&str; 24] = [
+    "상가",
+    "상가동",
+    "근린상가",
+    "중심상가",
+    "관리동",
+    "관리사무소",
+    "경비실",
+    "본관",
+    "별관",
+    "신관",
+    "주차장",
+    "근린생활시설",
+    "판매시설",
+    "노인정",
+    "경로당",
+    "어린이집",
+    "주택",
+    "창고",
+    "공장",
+    "사무실",
+    "부속동",
+    "아파트",
+    "빌라",
+    "빌딩",
+];
+
+/// 지번 뒤에 이름이 맞춰 보지 않을 만큼 흔한 건물 수. 이보다 많은 건물이 쓰는 이름은 흔한 이름으로 본다.
+const MAX_NAME_HITS: usize = 2000;
+
+impl AddressDb {
+    /// 지번 뒤에 적은 건물명이 `chosen`이 아니라 같은 시군구·읍면동의 다른 건물 이름이면 그 건물들.
+    /// `chosen`의 이름이 적혀 있거나 맞는 다른 건물이 없으면 비어 있다.
+    ///
+    /// 재개발로 필지가 바뀐 단지는 옛 지번과 새 단지 이름을 함께 적은 입력이 많다(`OO동 234 새빛아파트`).
+    /// 옛 지번이 다른 건물의 관련지번으로 남아 있으면 지번만 보고 그 건물로 확정하면 틀린다.
+    pub(super) fn other_buildings_named<'a>(
+        &'a self,
+        chosen: &AddressEntry<'a>,
+        groups: &[&[&str]],
+    ) -> Vec<AddressEntry<'a>> {
+        if chosen.building_names().any(|n| mentions_name(groups, n)) {
+            return Vec::new();
+        }
+        // 고른 건물이 공동주택이면 같은 단지의 다른 필지 동일 수 있다. 상가를 가리키는 말이 있으면
+        // 단지 이름 뒤에 상가를 적은 것(`OO아파트 상가동`)이라 고른 건물이 그 상가일 수 있다.
+        let commercial = groups
+            .iter()
+            .flat_map(|w| w.iter())
+            .any(|t| mentions_shop(t));
+        if chosen.is_apartment() || commercial {
+            return Vec::new();
+        }
+        for words in groups {
+            for at in 0..words.len() {
+                for len in (1..=(words.len() - at).min(MAX_NAME_TOKENS)).rev() {
+                    let part = &words[at..at + len];
+                    // 지역 이름 하나만으로는 건물명으로 보지 않는다. `새빛힐스 누리`처럼 이름 일부인 경우는 둔다.
+                    if part.iter().any(|t| is_unit(t) || is_number(t))
+                        || (len == 1 && self.is_region_name(part[0]))
+                    {
+                        continue;
+                    }
+                    let mut key: String = part.concat();
+                    if let Some(stripped) = strip_glued_floor_ho(part[len - 1]) {
+                        key = part[..len - 1].concat() + stripped;
+                    }
+                    if key.chars().count() < 3 || GENERIC_NAMES.contains(&key.as_str()) {
+                        continue;
+                    }
+                    let hits = self.index().buildings_named(&key);
+                    if hits.is_empty() || hits.len() > MAX_NAME_HITS {
+                        continue;
+                    }
+                    let mut others: Vec<AddressEntry<'a>> = Vec::new();
+                    let mut elsewhere = false;
+                    for e in hits.iter().filter_map(|&i| self.entry_at(i)) {
+                        let nearby = e.sido() == chosen.sido()
+                            && e.sigungu() == chosen.sigungu()
+                            && e.emd_name() == chosen.emd_name();
+                        if !nearby {
+                            elsewhere = true;
+                        } else if !e.cmp_mgmt_no(chosen).is_eq()
+                            && !others.iter().any(|o| o.cmp_mgmt_no(&e).is_eq())
+                        {
+                            others.push(e);
+                        }
+                    }
+                    if others.is_empty() {
+                        continue;
+                    }
+                    // 처음 맞은 이름만 본다. 다음 경우에는 다른 건물로 보지 않는다.
+                    // - 다른 지역에도 있는 이름(`주공아파트`, `현대빌딩`): 같은 동 안에서도 다른 단지일 수 있다.
+                    // - 공동주택 단지가 아닌 이름(시장·전시장·업무단지): 여러 필지에 걸친 한 시설의 다른 건물이다.
+                    // - 그 단지가 고른 건물과 지번을 함께 쓴다: 고른 건물이 단지 안의 상가일 수 있다.
+                    let apartment = |e: &AddressEntry<'_>| {
+                        e.is_apartment() || e.building_names().any(|n| n.contains("아파트"))
+                    };
+                    let shares_lot = |e: &AddressEntry<'_>| {
+                        e.jibuns().any(|a| {
+                            chosen.jibuns().any(|b| {
+                                a.place() == b.place()
+                                    && a.is_mountain == b.is_mountain
+                                    && a.main_no == b.main_no
+                                    && a.sub_no == b.sub_no
+                            })
+                        })
+                    };
+                    if elsewhere || !others.iter().all(apartment) || others.iter().any(shares_lot) {
+                        return Vec::new();
+                    }
+                    return others;
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
 /// `groups`의 어느 묶음에 이름(`name`)이 그대로 적혀 있는지. 띄어 쓴 이름은 이어지는 토큰으로 맞춘다.
 pub(super) fn mentions_name(groups: &[&[&str]], name: &str) -> bool {
     groups.iter().any(|words| {
@@ -451,6 +571,18 @@ pub(super) struct NameGuard<'f, T> {
 /// 상가·근린생활시설 건물을 가리키는 낱말. 공동주택 단지에서 음식점·상점이 든 건물은 대개 이런 이름이거나
 /// 이름이 없어서, 단지 이름만 보고 공동주택 동으로 좁히면 틀린다.
 const COMMERCIAL_WORDS: [&str; 4] = ["상가", "상업", "근린", "판매시설"];
+
+/// 입력에 적힌 상가 건물 이름에 흔한 낱말(`OO아파트 스타프라자`). 주소DB의 건물명에서는 상가가 아닌
+/// 건물에도 쓰여서, 입력 토큰을 볼 때만 [`COMMERCIAL_WORDS`]와 함께 쓴다.
+const PLAZA_WORDS: [&str; 2] = ["프라자", "플라자"];
+
+/// 입력 토큰이 상가 건물을 가리키는 말을 담고 있는지.
+fn mentions_shop(token: &str) -> bool {
+    COMMERCIAL_WORDS
+        .iter()
+        .chain(PLAZA_WORDS.iter())
+        .any(|w| token.contains(w))
+}
 
 /// 건물명 뒤에 공백 없이 붙은 층·호 표기(`이레빌딩1층`, `새빛타워지하1층`, `별빛빌딩101호`)를 떼어 낸다.
 /// `동`이나 `상가`는 건물명의 일부일 수 있으므로 떼지 않고 층·호만 뗀다.
@@ -547,9 +679,7 @@ pub(super) fn narrow_by_building_name<'a, T>(
                             .filter(move |&(j, _)| i != g || j < at || j >= at + len)
                             .map(|(_, t)| *t)
                     });
-                    let commercial = others
-                        .into_iter()
-                        .any(|t| COMMERCIAL_WORDS.iter().any(|w| t.contains(w)));
+                    let commercial = others.into_iter().any(mentions_shop);
                     let (kept_items, dropped): (Vec<&T>, Vec<&T>) =
                         found.iter().partition(|item| named(item));
                     if let Some(why) =

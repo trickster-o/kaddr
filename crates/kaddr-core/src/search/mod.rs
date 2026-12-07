@@ -50,8 +50,8 @@ use confidence::{CandBin, ConfidenceKey, Correction, MatchSource, OutcomeCode, S
 use road::RoadPart;
 
 use tokenize::{
-    glued_parts, glued_typo_parts, is_hanja_text, is_number, legal_ri_of, parse_jibun_list,
-    spaced_road_len, split_jibun_tail, strip_beonji, tokenize,
+    glued_parts, glued_typo_parts, is_hanja_text, is_number, join_spaced_hyphen, legal_ri_of,
+    parse_jibun_list, spaced_road_len, split_jibun_tail, strip_beonji, tokenize,
 };
 
 /// 결과에 담는 후보의 최대 수. 전체 후보 수는 [`MatchResult::total`]에 있다.
@@ -273,6 +273,24 @@ impl MatchResult<'_> {
 }
 
 impl AddressDb {
+    /// 행정동 이름의 `제` 표기 차이(`누리1동` ↔ `누리제1동`)를 주소DB의 행정동 이름으로 맞춘다.
+    /// 주소DB에 그 행정동이 없으면 `None`.
+    fn admin_dong_spelling(&self, token: &str) -> Option<&str> {
+        let body = token.strip_suffix('동')?;
+        let head = body.trim_end_matches(|c: char| c.is_ascii_digit());
+        if head.len() == body.len() || head.is_empty() {
+            return None;
+        }
+        let number = &body[head.len()..];
+        let other = match head.strip_suffix('제') {
+            Some(name) if !name.is_empty() => format!("{name}{number}동"),
+            Some(_) => return None,
+            None => format!("{head}제{number}동"),
+        };
+        let sym = self.names.lookup(&other)?;
+        (self.index().kinds_of(sym) & ADMIN != 0).then(|| self.names.get(sym))
+    }
+
     /// 주소 문자열을 검색한다. 도로명주소 → 지번주소 → 건물명 순으로 조회한다.
     pub fn search(&self, input: &str) -> MatchResult<'_> {
         self.search_with_signals(input).0
@@ -294,6 +312,13 @@ impl AddressDb {
         let mut explanation = Vec::new();
         let (cleaned, postal_code) = noise::clean_input_with_postal(input, &mut explanation);
         let source = cleaned.as_deref().unwrap_or(input);
+        let joined = join_spaced_hyphen(source);
+        if let Some((_, notes)) = &joined {
+            for note in notes {
+                explanation.push(format!("띄어 쓴 번호 이어 읽음: {note}"));
+            }
+        }
+        let source = joined.as_ref().map_or(source, |(s, _)| s.as_str());
         let (text, references) = strip_parentheses(source);
         for reference in references.iter().filter(|r| !r.is_empty()) {
             explanation.push(format!("괄호 안 무시: ({reference})"));
@@ -509,6 +534,31 @@ impl AddressDb {
             }
             self.check_second_address(&mut by_hanja, tokens);
             return by_hanja.finish_with_key();
+        }
+        // 행정동을 `제` 없이(`누리1동`) 적었으면 주소DB 표기(`누리제1동`)로 맞춰 지번을 다시 찾는다.
+        // 찾은 경우에만 쓴다. 건물명 조회가 지번 뒤의 상호(`농협`)로 다른 동의 건물을 확정하지 않게 한다.
+        if let Some((at, admin)) = tokens
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| self.admin_dong_spelling(t).map(|a| (i, a)))
+        {
+            let mut fixed = tokens.to_vec();
+            fixed[at] = admin;
+            let mut admin_explanation = explanation.clone();
+            admin_explanation.push(format!("행정동 표기 맞춤: {} → {admin}", tokens[at]));
+            if let Some(mut draft) =
+                self.search_jibun(&fixed, references, postal_code, &mut admin_explanation)
+            {
+                if draft.status() != Status::NotFound {
+                    draft.signals.split_or_joined |= base_signals.split_or_joined;
+                    draft.signals.alias_or_admin = true;
+                    if draft.signals.correction == Correction::None {
+                        draft.signals.correction = base_signals.correction;
+                    }
+                    self.check_second_address(&mut draft, &fixed);
+                    return draft.finish_with_key();
+                }
+            }
         }
         if let Some(by_name) = self.search_name(tokens, postal_code, &explanation, base_signals) {
             if by_name.0.status != Status::NotFound {

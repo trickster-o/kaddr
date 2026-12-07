@@ -72,6 +72,68 @@ pub(super) fn parse_level(token: &str) -> Option<BuildingLevel> {
     }
 }
 
+/// 숫자 사이에 띄어 쓴 하이픈(`77 - 6`, `77 -6`, `77- 6`)을 붙여 읽는다(`77-6`).
+/// 바뀌면 바뀐 부분 설명과 함께 새 문자열을 돌려준다.
+pub(super) fn join_spaced_hyphen(input: &str) -> Option<(String, Vec<String>)> {
+    if !input.contains('-') {
+        return None;
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut notes = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' {
+            // 하이픈 앞뒤 공백 범위
+            let mut l = i;
+            while l > 0 && chars[l - 1] == ' ' {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < chars.len() && chars[r] == ' ' {
+                r += 1;
+            }
+            let spaced = l < i || r > i + 1;
+            let digit_before = l > 0 && chars[l - 1].is_ascii_digit();
+            let digit_after = r < chars.len() && chars[r].is_ascii_digit();
+            // 앞 번호가 이미 하이픈으로 이어진 번호(`77-6 -8`)의 일부면 붙이지 않는다.
+            let left_start = chars[..l]
+                .iter()
+                .rposition(|c| !c.is_ascii_digit())
+                .map_or(0, |p| p + 1);
+            let standalone_left = left_start == 0 || chars[left_start - 1] == ' ';
+            if spaced && digit_before && digit_after && standalone_left {
+                // 이미 넣은 하이픈 앞 공백을 지운다.
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                let left: String = chars[..l]
+                    .iter()
+                    .rev()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let right: String = chars[r..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let written: String = chars[l - left.chars().count()..r + right.chars().count()]
+                    .iter()
+                    .collect();
+                notes.push(format!("{written} → {left}-{right}"));
+                out.push('-');
+                i = r;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (!notes.is_empty()).then_some((out, notes))
+}
+
 /// 괄호와 그 안의 내용을 떼어 낸다. 떼어 낸 내용을 함께 돌려준다.
 ///
 /// 괄호 자리는 공백으로 둔다. 다만 한글 사이에 한자만 든 괄호(`평사(坪)리`)는 이름 중간에 한자를
