@@ -50,4 +50,6 @@ pub use manifest::{
 };
 pub use model::{BuildingLevel, ChangeCode, EmdKind, ExtraInfo, Jibun, RoadAddress, RoadCode};
 pub use parse::{DecodeReport, FileKind, TextEncoding, decode_checked};
-pub use search::{Code, MAX_CANDIDATES, MatchResult, Status, Suggestion, parse_building_number};
+pub use search::{
+    Code, MAX_CANDIDATES, MAX_INPUT_CHARS, MatchResult, Status, Suggestion, parse_building_number,
+};

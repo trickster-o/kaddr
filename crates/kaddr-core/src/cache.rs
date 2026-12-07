@@ -22,6 +22,32 @@ use crate::pool::{EMPTY, StrPool, Sym};
 
 const MAGIC: &[u8; 8] = b"KADDRIDX";
 const FOOTER: &[u8; 8] = b"KADDREND";
+/// 파일 끝 8바이트가 끝 표식인지 확인한다. 파일이 너무 짧거나 표식이 없으면 잘린 파일로 본다.
+fn ensure_footer(path: &Path, file_len: u64) -> Result<()> {
+    let truncated = || Error::InvalidCache {
+        path: path.to_path_buf(),
+        reason: TRUNCATED_REASON.to_owned(),
+    };
+    if file_len < (MAGIC.len() + 4 + FOOTER.len()) as u64 {
+        return Err(truncated());
+    }
+    let io_err = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io_err)?;
+    file.seek(SeekFrom::End(-(FOOTER.len() as i64)))
+        .map_err(io_err)?;
+    let mut footer = [0u8; 8];
+    file.read_exact(&mut footer).map_err(io_err)?;
+    if &footer != FOOTER {
+        return Err(truncated());
+    }
+    Ok(())
+}
+
+/// 파일이 중간에 끊겼을 때(복사·저장 도중 중단, 디스크 공간 부족) 보여 주는 안내.
+const TRUNCATED_REASON: &str = "캐시 파일이 끝까지 저장되지 않아 뒷부분이 없습니다.      복사·저장이 도중에 끊겼거나 디스크 공간이 부족했을 수 있습니다.      원본 주소DB 폴더로 `kaddr build`를 다시 실행하거나, 백업(.prev)이 있으면 `kaddr rollback`으로 되돌려 주세요";
 /// 현재 바이너리 캐시 파일 형식 버전.
 pub const CACHE_VERSION: u32 = 4;
 const VERSION: u32 = CACHE_VERSION;
@@ -92,7 +118,7 @@ impl AddressDb {
         if file_len < (MAGIC.len() + 4 + FOOTER.len()) as u64 {
             return Err(Error::InvalidCache {
                 path: path.to_path_buf(),
-                reason: "캐시 파일이 너무 작거나 잘렸습니다".to_owned(),
+                reason: TRUNCATED_REASON.to_owned(),
             });
         }
         let mut r = Reader::new(path, BufReader::with_capacity(64 * 1024, file), file_len);
@@ -135,7 +161,7 @@ impl AddressDb {
         if &footer != FOOTER {
             return Err(Error::InvalidCache {
                 path: path.to_path_buf(),
-                reason: "캐시 파일 끝 표식이 올바르지 않습니다".to_owned(),
+                reason: TRUNCATED_REASON.to_owned(),
             });
         }
         Ok(meta)
@@ -290,6 +316,8 @@ impl AddressDb {
                 source,
             })?
             .len();
+        // 본문을 읽기 전에 파일 끝 표식부터 확인해, 중간에 끊긴 파일을 분명한 안내와 함께 거절한다.
+        ensure_footer(path, file_len)?;
         let mut r = Reader::new(path, BufReader::with_capacity(BUF_CAP, file), file_len);
 
         let mut magic = [0u8; 8];
@@ -462,8 +490,11 @@ impl AddressDb {
 
         let mut footer = [0u8; 8];
         r.read_raw(&mut footer)?;
-        if &footer != FOOTER || r.remaining != 0 {
-            return Err(r.corrupt("캐시 파일 끝 표식이 올바르지 않습니다"));
+        if &footer != FOOTER {
+            return Err(r.corrupt(TRUNCATED_REASON));
+        }
+        if r.remaining != 0 {
+            return Err(r.corrupt("캐시 파일 끝 표식 뒤에 알 수 없는 데이터가 붙어 있습니다"));
         }
         if let Some(expected) = expected_checksum {
             let actual = actual_checksum.unwrap_or(0);
@@ -825,7 +856,7 @@ impl<'p> Reader<'p> {
     fn read_raw(&mut self, buf: &mut [u8]) -> Result<()> {
         let need = buf.len() as u64;
         if need > self.remaining {
-            return Err(self.corrupt("파일이 예상보다 먼저 끝났습니다"));
+            return Err(self.corrupt(TRUNCATED_REASON));
         }
         self.input.read_exact(buf).map_err(|source| Error::Io {
             path: self.path.clone(),
@@ -930,7 +961,7 @@ impl<'p> Reader<'p> {
             let byte_len = take * item_size;
             self.scratch.resize(byte_len, 0);
             if byte_len as u64 > self.remaining {
-                return Err(self.corrupt("파일이 예상보다 먼저 끝났습니다"));
+                return Err(self.corrupt(TRUNCATED_REASON));
             }
             self.input
                 .read_exact(&mut self.scratch[..byte_len])
@@ -1254,10 +1285,18 @@ mod tests {
         // 잘린 파일
         let truncated = tmp.path().join("truncated.idx");
         std::fs::write(&truncated, &good[..good.len() / 2]).unwrap();
-        assert!(matches!(
-            AddressDb::load_cache(&truncated),
-            Err(Error::InvalidCache { .. })
-        ));
+        match AddressDb::load_cache(&truncated) {
+            Err(Error::InvalidCache { reason, .. }) => {
+                assert!(reason.contains("끝까지 저장되지 않아"), "{reason}");
+            }
+            other => panic!("잘린 캐시를 거절해야 합니다: {:?}", other.err()),
+        }
+        match AddressDb::read_cache_meta(&truncated) {
+            Err(Error::InvalidCache { reason, .. }) => {
+                assert!(reason.contains("끝까지 저장되지 않아"), "{reason}");
+            }
+            other => panic!("잘린 캐시를 거절해야 합니다: {:?}", other.err()),
+        }
 
         // 뒤에 쓰레기 바이트 추가
         let mut trailing = good.clone();

@@ -1895,6 +1895,8 @@
                 <button class="btn sm primary" id="reviewExportBtn" type="button" disabled>검토 반영 엑셀(.xlsx) 받기</button>
               </div>
             </div>
+            <div id="auditPathNote" class="mono-num" style="font-size:12px; color:var(--text-muted); margin-top:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+            <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">검토 결과는 이 화면에만 있습니다. 새로고침하거나 창을 닫기 전에 결과를 내려받아 주세요.</div>
           </div>
 
           <div class="review-split" id="reviewWorkspace">
@@ -1923,6 +1925,10 @@
             <p style="font-size:13.5px; color:var(--text-secondary); line-height:1.6;">
               자주 쓰는 거래처·약칭이나 검토 화면에서 내가 고친 주소를 이 PC의 파일에 저장해 두면, 다음부터 단건 조회와 일괄 정제에서 바로 자동으로 찾아 줍니다.
               뒤에 <code>3F</code>·<code>101동 1203호</code> 같은 상세주소가 붙어도 이어서 정리합니다.
+            </p>
+            <p style="font-size:12.5px; color:var(--text-muted); line-height:1.6; margin-top:-4px;">
+              사전은 위에 보이는 경로의 파일 하나에만 저장되며 인터넷으로 보내지 않습니다.
+              전부 지우려면 kaddr를 끈 뒤 그 파일을 지우면 됩니다. 항목 하나는 아래 목록에서 삭제할 수 있습니다.
             </p>
             <form class="dict-form-grid" id="dictAddForm">
               <div class="dict-field">
@@ -2030,8 +2036,9 @@
               <div class="update-progress-track">
                 <div class="update-progress-bar" id="dbProgressBar" style="width:0%;"></div>
               </div>
-              <div style="margin-top:8px; font-size:12px; color:var(--text-secondary);">
-                진행 중에도 다른 탭에서 기존 DB로 주소 검색을 계속할 수 있습니다.
+              <div style="margin-top:8px; font-size:12px; color:var(--text-secondary); display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <span>진행 중에도 다른 탭에서 기존 DB로 주소 검색을 계속할 수 있습니다.</span>
+                <button type="button" class="btn sm" id="dbBuildCancelBtn" style="display:none;">검증·빌드 취소</button>
               </div>
             </div>
 
@@ -2120,6 +2127,8 @@
     dictEntries: [],
     dictPath: "",
     dictFilter: "",
+    // 마지막 내보내기 뒤에 바꾼 검토 결과가 있는지 (새로고침·닫기 전에 경고)
+    reviewDirty: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -2284,6 +2293,13 @@ curl "${origin}/api/dict"
 curl "${origin}/api/db/status"`;
 
     syncDictCount(info.dict_count || 0, info.dict_path || "");
+    const auditNote = $("auditPathNote");
+    if (auditNote) {
+      auditNote.textContent = info.audit_path
+        ? `작업 기록(주소 원문 없이 작업 ID·행 번호·관리번호만): ${info.audit_path}`
+        : "작업 기록: 끔";
+      auditNote.title = info.audit_path || "";
+    }
     renderSampleChips(info.is_sample);
 
     if (runInitial) {
@@ -2971,10 +2987,38 @@ curl "${origin}/api/db/status"`;
     }
   }
 
+  /**
+   * 행의 후보 목록. 일괄 정제 응답은 확정 행의 후보(1순위 하나)를 행 필드와 겹쳐 생략하므로,
+   * 필요할 때 행 필드로 후보를 만들어 붙인다.
+   */
+  function rowCandidates(row) {
+    if (!row) return [];
+    if (row.candidates && row.candidates.length > 0) return row.candidates;
+    if (row.status_key === "confirmed" && row.normalized) {
+      row.candidates = [{
+        road_address: row.normalized,
+        english_address: row.english_address || "",
+        jibun_address: row.jibun || "",
+        postal_code: row.postal_code || "",
+        mgmt_no: row.mgmt_no || "",
+        road_code: row.road_code || "",
+        legal_dong_code: row.legal_dong_code || "",
+        pnu: row.pnu || "",
+        building_name: row.building_name || "",
+        admin_dong: row.admin_dong || "",
+        building_key: row.building_key || "",
+        delivery_key: row.delivery_key || "",
+        delivery_state: row.delivery_state || "none",
+      }];
+      return row.candidates;
+    }
+    return row.candidates || [];
+  }
+
   function effectiveRow(row, idx) {
     const ov = state.overrides.get(idx);
-    if (typeof ov === "number" && row.candidates && row.candidates[ov]) {
-      const c = row.candidates[ov];
+    if (typeof ov === "number" && rowCandidates(row)[ov]) {
+      const c = rowCandidates(row)[ov];
       return {
         category: "manual",
         badgeClass: "manual",
@@ -3557,6 +3601,7 @@ curl "${origin}/api/db/status"`;
       state.batchRows = data.rows || [];
       state.overrides.clear();
       state.dictChanges.clear();
+      state.reviewDirty = false;
       state.page = 0;
       state.reviewRowIndex = null;
       refreshBatchUi();
@@ -3823,7 +3868,7 @@ curl "${origin}/api/db/status"`;
     const row = state.batchRows[curIdx];
     const selectedOv = state.overrides.get(curIdx);
     const hasOverride = selectedOv !== undefined;
-    const cands = row.candidates || [];
+    const cands = rowCandidates(row);
     const isNotFound = row.status_key === "not_found";
 
     if (isNotFound && !row._sugsLoaded) {
@@ -3910,7 +3955,17 @@ curl "${origin}/api/db/status"`;
     `;
 
     $("undoOverrideBtn")?.addEventListener("click", async () => {
+      const beforeUndo = effectiveRow(row, curIdx).mgmt_no || "";
       state.overrides.delete(curIdx);
+      state.reviewDirty = true;
+      auditEvent({
+        event: "review",
+        src_row: row.src_row ?? curIdx + 1,
+        method: "undo",
+        before: beforeUndo,
+        after: effectiveRow(row, curIdx).mgmt_no || "",
+        remembered: "0",
+      });
       const change = state.dictChanges.get(curIdx);
       if (change) {
         state.dictChanges.delete(curIdx);
@@ -3944,6 +3999,31 @@ curl "${origin}/api/db/status"`;
     });
   }
 
+  /** 검토·내보내기를 서버 작업 기록에 남긴다. 값은 모두 문자열로 보내며, 실패해도 작업은 계속한다. */
+  function auditEvent(fields) {
+    const job = state.batchMeta?.job_id;
+    if (!job) return;
+    const body = { job };
+    for (const [key, value] of Object.entries(fields)) body[key] = value == null ? "" : String(value);
+    fetch("/api/audit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify(body),
+    }).catch(() => {});
+  }
+
+  /** 내보내기를 기록하고, 저장하지 않은 검토 결과 경고를 끈다. */
+  function auditExport(format, rowCount) {
+    state.reviewDirty = false;
+    auditEvent({ event: "export", format, rows: rowCount, manual_rows: state.overrides.size });
+  }
+
+  window.addEventListener("beforeunload", (e) => {
+    if (!state.reviewDirty) return;
+    e.preventDefault();
+    e.returnValue = "";
+  });
+
   /** 행 확정과 함께 사전에 저장하고, 취소할 때 되돌릴 수 있게 이전 항목을 기록한다. */
   async function rememberRowChoice(rowIdx, entry) {
     const saved = await saveToUserDict(entry);
@@ -3955,8 +4035,10 @@ curl "${origin}/api/db/status"`;
   }
 
   async function pickSuggestion(rowIdx, sug) {
-    state.overrides.set(rowIdx, sug);
     const row = state.batchRows[rowIdx];
+    const before = row ? effectiveRow(row, rowIdx).mgmt_no || "" : "";
+    state.overrides.set(rowIdx, sug);
+    state.reviewDirty = true;
     const shouldRemember = $("reviewRememberCheck")?.checked && row;
     let remembered = false;
     if (shouldRemember) {
@@ -3968,6 +4050,14 @@ curl "${origin}/api/db/status"`;
         note: "모호 검토 추천 채택",
       });
     }
+    auditEvent({
+      event: "review",
+      src_row: row?.src_row ?? rowIdx + 1,
+      method: "suggestion",
+      before,
+      after: sug.mgmt_no || "",
+      remembered: remembered ? "1" : "0",
+    });
     const queue = reviewQueueIndices();
     const pos = queue.indexOf(rowIdx);
     const nextPending = queue.slice(pos + 1).find((i) => !state.overrides.has(i))
@@ -3982,9 +4072,11 @@ curl "${origin}/api/db/status"`;
   }
 
   async function pickCandidate(rowIdx, candIdx) {
-    state.overrides.set(rowIdx, candIdx);
     const row = state.batchRows[rowIdx];
-    const cand = row?.candidates?.[candIdx];
+    const before = row ? effectiveRow(row, rowIdx).mgmt_no || "" : "";
+    state.overrides.set(rowIdx, candIdx);
+    state.reviewDirty = true;
+    const cand = rowCandidates(row)[candIdx];
     const shouldRemember = $("reviewRememberCheck")?.checked && row && cand;
     let remembered = false;
     if (shouldRemember) {
@@ -3996,6 +4088,14 @@ curl "${origin}/api/db/status"`;
         note: "모호 검토 수동 확정",
       });
     }
+    auditEvent({
+      event: "review",
+      src_row: row?.src_row ?? rowIdx + 1,
+      method: "candidate",
+      before,
+      after: cand?.mgmt_no || "",
+      remembered: remembered ? "1" : "0",
+    });
     const queue = reviewQueueIndices();
     const pos = queue.indexOf(rowIdx);
     const nextPending = queue.slice(pos + 1).find((i) => !state.overrides.has(i))
@@ -4027,7 +4127,7 @@ curl "${origin}/api/db/status"`;
     } else if (/^[1-9]$/.test(e.key)) {
       const ci = Number(e.key) - 1;
       const row = state.batchRows[state.reviewRowIndex];
-      if (row && row.candidates && row.candidates[ci]) {
+      if (rowCandidates(row)[ci]) {
         e.preventDefault();
         pickCandidate(state.reviewRowIndex, ci);
       }
@@ -4144,6 +4244,7 @@ curl "${origin}/api/db/status"`;
       }
       const buf = await res.arrayBuffer();
       downloadBlob(buf, "kaddr-result.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      auditExport("xlsx", rows.length);
       showToast("kaddr-result.xlsx 파일을 저장했습니다");
     } catch {
       showToast("엑셀 파일을 내려받지 못했습니다");
@@ -4158,6 +4259,7 @@ curl "${origin}/api/db/status"`;
       ...rows.map((r) => r.map((c) => csvQuote(neutralizeFormula(c))).join(",")),
     ];
     downloadBlob("\uFEFF" + lines.join("\r\n") + "\r\n", "kaddr-cleansed.csv", "text/csv;charset=utf-8");
+    auditExport("csv", rows.length);
     showToast("kaddr-cleansed.csv 파일을 저장했습니다");
   }
 
@@ -4169,6 +4271,7 @@ curl "${origin}/api/db/status"`;
       ...rows.map((r) => r.map((c) => sanitizeCell(neutralizeFormula(c))).join("\t")),
     ];
     downloadBlob("\uFEFF" + lines.join("\n") + "\n", "kaddr-cleansed.tsv", "text/tab-separated-values;charset=utf-8");
+    auditExport("tsv", rows.length);
     showToast("kaddr-cleansed.tsv 파일을 저장했습니다");
   }
 
@@ -4211,6 +4314,7 @@ curl "${origin}/api/db/status"`;
       });
     });
     downloadBlob(lines.join("\n") + "\n", "kaddr-cleansed.jsonl", "application/x-ndjson;charset=utf-8");
+    auditExport("jsonl", lines.length);
     showToast("kaddr-cleansed.jsonl 파일을 저장했습니다");
   }
 
@@ -4252,6 +4356,7 @@ curl "${origin}/api/db/status"`;
       $("dbProgressStep").textContent = st.step || "처리 중…";
       $("dbProgressPct").textContent = `${st.percent || 0}%`;
       $("dbProgressBar").style.width = `${Math.min(100, Math.max(2, st.percent || 0))}%`;
+      $("dbBuildCancelBtn").style.display = st.cancellable ? "" : "none";
       errBox.style.display = "none";
       prevBox.style.display = "none";
       previewBtn.disabled = true;
@@ -4400,7 +4505,7 @@ curl "${origin}/api/db/status"`;
         <div class="update-actions">
           <button type="button" class="btn primary" id="dbApplyBtn">이 DB로 교체하기</button>
           <button type="button" class="btn" id="dbCancelBtn">취소 (임시 캐시 삭제)</button>
-          <span style="font-size:12px; color:var(--text-muted);">교체 전 기존 캐시는 <code>.prev</code> 파일로 자동 보관됩니다.</span>
+          <span style="font-size:12px; color:var(--text-muted);">교체 전 기존 캐시는 <code>.prev</code> 파일로, 그 전 백업은 <code>.prev2</code> 파일로 자동 보관됩니다.</span>
         </div>
       </div>
     `;
@@ -4480,6 +4585,20 @@ curl "${origin}/api/db/status"`;
       if (btn) btn.disabled = false;
     }
   }
+
+  $("dbBuildCancelBtn").addEventListener("click", async () => {
+    $("dbBuildCancelBtn").disabled = true;
+    try {
+      const res = await fetch("/api/db/cancel", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      showToast(res.ok ? "지금 단계를 마치는 대로 검증·빌드를 멈춥니다" : data.error || "취소 요청에 실패했습니다");
+    } catch {
+      showToast("취소 요청에 실패했습니다");
+    } finally {
+      $("dbBuildCancelBtn").disabled = false;
+    }
+    pollDbStatusOnce();
+  });
 
   async function cancelStagedDb() {
     try {

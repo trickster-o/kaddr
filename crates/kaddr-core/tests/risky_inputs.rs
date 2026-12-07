@@ -203,3 +203,31 @@ fn old_complex_name_does_not_rule_out_its_shops() {
         SAESOL_APT
     );
 }
+
+#[test]
+fn overlong_input_is_not_searched() {
+    let db = nuri();
+    // 한도 안쪽은 그대로 찾는다.
+    assert_eq!(
+        confirmed(&db, "누리구 누리로 10"),
+        "1199810100100030000000001"
+    );
+
+    // 붙여 쓴 긴 토큰이 한도를 넘으면 해석하지 않고 이유와 함께 `없음`으로 돌려준다.
+    let long = format!(
+        "누리구 누리로 10 {}",
+        "가상특별시누리구".repeat(kaddr_core::MAX_INPUT_CHARS)
+    );
+    let result = db.search(&long);
+    assert_eq!(result.status, Status::NotFound);
+    assert!(
+        result
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("너무 깁니다")),
+        "{:?}",
+        result.reason
+    );
+    assert!(db.suggest(&long, 5).is_empty());
+    assert!(db.autocomplete(&long, 5).is_empty());
+}

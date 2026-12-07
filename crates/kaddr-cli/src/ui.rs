@@ -9,7 +9,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,7 @@ use kaddr_core::format::building_number;
 use kaddr_core::parse::{DecodeReport, TextEncoding, decode, decode_checked};
 use kaddr_core::{AddressDb, AddressEntry, Detail, MatchResult, Stats, Status, Suggestion};
 
+use crate::audit::{AuditLog, AuditValue};
 use crate::dict::{self, DictEntry, UserDict};
 use crate::excel;
 use crate::update::{self, StagedUpdate};
@@ -26,9 +29,23 @@ use crate::{write_json_opt_str, write_json_str};
 const INDEX_HTML: &str = include_str!("ui_assets/index.html");
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BATCH_ROWS: usize = 50_000;
+/// 일괄 정제용 파일 업로드(`/api/decode`, `/api/batch`) 본문 상한.
+const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// `.xlsx` 내보내기 본문 상한. 정제 결과 열이 붙어 업로드한 파일보다 커지므로 따로 둔다.
+const MAX_EXPORT_BODY_BYTES: usize = 192 * 1024 * 1024;
+const MAX_BATCH_ROWS: usize = 100_000;
 const WORKER_COUNT: usize = 8;
+/// 워커가 모두 바쁠 때 기다릴 수 있는 연결 수. 넘으면 바로 503으로 돌려보낸다.
+const QUEUE_CAPACITY: usize = 64;
+/// 파일 해석·일괄 정제·내보내기처럼 무거운 요청을 동시에 처리하는 수.
+/// 나머지 워커는 단건 조회·자동완성에 남겨 둔다.
+const HEAVY_SLOTS: usize = 2;
+/// 소켓 읽기·쓰기 한 번의 대기 한도.
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// 요청 하나를 끝까지 받는 데 쓸 수 있는 총시간(헤더와 본문 포함).
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(120);
+/// 일괄 정제 한 번의 처리 시간 한도.
+const BATCH_DEADLINE: Duration = Duration::from_secs(600);
 
 /// 서버 실행 설정.
 pub struct UiConfig {
@@ -39,6 +56,8 @@ pub struct UiConfig {
     pub cache_path: Option<PathBuf>,
     pub from_cache: bool,
     pub load_ms: u64,
+    /// 감사 기록 파일. `None`이면 기록하지 않는다.
+    pub audit_log: Option<AuditLog>,
 }
 
 struct LiveDb {
@@ -77,6 +96,10 @@ struct UpdateManager {
     error: Option<String>,
     staged: Option<StagedUpdate>,
     last_message: Option<String>,
+    /// 진행 중인 검증·빌드를 멈추라는 신호
+    cancel: Arc<AtomicBool>,
+    /// 지금 진행 중인 작업이 취소할 수 있는 검증·빌드인지 (교체·되돌리기는 취소하지 않는다)
+    cancellable: bool,
 }
 
 impl Default for UpdateManager {
@@ -91,6 +114,8 @@ impl Default for UpdateManager {
             error: None,
             staged: None,
             last_message: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancellable: false,
         }
     }
 }
@@ -103,11 +128,47 @@ struct AppState {
     from_cache: bool,
     allowed_host: String,
     updater: Mutex<UpdateManager>,
+    /// 사용 중인 무거운 요청 슬롯 수 ([`HEAVY_SLOTS`]까지)
+    heavy_in_use: Mutex<usize>,
+    audit: Option<AuditLog>,
 }
 
 impl AppState {
     fn current_db(&self) -> Arc<AddressDb> {
         Arc::clone(&self.live.read().unwrap_or_else(|e| e.into_inner()).db)
+    }
+
+    /// 감사 기록을 켰으면 사건 하나를 남긴다.
+    fn audit(&self, event: &str, fields: &[(&str, AuditValue)]) {
+        if let Some(log) = &self.audit {
+            log.record_or_warn(event, fields);
+        }
+    }
+
+    /// 무거운 요청 슬롯을 하나 잡는다. 모두 쓰는 중이면 `None`.
+    fn try_heavy_slot(&self) -> Option<HeavySlot<'_>> {
+        let mut in_use = self.heavy_in_use.lock().unwrap_or_else(|e| e.into_inner());
+        if *in_use >= HEAVY_SLOTS {
+            return None;
+        }
+        *in_use += 1;
+        Some(HeavySlot { state: self })
+    }
+}
+
+/// 무거운 요청 슬롯. 놓으면(drop) 반납된다.
+struct HeavySlot<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for HeavySlot<'_> {
+    fn drop(&mut self) {
+        let mut in_use = self
+            .state
+            .heavy_in_use
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *in_use = in_use.saturating_sub(1);
     }
 }
 
@@ -139,6 +200,8 @@ pub fn serve(db: AddressDb, dict: UserDict, config: UiConfig) -> Result<()> {
         from_cache: config.from_cache,
         allowed_host: config.host,
         updater: Mutex::new(UpdateManager::default()),
+        heavy_in_use: Mutex::new(0),
+        audit: config.audit_log,
     });
 
     eprintln!("kaddr GUI 실행 중: {url}");
@@ -149,6 +212,10 @@ pub fn serve(db: AddressDb, dict: UserDict, config: UiConfig) -> Result<()> {
         config.load_ms as f64 / 1000.0,
         dict_count
     );
+    match &state.audit {
+        Some(log) => eprintln!("감사 기록: {}", log.path().display()),
+        None => eprintln!("감사 기록: 끔"),
+    }
 
     if config.open_browser {
         open_in_browser(&url);
@@ -158,7 +225,7 @@ pub fn serve(db: AddressDb, dict: UserDict, config: UiConfig) -> Result<()> {
 }
 
 fn serve_listener(listener: TcpListener, state: Arc<AppState>) -> Result<()> {
-    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(QUEUE_CAPACITY);
     let rx = Arc::new(Mutex::new(rx));
 
     for _ in 0..WORKER_COUNT {
@@ -185,16 +252,27 @@ fn serve_listener(listener: TcpListener, state: Arc<AppState>) -> Result<()> {
 
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
-                if tx.send(stream).is_err() {
-                    break;
-                }
-            }
+            Ok(stream) => match tx.try_send(stream) {
+                Ok(()) => {}
+                Err(TrySendError::Full(stream)) => reject_busy(stream),
+                Err(TrySendError::Disconnected(_)) => break,
+            },
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
         }
     }
     Ok(())
+}
+
+/// 대기열이 가득 찼을 때 요청을 읽지 않고 바로 503으로 돌려보낸다.
+fn reject_busy(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let resp = Response::error(
+        503,
+        "Service Unavailable",
+        "요청이 많아 지금은 처리할 수 없습니다. 잠시 후 다시 시도해 주세요",
+    );
+    let _ = write_response(&mut stream, &resp);
 }
 
 fn display_url(addr: SocketAddr) -> String {
@@ -292,22 +370,88 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<AppState>) -> io::Result
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    let response = match read_request(&mut stream, &state.allowed_host) {
+    let deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    let read = read_request(
+        &mut DeadlineStream {
+            stream: &mut stream,
+            deadline,
+        },
+        &state.allowed_host,
+    );
+    let response = match read {
         Ok(Some(req)) => dispatch(&req, state),
         Ok(None) => return Ok(()),
-        Err(ReadError::TooLarge) => {
-            Response::error(413, "Payload Too Large", "요청 크기가 16MB를 넘습니다")
-        }
+        Err(ReadError::TooLarge(limit)) => Response::error(
+            413,
+            "Payload Too Large",
+            &format!("요청 크기가 {}MB를 넘습니다", limit / (1024 * 1024)),
+        ),
         Err(ReadError::Forbidden(msg)) => Response::error(403, "Forbidden", msg),
         Err(ReadError::BadRequest(msg)) => Response::error(400, "Bad Request", msg),
+        Err(ReadError::Io(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Response::error(
+                408,
+                "Request Timeout",
+                "요청을 받는 시간이 한도를 넘었습니다",
+            )
+        }
         Err(ReadError::Io(err)) => return Err(err),
     };
 
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     write_response(&mut stream, &response)
 }
 
+/// 요청 전체를 받는 총시간을 [`REQUEST_READ_DEADLINE`]으로 묶는 소켓 래퍼.
+///
+/// 소켓 타임아웃은 읽기 한 번의 대기만 막으므로, 바이트를 조금씩 흘려 보내는 연결이 워커를
+/// 계속 붙잡지 못하게 남은 시간을 매번 다시 계산한다.
+struct DeadlineStream<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "요청을 받는 시간이 한도를 넘었습니다",
+            ));
+        }
+        self.stream
+            .set_read_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// 경로별 요청 본문 상한.
+fn body_limit_for(path: &str) -> usize {
+    match path {
+        "/api/export/xlsx" => MAX_EXPORT_BODY_BYTES,
+        "/api/decode" | "/api/batch" => MAX_UPLOAD_BYTES,
+        _ => MAX_BODY_BYTES,
+    }
+}
+
 enum ReadError {
-    TooLarge,
+    TooLarge(usize),
     Forbidden(&'static str),
     BadRequest(&'static str),
     Io(io::Error),
@@ -390,8 +534,8 @@ fn is_unspecified_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_unspecified())
 }
 
-fn read_request(
-    stream: &mut TcpStream,
+fn read_request<S: Read + Write>(
+    stream: &mut S,
     allowed_host: &str,
 ) -> std::result::Result<Option<Request>, ReadError> {
     let mut reader = BufReader::new(stream);
@@ -413,6 +557,7 @@ fn read_request(
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.to_string(), String::new()),
     };
+    let body_limit = body_limit_for(&path);
 
     let mut content_length: usize = 0;
     let mut total_header_bytes = n;
@@ -447,8 +592,8 @@ fn read_request(
                 content_length = value
                     .parse::<usize>()
                     .map_err(|_| ReadError::BadRequest("Content-Length 값이 잘못되었습니다"))?;
-                if content_length > MAX_BODY_BYTES {
-                    return Err(ReadError::TooLarge);
+                if content_length > body_limit {
+                    return Err(ReadError::TooLarge(body_limit));
                 }
             } else if name.eq_ignore_ascii_case("expect")
                 && value.eq_ignore_ascii_case("100-continue")
@@ -553,9 +698,20 @@ fn dispatch(req: &Request, state: &Arc<AppState>) -> Response {
                 .unwrap_or(5);
             api_suggest(&q, limit, state)
         }
-        ("POST", "/api/decode") => api_decode(&req.body, &req.query),
-        ("POST", "/api/batch") => api_batch(&req.body, &req.query, state),
-        ("POST", "/api/export/xlsx") => api_export_xlsx(&req.body, &req.query),
+        ("POST", "/api/decode" | "/api/batch" | "/api/export/xlsx") => {
+            let Some(_slot) = state.try_heavy_slot() else {
+                return Response::error(
+                    503,
+                    "Service Unavailable",
+                    "다른 파일 작업이 처리 중입니다. 잠시 후 다시 시도해 주세요",
+                );
+            };
+            match req.path.as_str() {
+                "/api/decode" => api_decode(&req.body, &req.query),
+                "/api/batch" => api_batch(&req.body, &req.query, state),
+                _ => api_export_xlsx(&req.body, &req.query),
+            }
+        }
         ("GET", "/api/sample/xlsx") => api_sample_xlsx(),
         ("GET", "/api/dict") => api_dict_list(state),
         ("POST", "/api/dict") => api_dict_upsert(&req.body, state),
@@ -563,6 +719,7 @@ fn dispatch(req: &Request, state: &Arc<AppState>) -> Response {
             api_dict_delete(&req.query, &req.body, state)
         }
         ("GET", "/api/dict/export") => api_dict_export(state),
+        ("POST", "/api/audit") => api_audit(&req.body, state),
         ("GET", "/api/db/status") => api_db_status(state),
         ("POST", "/api/db/preview") => api_db_preview(&req.body, state),
         ("POST", "/api/db/apply") => api_db_apply(state),
@@ -573,7 +730,7 @@ fn dispatch(req: &Request, state: &Arc<AppState>) -> Response {
             "/api/info" | "/api/search" | "/api/autocomplete" | "/api/suggest" | "/api/decode"
             | "/api/batch" | "/api/export/xlsx" | "/api/sample/xlsx" | "/api/dict"
             | "/api/dict/delete" | "/api/dict/export" | "/api/db/status" | "/api/db/preview"
-            | "/api/db/apply" | "/api/db/cancel" | "/api/db/rollback" | "/",
+            | "/api/db/apply" | "/api/db/cancel" | "/api/db/rollback" | "/api/audit" | "/",
         ) => Response::error(405, "Method Not Allowed", "지원하지 않는 HTTP 메서드입니다"),
         _ => Response::error(404, "Not Found", "경로를 찾을 수 없습니다"),
     }
@@ -613,6 +770,12 @@ fn api_info(state: &AppState) -> Response {
     let _ = write_json_str(&mut out, &cache_path_str);
     let _ = out.write_all(b",\"dict_path\":");
     let _ = write_json_str(&mut out, &dict_path);
+    let _ = out.write_all(b",\"audit_path\":");
+    let audit_path = state
+        .audit
+        .as_ref()
+        .map(|log| log.path().display().to_string());
+    let _ = write_json_opt_str(&mut out, audit_path.as_deref());
     let _ = out.write_all(b",\"base_date\":");
     let _ = write_json_opt_str(&mut out, meta.base_date.as_deref());
     let _ = out.write_all(b",\"base_date_label\":");
@@ -846,14 +1009,26 @@ fn api_dict_upsert(body: &[u8], state: &AppState) -> Response {
         note,
     };
 
-    let (count, previous) = {
+    let (count, previous, revision) = {
         let mut guard = state.dict.write().unwrap_or_else(|e| e.into_inner());
         let previous = match guard.upsert(entry.clone()) {
             Ok(previous) => previous,
             Err(err) => return Response::error(500, "Internal Server Error", &err.to_string()),
         };
-        (guard.entries().len(), previous)
+        (guard.entries().len(), previous, guard.revision())
     };
+    state.audit(
+        "dict_upsert",
+        &[
+            ("mgmt_no", AuditValue::id(&entry.mgmt_no)),
+            (
+                "previous_mgmt_no",
+                AuditValue::id(previous.as_ref().map_or("", |p| p.mgmt_no.as_str())),
+            ),
+            ("dict_entries", AuditValue::Num(count as u64)),
+            ("dict_rev", AuditValue::id(&revision)),
+        ],
+    );
 
     let link = dict::link_entry(&db, &entry);
     let mut out = Vec::with_capacity(256);
@@ -883,19 +1058,85 @@ fn api_dict_delete(query: &str, body: &[u8], state: &AppState) -> Response {
     if pattern.is_empty() {
         return Response::error(400, "Bad Request", "삭제할 패턴을 지정해 주세요");
     }
-    let (removed, count) = {
+    let (removed, count, revision) = {
         let mut guard = state.dict.write().unwrap_or_else(|e| e.into_inner());
         match guard.remove(pattern) {
-            Ok(removed) => (removed, guard.entries().len()),
+            Ok(removed) => (removed, guard.entries().len(), guard.revision()),
             Err(err) => return Response::error(500, "Internal Server Error", &err.to_string()),
         }
     };
+    if removed {
+        state.audit(
+            "dict_remove",
+            &[
+                ("dict_entries", AuditValue::Num(count as u64)),
+                ("dict_rev", AuditValue::id(&revision)),
+            ],
+        );
+    }
     let mut out = Vec::with_capacity(64);
     let _ = write!(
         out,
         "{{\"ok\":true,\"removed\":{removed},\"count\":{count}}}"
     );
     Response::json(200, "OK", out)
+}
+
+/// GUI에서 일어난 검토·내보내기를 감사 기록에 남긴다.
+///
+/// 본문은 문자열 값만 담은 JSON 객체다. 정해진 사건·방법·형식만 받고, 값은 ID 문자만 남겨
+/// 주소 원문이 기록에 들어가지 않게 한다.
+fn api_audit(body: &[u8], state: &AppState) -> Response {
+    let text = decode(body);
+    let fields = parse_json_object_strings(text.trim());
+    let get = |key: &str| fields.get(key).map(|s| s.trim()).unwrap_or("");
+    let num = |key: &str| get(key).parse::<u64>().ok();
+    let job = AuditValue::id(get("job"));
+    match get("event") {
+        "review" => {
+            let method = get("method");
+            if !matches!(method, "candidate" | "suggestion" | "undo") {
+                return Response::error(400, "Bad Request", "알 수 없는 검토 방법입니다");
+            }
+            let Some(src_row) = num("src_row") else {
+                return Response::error(400, "Bad Request", "원본 행 번호가 필요합니다");
+            };
+            state.audit(
+                "review",
+                &[
+                    ("job", job),
+                    ("src_row", AuditValue::Num(src_row)),
+                    ("method", AuditValue::id(method)),
+                    ("before_mgmt_no", AuditValue::id(get("before"))),
+                    ("after_mgmt_no", AuditValue::id(get("after"))),
+                    (
+                        "remembered",
+                        AuditValue::Num(u64::from(get("remembered") == "1")),
+                    ),
+                ],
+            );
+        }
+        "export" => {
+            let format = get("format");
+            if !matches!(format, "xlsx" | "csv" | "tsv" | "jsonl") {
+                return Response::error(400, "Bad Request", "알 수 없는 내보내기 형식입니다");
+            }
+            state.audit(
+                "export",
+                &[
+                    ("job", job),
+                    ("format", AuditValue::id(format)),
+                    ("rows", AuditValue::Num(num("rows").unwrap_or(0))),
+                    (
+                        "manual_rows",
+                        AuditValue::Num(num("manual_rows").unwrap_or(0)),
+                    ),
+                ],
+            );
+        }
+        _ => return Response::error(400, "Bad Request", "알 수 없는 감사 기록 종류입니다"),
+    }
+    Response::json(200, "OK", b"{\"ok\":true}".to_vec())
 }
 
 fn api_dict_export(state: &AppState) -> Response {
@@ -914,12 +1155,13 @@ fn api_db_status(state: &AppState) -> Response {
     let _ = write_json_str(&mut out, mgr.phase.key());
     let _ = write!(
         out,
-        ",\"can_update\":{},\"job_id\":{},\"percent\":{},\"force\":{},\"has_backup\":{}",
+        ",\"can_update\":{},\"job_id\":{},\"percent\":{},\"force\":{},\"has_backup\":{},\"cancellable\":{}",
         state.cache_path.is_some(),
         mgr.job_id,
         mgr.percent,
         mgr.force,
-        backup.is_some()
+        backup.is_some(),
+        mgr.phase == UpdatePhase::Running && mgr.cancellable
     );
     let _ = out.write_all(b",\"source_dir\":");
     let _ = write_json_str(&mut out, &mgr.source_dir);
@@ -968,7 +1210,7 @@ fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
         return Response::error(400, "Bad Request", &err.to_string());
     }
 
-    let job_id = {
+    let (job_id, cancel) = {
         let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
         if mgr.phase == UpdatePhase::Running {
             return Response::error(
@@ -986,7 +1228,9 @@ fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
         mgr.error = None;
         mgr.staged = None;
         mgr.last_message = None;
-        mgr.job_id
+        mgr.cancel = Arc::new(AtomicBool::new(false));
+        mgr.cancellable = true;
+        (mgr.job_id, Arc::clone(&mgr.cancel))
     };
 
     let bg_state = Arc::clone(state);
@@ -1001,12 +1245,13 @@ fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
 
-            let result = update::prepare_update(
+            let result = update::prepare_update_cancellable(
                 &dir_path,
                 &cache_path,
                 Some(&cur_db),
                 Some(&dict_snap),
                 force,
+                &cancel,
                 |step, pct| {
                     let mut mgr = state_for_run
                         .updater
@@ -1019,6 +1264,12 @@ fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
                 },
             );
 
+            // 사용자가 교체를 결정할 때까지 새 DB를 메모리에 두지 않는다(교체할 때 임시 캐시에서 다시 읽는다).
+            drop(cur_db);
+            let result = result.map(|mut staged| {
+                staged.release_memory();
+                staged
+            });
             let mut mgr = state_for_run
                 .updater
                 .lock()
@@ -1026,7 +1277,16 @@ fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
             if mgr.job_id != job_id {
                 return;
             }
+            mgr.cancellable = false;
             match result {
+                Err(err) if err.is::<update::Cancelled>() => {
+                    mgr.phase = UpdatePhase::Idle;
+                    mgr.step = "취소됨".to_owned();
+                    mgr.percent = 0;
+                    mgr.error = None;
+                    mgr.staged = None;
+                    mgr.last_message = Some(err.to_string());
+                }
                 Ok(staged) => {
                     mgr.phase = UpdatePhase::Ready;
                     mgr.step = "검증 완료 — 교체 준비됨".to_owned();
@@ -1045,6 +1305,7 @@ fn api_db_preview(body: &[u8], state: &Arc<AppState>) -> Response {
         if !ok {
             let mut mgr = bg_state.updater.lock().unwrap_or_else(|e| e.into_inner());
             if mgr.job_id == job_id && mgr.phase == UpdatePhase::Running {
+                mgr.cancellable = false;
                 mgr.phase = UpdatePhase::Error;
                 mgr.step = "예기치 않은 오류".to_owned();
                 mgr.error = Some("DB 빌드 중 예기치 않은 오류가 발생했습니다".to_owned());
@@ -1079,7 +1340,8 @@ fn api_db_apply(state: &AppState) -> Response {
             );
         };
         mgr.phase = UpdatePhase::Running;
-        mgr.step = "캐시 교체 중".to_owned();
+        mgr.cancellable = false;
+        mgr.step = "검증한 새 DB 다시 읽고 캐시 교체 중".to_owned();
         mgr.percent = 98;
         staged
     };
@@ -1133,10 +1395,20 @@ fn api_db_apply(state: &AppState) -> Response {
 fn api_db_cancel(state: &AppState) -> Response {
     let mut mgr = state.updater.lock().unwrap_or_else(|e| e.into_inner());
     if mgr.phase == UpdatePhase::Running {
-        return Response::error(
-            409,
-            "Conflict",
-            "빌드가 진행 중에는 취소할 수 없습니다. 완료된 뒤 취소해 주세요",
+        if !mgr.cancellable {
+            return Response::error(
+                409,
+                "Conflict",
+                "DB 교체·되돌리기 중에는 취소할 수 없습니다. 끝난 뒤 다시 확인해 주세요",
+            );
+        }
+        // 지금 단계(원본 적재·색인 등)를 마치는 대로 멈추고 임시 파일을 지운다.
+        mgr.cancel.store(true, Ordering::Relaxed);
+        mgr.step = "취소하는 중 — 지금 단계를 마치면 멈춥니다".to_owned();
+        return Response::json(
+            202,
+            "Accepted",
+            b"{\"ok\":true,\"cancelling\":true}".to_vec(),
         );
     }
     mgr.staged = None;
@@ -1167,6 +1439,7 @@ fn api_db_rollback(state: &AppState) -> Response {
         }
         mgr.staged = None;
         mgr.phase = UpdatePhase::Running;
+        mgr.cancellable = false;
         mgr.step = "이전 백업 캐시 검증 및 되돌리기 중".to_owned();
         mgr.percent = 50;
         mgr.error = None;
@@ -1218,7 +1491,7 @@ fn api_db_rollback(state: &AppState) -> Response {
 fn write_staged_preview_json(out: &mut impl Write, staged: &StagedUpdate) -> io::Result<()> {
     let checksum_str = staged.meta.body_checksum.map(|c| format!("{c:016x}"));
     let built_at_str = staged.meta.built_at.map(update::format_unix_utc);
-    let stats = staged.verified_db.stats();
+    let stats = staged.stats;
 
     out.write_all(b"{\"new_base_date\":")?;
     write_json_opt_str(out, staged.meta.base_date.as_deref())?;
@@ -1625,6 +1898,7 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     let mut empty_inputs = 0usize;
     let mut encoding_error_rows = 0usize;
     let mut truncated = excel_table.as_ref().is_some_and(|t| t.truncated);
+    let mut timed_out = false;
     let mut skipped_header = false;
     let mut orig_headers: Vec<String> = Vec::new();
     let mut building_counts: HashMap<String, usize> = HashMap::new();
@@ -1648,6 +1922,10 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         }
         if total >= MAX_BATCH_ROWS {
             truncated = true;
+            return false;
+        }
+        if total % 512 == 0 && started.elapsed() > BATCH_DEADLINE {
+            timed_out = true;
             return false;
         }
         let raw_input = cells.get(col).copied().unwrap_or("");
@@ -1799,6 +2077,17 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
         }
     }
 
+    if timed_out {
+        return Response::error(
+            503,
+            "Service Unavailable",
+            &format!(
+                "일괄 정제가 처리 시간 한도({}분)를 넘어 중단했습니다 ({total}행 처리). 파일을 나눠 다시 처리해 주세요",
+                BATCH_DEADLINE.as_secs() / 60
+            ),
+        );
+    }
+
     let mut bldg_groups = 0usize;
     let mut bldg_rows = 0usize;
     let mut bldg_pairs: Vec<(&str, usize)> = building_counts
@@ -1833,9 +2122,29 @@ fn api_batch(body: &[u8], query: &str, state: &AppState) -> Response {
     dup_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let job_id = crate::audit::new_job_id();
+    state.audit(
+        "batch",
+        &[
+            ("job", AuditValue::id(&job_id)),
+            ("rows", AuditValue::Num(total as u64)),
+            ("confirmed", AuditValue::Num(confirmed as u64)),
+            ("auto_approved", AuditValue::Num(auto_approved as u64)),
+            ("dict_hits", AuditValue::Num(dict_hits as u64)),
+            ("ambiguous", AuditValue::Num(ambiguous as u64)),
+            ("not_found", AuditValue::Num(not_found as u64)),
+            ("db_base_date", AuditValue::id(db.meta().base_date_label())),
+            (
+                "dict_entries",
+                AuditValue::Num(dict_snapshot.entries().len() as u64),
+            ),
+            ("dict_rev", AuditValue::id(&dict_snapshot.revision())),
+        ],
+    );
+    let _ = write!(out, "],\"job_id\":\"{job_id}\"");
     let _ = write!(
         out,
-        "],\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"empty_inputs\":{empty_inputs},\"encoding_error_rows\":{encoding_error_rows},\"building_groups\":{bldg_groups},\"building_rows\":{bldg_rows},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"delivery_needs_check\":{delivery_needs_check},\"truncated\":{truncated},\"encoding_errors\":"
+        ",\"elapsed_ms\":{elapsed_ms:.2},\"threshold\":{threshold:.4},\"total\":{total},\"confirmed\":{confirmed},\"auto_approved\":{auto_approved},\"dict_hits\":{dict_hits},\"ambiguous\":{ambiguous},\"not_found\":{not_found},\"empty_inputs\":{empty_inputs},\"encoding_error_rows\":{encoding_error_rows},\"building_groups\":{bldg_groups},\"building_rows\":{bldg_rows},\"duplicate_groups\":{dup_groups},\"duplicate_rows\":{dup_rows},\"delivery_needs_check\":{delivery_needs_check},\"truncated\":{truncated},\"encoding_errors\":"
     );
     let _ = write_encoding_errors_json(&mut out, decode_report.as_ref());
     let _ = out.write_all(b",\"orig_headers\":[");
@@ -2177,8 +2486,6 @@ fn write_dict_hit_json(
     write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"delivery_state\":")?;
     write_json_str(out, keys.delivery_state)?;
-    out.write_all(b",\"dup_key\":")?;
-    write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"detail\":")?;
     write_json_str(out, detail)?;
     out.write_all(b",\"detail_other\":")?;
@@ -2317,8 +2624,6 @@ fn write_rich_result_json(
     write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"delivery_state\":")?;
     write_json_str(out, keys.delivery_state)?;
-    out.write_all(b",\"dup_key\":")?;
-    write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"detail\":")?;
     write_json_str(out, &detail_full)?;
     out.write_all(b",\"detail_other\":")?;
@@ -2348,7 +2653,13 @@ fn write_rich_result_json(
         write_json_str(out, line)?;
     }
     out.write_all(b"],\"candidates\":[")?;
+    // 일괄 정제(`orig_cells`가 있음)의 확정 행은 후보가 1순위 하나뿐이고 행 필드와 같은 내용이므로
+    // 응답 크기를 줄이려고 생략한다. 화면은 필요할 때 행 필드로 후보를 만든다.
+    let omit_candidates = orig_cells.is_some() && confirmed.is_some();
     for (i, entry) in result.candidates.iter().enumerate() {
+        if omit_candidates {
+            break;
+        }
         if i > 0 {
             out.write_all(b",")?;
         }
@@ -2422,8 +2733,6 @@ fn write_candidate_json(
     write_json_opt_str(out, keys.delivery_key.as_deref())?;
     out.write_all(b",\"delivery_state\":")?;
     write_json_str(out, keys.delivery_state)?;
-    out.write_all(b",\"dup_key\":")?;
-    write_json_opt_str(out, keys.delivery_key.as_deref())?;
     write!(
         out,
         ",\"is_apartment\":{},\"jibuns\":[",
@@ -2496,8 +2805,6 @@ fn write_suggestions_json(
         write_json_opt_str(out, keys.delivery_key.as_deref())?;
         out.write_all(b",\"delivery_state\":")?;
         write_json_str(out, keys.delivery_state)?;
-        out.write_all(b",\"dup_key\":")?;
-        write_json_opt_str(out, keys.delivery_key.as_deref())?;
         write!(out, ",\"score\":{:.4},\"reasons\":[", sug.score)?;
         for (ri, r) in sug.reasons.iter().enumerate() {
             if ri > 0 {
@@ -2582,6 +2889,9 @@ fn visit_table_rows(
                 if idx == 0 {
                     cell = cell.strip_prefix('\u{feff}').unwrap_or(cell);
                 }
+                if let Some(n) = excel::overlong_cell_chars(cell) {
+                    return Err(cell_length_error("텍스트", line_no, n));
+                }
                 if !on_row(line_no, line_no, &[cell]) {
                     break;
                 }
@@ -2598,6 +2908,9 @@ fn visit_table_rows(
                 }
                 cells.clear();
                 cells.extend(clean.split('\t'));
+                if let Some(n) = cells.iter().find_map(|c| excel::overlong_cell_chars(c)) {
+                    return Err(cell_length_error("TSV", line_no, n));
+                }
                 if !fit_column_limit(&mut cells) {
                     return Err(format!(
                         "TSV {line_no}행의 열 수({}열)가 지원 한도({}열)를 넘었습니다",
@@ -2682,6 +2995,10 @@ fn visit_table_rows(
                             if !fit_column_limit(&mut row) {
                                 return Err(csv_column_limit_error(record_start_line));
                             }
+                            if let Some(n) = row.iter().find_map(|c| excel::overlong_cell_chars(c))
+                            {
+                                return Err(cell_length_error("CSV", record_start_line, n));
+                            }
                             if !flush_row(record_start_line, end_line, &mut row, &mut on_row) {
                                 return Ok(());
                             }
@@ -2693,6 +3010,10 @@ fn visit_table_rows(
                             at_record_start = true;
                             if !fit_column_limit(&mut row) {
                                 return Err(csv_column_limit_error(record_start_line));
+                            }
+                            if let Some(n) = row.iter().find_map(|c| excel::overlong_cell_chars(c))
+                            {
+                                return Err(cell_length_error("CSV", record_start_line, n));
                             }
                             if !flush_row(record_start_line, end_line, &mut row, &mut on_row) {
                                 return Ok(());
@@ -2711,6 +3032,9 @@ fn visit_table_rows(
                 row.push(field);
                 if !fit_column_limit(&mut row) {
                     return Err(csv_column_limit_error(record_start_line));
+                }
+                if let Some(n) = row.iter().find_map(|c| excel::overlong_cell_chars(c)) {
+                    return Err(cell_length_error("CSV", record_start_line, n));
                 }
                 let _ = flush_row(record_start_line, phys_line, &mut row, &mut on_row);
             }
@@ -2733,6 +3057,13 @@ fn fit_column_limit<T: AsRef<str>>(cells: &mut Vec<T>) -> bool {
     }
     cells.truncate(excel::MAX_COLS);
     true
+}
+
+fn cell_length_error(kind: &str, line: usize, chars: usize) -> String {
+    format!(
+        "{kind} {line}행의 셀 길이({chars}자)가 지원 한도({}자)를 넘었습니다",
+        excel::MAX_CELL_CHARS
+    )
 }
 
 fn csv_column_limit_error(record_start_line: usize) -> String {
@@ -3125,6 +3456,10 @@ mod tests {
     use super::*;
 
     fn sample_state() -> Arc<AppState> {
+        sample_state_with_audit(None)
+    }
+
+    fn sample_state_with_audit(audit: Option<AuditLog>) -> Arc<AppState> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kaddr-core/tests/fixtures/sample");
         let db = AddressDb::load_dir(dir).expect("sample loads");
         db.build_index();
@@ -3142,7 +3477,136 @@ mod tests {
             from_cache: false,
             allowed_host: "127.0.0.1".to_string(),
             updater: Mutex::new(UpdateManager::default()),
+            heavy_in_use: Mutex::new(0),
+            audit,
         })
+    }
+
+    #[test]
+    fn db_cancel_stops_only_cancellable_builds() {
+        let state = sample_state();
+        let request = |method: &str, path: &str| Request {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            body: Vec::new(),
+        };
+        // 교체·되돌리기처럼 취소할 수 없는 작업 중에는 거절한다.
+        let flag = {
+            let mut mgr = state.updater.lock().unwrap();
+            mgr.phase = UpdatePhase::Running;
+            mgr.cancellable = false;
+            Arc::clone(&mgr.cancel)
+        };
+        assert_eq!(
+            dispatch(&request("POST", "/api/db/cancel"), &state).status,
+            409
+        );
+        assert!(!flag.load(Ordering::Relaxed));
+
+        // 검증·빌드 중에는 취소 신호를 보내고, 상태에 취소 가능 여부를 알린다.
+        state.updater.lock().unwrap().cancellable = true;
+        let status = dispatch(&request("GET", "/api/db/status"), &state);
+        assert!(String::from_utf8_lossy(&status.body).contains("\"cancellable\":true"));
+        assert_eq!(
+            dispatch(&request("POST", "/api/db/cancel"), &state).status,
+            202
+        );
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn audit_log_records_ids_only_for_batch_review_dict_and_export() {
+        let dir = std::env::temp_dir().join(format!(
+            "kaddr-ui-audit-{}-{}",
+            std::process::id(),
+            crate::audit::new_job_id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join(crate::audit::AUDIT_FILE);
+        let state = sample_state_with_audit(Some(AuditLog::new(log_path.clone())));
+        let post = |path: &str, query: &str, body: &str| {
+            dispatch(
+                &Request {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: query.into(),
+                    body: body.as_bytes().to_vec(),
+                },
+                &state,
+            )
+        };
+
+        let batch = post(
+            "/api/batch",
+            "mode=lines",
+            "가나다로 12
+가상구 없는길 999
+",
+        );
+        assert_eq!(batch.status, 200);
+        let body = String::from_utf8(batch.body).unwrap();
+        let job = body
+            .split("\"job_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_owned();
+        assert_eq!(job.len(), 16);
+
+        let review = format!(
+            r#"{{"event":"review","job":"{job}","src_row":"2","method":"candidate","before":"","after":"1199010100100020000000001","remembered":"0"}}"#
+        );
+        assert_eq!(post("/api/audit", "", &review).status, 200);
+        let export = format!(
+            r#"{{"event":"export","job":"{job}","format":"csv","rows":"2","manual_rows":"1"}}"#
+        );
+        assert_eq!(post("/api/audit", "", &export).status, 200);
+        // 정해지지 않은 사건·방법·형식은 받지 않는다.
+        assert_eq!(post("/api/audit", "", r#"{"event":"wipe"}"#).status, 400);
+        assert_eq!(
+            post(
+                "/api/audit",
+                "",
+                r#"{"event":"review","src_row":"1","method":"rewrite"}"#
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            post("/api/audit", "", r#"{"event":"export","format":"pdf"}"#).status,
+            400
+        );
+        assert_eq!(
+            post(
+                "/api/dict",
+                "",
+                r#"{"pattern":"가상구 본사","road_address":"가나다로 12"}"#
+            )
+            .status,
+            200
+        );
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        let events: Vec<&str> = text
+            .lines()
+            .map(|l| {
+                l.split("\"event\":\"")
+                    .nth(1)
+                    .unwrap()
+                    .split('"')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(events, ["batch", "review", "export", "dict_upsert"]);
+        assert!(text.lines().next().unwrap().contains("\"rows\":2"));
+        assert!(text.contains(&format!("\"job\":\"{job}\"")));
+        assert!(text.contains("\"after_mgmt_no\":\"1199010100100020000000001\""));
+        // 입력 주소·사전 패턴 같은 원문은 남기지 않는다.
+        assert!(!text.contains("가나다로"));
+        assert!(!text.contains("본사"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3387,7 +3851,7 @@ C003,가나다로 15-3
             "{r_header}"
         );
 
-        // 2. Content-Length > 16MB → 413 Payload Too Large
+        // 2. Content-Length가 업로드 상한을 넘으면 → 413 Payload Too Large
         let r_body = send_raw(
             b"POST /api/batch HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nContent-Length: 99999999\r\n\r\n",
         );
@@ -3407,6 +3871,158 @@ C003,가나다로 15-3
         // 5. 워커 패닉 가드가 패닉을 흡수하고 스레드를 살린다.
         assert!(!run_guarded(|| panic!("simulated worker panic")));
         assert!(run_guarded(|| {}));
+    }
+
+    /// 메모리 안에서 요청을 읽히는 가짜 소켓.
+    struct FakeStream {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for FakeStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for FakeStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn server_budgets_reject_busy_slow_oversized_and_overlong_requests() {
+        // 1. 무거운 요청 슬롯이 다 차면 파일 작업은 503, 단건 조회는 그대로 된다.
+        let state = sample_state();
+        let batch_req = Request {
+            method: "POST".into(),
+            path: "/api/batch".into(),
+            query: "mode=lines".into(),
+            body: "가나다로 12\n".as_bytes().to_vec(),
+        };
+        let a = state.try_heavy_slot().expect("slot 1");
+        let b = state.try_heavy_slot().expect("slot 2");
+        assert!(state.try_heavy_slot().is_none());
+        let busy = dispatch(&batch_req, &state);
+        assert_eq!(busy.status, 503);
+        assert!(String::from_utf8_lossy(&busy.body).contains("다른 파일 작업"));
+        let search = dispatch(
+            &Request {
+                method: "GET".into(),
+                path: "/api/search".into(),
+                query: "q=%EA%B0%80%EB%82%98%EB%8B%A4%EB%A1%9C%2012".into(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(search.status, 200);
+        drop(a);
+        assert_eq!(dispatch(&batch_req, &state).status, 200);
+        drop(b);
+        assert_eq!(*state.heavy_in_use.lock().unwrap(), 0);
+
+        // 2. 본문 상한은 경로별로 다르다: 파일 업로드는 32MB, 내보내기는 그보다 큰 본문을 받는다.
+        let head = |path: &str, len: usize| {
+            FakeStream {
+            input: io::Cursor::new(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nContent-Length: {len}\r\n\r\n"
+                )
+                .into_bytes(),
+            ),
+            output: Vec::new(),
+        }
+        };
+        let twenty_mb = 20 * 1024 * 1024;
+        assert!(matches!(
+            read_request(&mut head("/api/search", twenty_mb), "127.0.0.1"),
+            Err(ReadError::TooLarge(MAX_BODY_BYTES))
+        ));
+        assert!(matches!(
+            read_request(&mut head("/api/batch", MAX_UPLOAD_BYTES + 1), "127.0.0.1"),
+            Err(ReadError::TooLarge(MAX_UPLOAD_BYTES))
+        ));
+        // 헤더는 통과하고 본문을 기다리다 끝난다(가짜 소켓에 본문이 없다).
+        assert!(matches!(
+            read_request(&mut head("/api/export/xlsx", twenty_mb), "127.0.0.1"),
+            Err(ReadError::Io(_))
+        ));
+        assert!(matches!(
+            read_request(
+                &mut head("/api/export/xlsx", MAX_EXPORT_BODY_BYTES + 1),
+                "127.0.0.1"
+            ),
+            Err(ReadError::TooLarge(MAX_EXPORT_BODY_BYTES))
+        ));
+
+        // 3. 요청 수신 총시간이 지나면 더 읽지 않고 시간 초과로 끝낸다.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (mut server_side, _) = listener.accept().unwrap();
+        let mut late = DeadlineStream {
+            stream: &mut server_side,
+            deadline: Instant::now(),
+        };
+        let err = late.read(&mut [0u8; 8]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // 4. 대기열이 가득 차면 요청을 읽지 않고 503으로 돌려보낸다.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        reject_busy(server_side);
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
+
+        // 5. 셀 하나가 엑셀 셀 한도를 넘으면 위치와 함께 거절한다.
+        let long_cell = format!(
+            "id,address\n1,\"{}\"\n",
+            "가".repeat(excel::MAX_CELL_CHARS + 1)
+        );
+        let resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=csv&col=1&header=1".into(),
+                body: long_cell.into_bytes(),
+            },
+            &state,
+        );
+        assert_eq!(resp.status, 400);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(
+            body.contains("CSV 2행") && body.contains("셀 길이"),
+            "{body}"
+        );
+
+        // 6. 주소 칸이 검색 한도보다 길면 해석하지 않고 행을 `없음`으로 남긴다.
+        let long_query = format!(
+            "가나다로 12 {}\n",
+            "가상구".repeat(kaddr_core::MAX_INPUT_CHARS)
+        );
+        let resp = dispatch(
+            &Request {
+                method: "POST".into(),
+                path: "/api/batch".into(),
+                query: "mode=lines".into(),
+                body: long_query.into_bytes(),
+            },
+            &state,
+        );
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(
+            body.contains("\"not_found\":1") && body.contains("너무 깁니다"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -3865,6 +4481,8 @@ Sec-Fetch-Site: same-origin
             from_cache: true,
             allowed_host: "127.0.0.1".to_owned(),
             updater: Mutex::new(UpdateManager::default()),
+            heavy_in_use: Mutex::new(0),
+            audit: None,
         });
 
         // 1. 존재하지 않는 폴더 및 파일 경로 거절 (400)
@@ -4160,6 +4778,8 @@ Sec-Fetch-Site: same-origin
             from_cache: true,
             allowed_host: "127.0.0.1".to_string(),
             updater: Mutex::new(UpdateManager::default()),
+            heavy_in_use: Mutex::new(0),
+            audit: None,
         });
         let text = std::fs::read_to_string(&set_path).expect("set");
         let inputs: Vec<&str> = text
@@ -4643,6 +5263,8 @@ Sec-Fetch-Site: same-origin
             from_cache: false,
             allowed_host: "127.0.0.1".to_owned(),
             updater: Mutex::new(UpdateManager::default()),
+            heavy_in_use: Mutex::new(0),
+            audit: None,
         });
 
         let expected_bkey = "1199020100100010000000001";

@@ -57,6 +57,17 @@ use tokenize::{
 /// 결과에 담는 후보의 최대 수. 전체 후보 수는 [`MatchResult::total`]에 있다.
 pub const MAX_CANDIDATES: usize = 10;
 
+/// 검색할 입력의 최대 글자 수. 이보다 긴 입력은 해석하지 않고 `없음`으로 돌려준다.
+///
+/// 주소 한 줄은 비고를 붙여도 수백 자를 넘지 않는다. 붙여 쓴 지역 이름을 나누는 탐색은 토큰 길이에 비례해
+/// 깊어지므로, 비정상적으로 긴 셀(로그·본문을 붙여 넣은 경우)이 검색 시간과 스택을 독차지하지 않게 막는다.
+pub const MAX_INPUT_CHARS: usize = 500;
+
+/// 입력이 [`MAX_INPUT_CHARS`]를 넘는지. 바이트 길이로 먼저 걸러 짧은 입력은 글자를 세지 않는다.
+fn exceeds_input_limit(input: &str) -> bool {
+    input.len() > MAX_INPUT_CHARS && input.chars().count() > MAX_INPUT_CHARS
+}
+
 /// 찾은 결과의 상태.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
@@ -238,6 +249,14 @@ impl AddressDb {
     /// 보정 도구(`kaddr-eval calibrate`)가 표를 만들 때 쓰는 내부용 진입점이다.
     #[doc(hidden)]
     pub fn search_with_signals(&self, input: &str) -> (MatchResult<'_>, Option<ConfidenceKey>) {
+        if exceeds_input_limit(input) {
+            let (mut result, _) = self.search_with_signals("");
+            result.reason = Some(format!(
+                "입력이 너무 깁니다 ({}자). 주소는 {MAX_INPUT_CHARS}자까지 해석합니다",
+                input.chars().count()
+            ));
+            return (result, None);
+        }
         let mut explanation = Vec::new();
         let (cleaned, postal_code) = noise::clean_input_with_postal(input, &mut explanation);
         let source = cleaned.as_deref().unwrap_or(input);

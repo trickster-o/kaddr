@@ -4,17 +4,19 @@
 //! 2. 새 DB 적재·색인 및 실제 건수 대조
 //! 3. 기준일 역행 경고 및 이전 DB 대비 건물 추가·폐지·변경, 사용자 사전 영향 미리 보기
 //! 4. 대상 캐시와 같은 폴더의 임시 파일에 v4 캐시 기록 → 다시 로드해 체크섬·건수 검증
-//! 5. 기존 캐시를 `<캐시>.prev`에 보관한 뒤 원자적으로 교체(실패 시 기존 캐시 복원)
-//! 6. `<캐시>.prev`를 다시 로드해 검증한 뒤 한 번에 되돌리기
+//! 5. 기존 캐시를 `<캐시>.prev`에 보관한 뒤 원자적으로 교체(실패 시 기존 캐시 복원).
+//!    그 전 백업은 `<캐시>.prev2`로 한 세대 더 남긴다.
+//! 6. 백업을 다시 로드해 검증한 뒤 한 번에 되돌리기
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use kaddr_core::{
-    AddressDb, CacheMeta, CountVerification, DbDiff, ManifestLoad, is_older_base_date,
+    AddressDb, CacheMeta, CountVerification, DbDiff, ManifestLoad, Stats, is_older_base_date,
     load_manifest_from_dir, verify_counts,
 };
 
@@ -22,12 +24,36 @@ use crate::dict::{self, DictImpact, UserDict};
 
 static SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 보관하는 백업 세대 수 (`.prev`, `.prev2`).
+pub const BACKUP_GENERATIONS: u8 = 2;
+
 /// 기존 캐시 백업 파일 경로 (`<캐시>.prev`).
 pub fn backup_path_for(cache_path: &Path) -> PathBuf {
+    backup_path_generation(cache_path, 1)
+}
+
+/// `generation`번째 백업 파일 경로. 1은 `<캐시>.prev`(가장 최근), 2는 `<캐시>.prev2`.
+pub fn backup_path_generation(cache_path: &Path, generation: u8) -> PathBuf {
     let mut os = cache_path.as_os_str().to_os_string();
-    os.push(".prev");
+    if generation <= 1 {
+        os.push(".prev");
+    } else {
+        os.push(format!(".prev{generation}"));
+    }
     PathBuf::from(os)
 }
+
+/// 사용자가 DB 검증·빌드를 취소했음을 나타내는 오류. `anyhow::Error::is::<Cancelled>()`로 구분한다.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DB 검증·빌드를 취소했습니다")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 /// 백업 캐시 요약 정보 (헤더만 빠르게 읽어 확인).
 #[derive(Debug, Clone)]
@@ -76,8 +102,11 @@ pub struct StagedUpdate {
     tmp_path: PathBuf,
     target_cache: PathBuf,
     committed: bool,
-    /// 재로드·체크섬·건수 검증을 통과한 새 DB
-    pub verified_db: AddressDb,
+    /// 재로드·체크섬·건수 검증을 통과한 새 DB. [`StagedUpdate::release_memory`] 뒤에는 `None`이며
+    /// 교체할 때 임시 캐시에서 다시 읽는다.
+    verified_db: Option<AddressDb>,
+    /// 검증을 통과한 새 DB의 건수
+    pub stats: Stats,
     /// 새 캐시 헤더 메타데이터
     pub meta: CacheMeta,
     /// 새 캐시 파일 크기 (바이트)
@@ -115,8 +144,37 @@ pub fn prepare_update(
     current_db: Option<&AddressDb>,
     user_dict: Option<&UserDict>,
     force: bool,
+    on_progress: impl FnMut(&str, u8),
+) -> Result<StagedUpdate> {
+    let never = AtomicBool::new(false);
+    prepare_update_cancellable(
+        source_dir,
+        target_cache,
+        current_db,
+        user_dict,
+        force,
+        &never,
+        on_progress,
+    )
+}
+
+/// [`prepare_update`]와 같고, `cancel`이 켜지면 다음 단계로 넘어가기 전에 멈추고
+/// [`Cancelled`] 오류를 돌려준다. 그때까지 쓴 임시 캐시 파일은 지운다.
+pub fn prepare_update_cancellable(
+    source_dir: &Path,
+    target_cache: &Path,
+    current_db: Option<&AddressDb>,
+    user_dict: Option<&UserDict>,
+    force: bool,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(&str, u8),
 ) -> Result<StagedUpdate> {
+    let check_cancel = || -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    };
     on_progress("폴더와 자료건수 파일 확인 중", 5);
     let canon_dir = validate_source_dir(source_dir)?;
 
@@ -156,6 +214,7 @@ pub fn prepare_update(
         }
     };
 
+    check_cancel()?;
     on_progress("새 주소DB 원본 파일 적재 중", 15);
     let t_load = Instant::now();
     let (mut new_db, load_report) = AddressDb::load_dir_with_report(&canon_dir)
@@ -179,11 +238,13 @@ pub fn prepare_update(
         );
     }
 
+    check_cancel()?;
     on_progress("검색 색인 구축 중", 45);
     let t_index = Instant::now();
     new_db.build_index();
     let index_secs = t_index.elapsed().as_secs_f64();
 
+    check_cancel()?;
     on_progress("자료건수 대조 중", 60);
     let verification = if let Some(ref m) = manifest {
         let ver = verify_counts(&new_db, m, Some(&load_report));
@@ -209,10 +270,12 @@ pub fn prepare_update(
         }
     }
 
+    check_cancel()?;
     on_progress("갱신 영향 미리 보기 계산 중", 70);
     let diff = current_db.map(|cur| cur.diff(&new_db));
     let dict_impact = user_dict.map(|d| dict::inspect_impact(current_db, &new_db, d));
 
+    check_cancel()?;
     on_progress("임시 파일에 캐시 v4 기록 중", 80);
     if let Some(parent) = target_cache.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
@@ -239,6 +302,10 @@ pub fn prepare_update(
 
     // 원본 적재 메모리를 먼저 해제해 재로드 시 메모리 피크를 줄인다.
     drop(new_db);
+    if let Err(err) = check_cancel() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     on_progress("임시 캐시 다시 로드 및 체크섬·건수 검증 중", 92);
     let t_verify = Instant::now();
@@ -270,12 +337,18 @@ pub fn prepare_update(
         }
     }
 
+    if let Err(err) = check_cancel() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
     on_progress("검증 완료 — 교체 준비됨", 100);
     Ok(StagedUpdate {
         tmp_path,
         target_cache: target_cache.to_path_buf(),
         committed: false,
-        verified_db,
+        stats: verified_db.stats(),
+        verified_db: Some(verified_db),
         meta: written_meta,
         file_size,
         warnings,
@@ -290,11 +363,21 @@ pub fn prepare_update(
 }
 
 impl StagedUpdate {
+    /// 검증한 새 DB를 메모리에서 내려놓는다. 미리 보기를 띄워 두고 사용자의 교체 결정을 기다리는 동안
+    /// 새 DB(전국 기준 1GB 이상)를 들고 있지 않게 한다. 교체할 때 임시 캐시를 다시 읽어 검증한다.
+    pub fn release_memory(&mut self) {
+        self.verified_db = None;
+    }
+
     /// 검증된 임시 캐시를 본 캐시 위치로 교체한다.
     ///
-    /// 기존 캐시가 있으면 먼저 `<캐시>.prev`로 보관한 뒤 교체하며,
+    /// 기존 캐시가 있으면 먼저 `<캐시>.prev`로 보관한 뒤 교체하며(그 전 백업은 `<캐시>.prev2`로 옮긴다),
     /// 마지막 이름 바꾸기에 실패하면 기존 캐시와 이전 백업을 원래대로 복원한다.
     pub fn commit(mut self) -> Result<(AddressDb, Option<PathBuf>)> {
+        let new_db = match self.verified_db.take() {
+            Some(db) => db,
+            None => self.reload_verified()?,
+        };
         let backup_path = backup_path_for(&self.target_cache);
         let had_existing = self.target_cache.exists();
 
@@ -339,8 +422,12 @@ impl StagedUpdate {
                 });
             }
 
+            // 이전 백업은 한 세대 뒤(`.prev2`)로 남긴다. 옮기지 못하면 지운다.
             if let Some(stash) = old_backup_stash {
-                let _ = fs::remove_file(&stash);
+                let older = backup_path_generation(&self.target_cache, 2);
+                if fs::rename(&stash, &older).is_err() {
+                    let _ = fs::remove_file(&stash);
+                }
             }
             Some(backup_path)
         } else {
@@ -354,7 +441,21 @@ impl StagedUpdate {
         };
 
         self.committed = true;
-        Ok((std::mem::take(&mut self.verified_db), backup_created))
+        Ok((new_db, backup_created))
+    }
+
+    /// 메모리에서 내려놓은 새 DB를 임시 캐시에서 다시 읽고, 검증 때와 같은 내용인지 확인한다.
+    fn reload_verified(&self) -> Result<AddressDb> {
+        let db = AddressDb::load_cache(&self.tmp_path).with_context(|| {
+            format!(
+                "검증해 둔 임시 캐시를 다시 읽지 못했습니다. 검증을 다시 실행해 주세요: {}",
+                self.tmp_path.display()
+            )
+        })?;
+        if db.stats() != self.stats || db.meta().body_checksum != self.meta.body_checksum {
+            bail!("검증한 뒤 임시 캐시가 바뀌었습니다. 검증을 다시 실행해 주세요");
+        }
+        Ok(db)
     }
 }
 
@@ -362,7 +463,19 @@ impl StagedUpdate {
 ///
 /// 되돌린 뒤에도 직전 캐시가 `.prev`에 남으므로 필요하면 다시 앞으로 돌릴 수 있다.
 pub fn rollback_cache(target_cache: &Path) -> Result<(AddressDb, PathBuf)> {
-    let backup_path = backup_path_for(target_cache);
+    rollback_cache_generation(target_cache, 1)
+}
+
+/// `generation`번째 백업(1: `.prev`, 2: `.prev2`)을 검증한 뒤 현재 캐시와 맞바꿔 되돌린다.
+/// 현재 캐시는 그 백업 자리에 남는다.
+pub fn rollback_cache_generation(
+    target_cache: &Path,
+    generation: u8,
+) -> Result<(AddressDb, PathBuf)> {
+    if generation == 0 || generation > BACKUP_GENERATIONS {
+        bail!("백업 세대는 1부터 {BACKUP_GENERATIONS}까지 지정할 수 있습니다");
+    }
+    let backup_path = backup_path_generation(target_cache, generation);
     if !backup_path.is_file() {
         bail!(
             "되돌릴 이전 캐시 백업 파일이 없습니다: {}",
@@ -721,6 +834,120 @@ mod tests {
             AddressDb::load_cache(&cache_path).unwrap().base_date(),
             Some("2026-10-31")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `root` 안에 남은 캐시 관련 파일 이름(`kaddr.idx`로 시작) 목록
+    fn cache_files(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("kaddr.idx"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn cancel_released_staging_and_two_backup_generations() {
+        let root = std::env::temp_dir().join(format!(
+            "kaddr-update-gen-{}-{}",
+            std::process::id(),
+            SWAP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (prev_dir, next_dir) = make_two_month_fixtures(&root);
+        let cache_path = root.join("kaddr.idx");
+
+        // 1. 시작 전에 취소하면 아무 파일도 만들지 않는다.
+        let cancelled = AtomicBool::new(true);
+        let err = prepare_update_cancellable(
+            &prev_dir,
+            &cache_path,
+            None,
+            None,
+            false,
+            &cancelled,
+            |_, _| {},
+        )
+        .err()
+        .expect("cancelled");
+        assert!(err.is::<Cancelled>());
+        assert!(cache_files(&root).is_empty());
+
+        // 임시 캐시를 쓰는 단계에서 취소하면 쓴 임시 파일을 지우고 멈춘다.
+        let cancel = AtomicBool::new(false);
+        let err = prepare_update_cancellable(
+            &prev_dir,
+            &cache_path,
+            None,
+            None,
+            false,
+            &cancel,
+            |_, pct| {
+                if pct >= 80 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .err()
+        .expect("cancelled");
+        assert!(err.is::<Cancelled>());
+        assert!(cache_files(&root).is_empty(), "{:?}", cache_files(&root));
+
+        // 2. 새 DB를 메모리에서 내려놓은 뒤에도 교체할 수 있다(임시 캐시를 다시 읽는다).
+        // 기준일이 없는 세 번째 DB는 자료건수 파일을 뺀 사본으로 만든다.
+        let unknown_dir = root.join("month_unknown");
+        fs::create_dir_all(&unknown_dir).unwrap();
+        for entry in fs::read_dir(&prev_dir).unwrap() {
+            let p = entry.unwrap().path();
+            let name = p.file_name().unwrap().to_owned();
+            if !name.to_string_lossy().contains("자료건수") {
+                fs::copy(&p, unknown_dir.join(name)).unwrap();
+            }
+        }
+        let mut current: Option<AddressDb> = None;
+        for (dir, force) in [(&prev_dir, false), (&next_dir, false), (&unknown_dir, true)] {
+            let mut staged =
+                prepare_update(dir, &cache_path, current.as_ref(), None, force, |_, _| {}).unwrap();
+            staged.release_memory();
+            let (db, _) = staged.commit().unwrap();
+            current = Some(db);
+        }
+        let base_of = |p: &Path| AddressDb::read_cache_meta(p).unwrap().base_date;
+        assert_eq!(base_of(&cache_path), None);
+        assert_eq!(
+            base_of(&backup_path_generation(&cache_path, 1)).as_deref(),
+            Some("2026-11-30")
+        );
+        assert_eq!(
+            base_of(&backup_path_generation(&cache_path, 2)).as_deref(),
+            Some("2026-10-31")
+        );
+
+        // 3. 검증한 뒤 임시 캐시가 바뀌었으면 교체하지 않는다.
+        let mut tampered = prepare_update(
+            &next_dir,
+            &cache_path,
+            current.as_ref(),
+            None,
+            false,
+            |_, _| {},
+        )
+        .unwrap();
+        tampered.release_memory();
+        fs::write(&tampered.tmp_path, b"broken").unwrap();
+        assert!(tampered.commit().is_err());
+        assert_eq!(base_of(&cache_path), None);
+
+        // 4. 두 세대 전 백업으로도 되돌릴 수 있고, 현재 캐시는 그 자리에 남는다.
+        let (rolled, kept) = rollback_cache_generation(&cache_path, 2).unwrap();
+        assert_eq!(rolled.base_date(), Some("2026-10-31"));
+        assert_eq!(kept, backup_path_generation(&cache_path, 2));
+        assert_eq!(base_of(&kept), None);
+        assert!(rollback_cache_generation(&cache_path, 3).is_err());
+        assert!(rollback_cache_generation(&cache_path, 0).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

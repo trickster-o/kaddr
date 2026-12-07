@@ -16,6 +16,20 @@ const MAX_ENTRY_UNCOMPRESSED: usize = 32 * 1024 * 1024;
 pub const MAX_COLS: usize = 512;
 /// `xl/sharedStrings.xml`에서 허용하는 최대 공유 문자열 수.
 pub const MAX_SHARED_STRINGS: usize = 500_000;
+/// 셀 하나의 최대 글자 수. 엑셀이 셀에 담을 수 있는 한도와 같다.
+pub const MAX_CELL_CHARS: usize = 32_767;
+/// `.xlsx`를 펼쳐 담는 셀 문자열의 총 바이트 한도. 공유 문자열을 셀마다 복제하므로
+/// 파일 크기보다 훨씬 커질 수 있는 시트를 막는다.
+pub const MAX_TABLE_BYTES: usize = 256 * 1024 * 1024;
+
+/// 셀이 [`MAX_CELL_CHARS`]를 넘으면 글자 수를 돌려준다. 바이트 길이로 먼저 걸러 짧은 셀은 세지 않는다.
+pub fn overlong_cell_chars(cell: &str) -> Option<usize> {
+    if cell.len() <= MAX_CELL_CHARS {
+        return None;
+    }
+    let n = cell.chars().count();
+    (n > MAX_CELL_CHARS).then_some(n)
+}
 
 /// 업로드된 바이트가 `.xlsx`(ZIP) 파일인지 판별한다.
 pub fn is_xlsx_bytes(bytes: &[u8]) -> bool {
@@ -878,6 +892,7 @@ fn parse_worksheet(
     let mut total_non_empty = 0usize;
     let mut max_cols = 0usize;
     let mut truncated = false;
+    let mut table_bytes = 0usize;
 
     let mut rest = xml;
     while let Some(pos) = rest.find("<row") {
@@ -1006,6 +1021,23 @@ fn parse_worksheet(
             }
             if cells.len() <= col_idx {
                 cells.resize(col_idx + 1, String::new());
+            }
+            if !beyond_max_rows {
+                if let Some(n) = overlong_cell_chars(&value) {
+                    let loc = cell_ref
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{}{row_no}", col_index_to_letters(col_idx)));
+                    return Err(format!(
+                        "엑셀 {row_no}행 {loc} 셀 길이({n}자)가 지원 한도({MAX_CELL_CHARS}자)를 넘었습니다"
+                    ));
+                }
+                table_bytes += value.len();
+                if table_bytes > MAX_TABLE_BYTES {
+                    return Err(format!(
+                        "엑셀 시트를 펼친 내용이 지원 한도({}MB)를 넘었습니다 ({row_no}행에서 중단). 파일을 나눠 주세요",
+                        MAX_TABLE_BYTES / (1024 * 1024)
+                    ));
+                }
             }
             // 원본 셀 값의 앞뒤 공백과 줄바꿈은 내보내기 보존을 위해 그대로 유지한다.
             cells[col_idx] = value;
@@ -1204,6 +1236,25 @@ mod tests {
             idx_err.contains("3행") && idx_err.contains("B3"),
             "{idx_err}"
         );
+    }
+
+    #[test]
+    fn rejects_overlong_cell_but_only_in_rows_that_are_kept() {
+        let long = "가".repeat(MAX_CELL_CHARS + 1);
+        let sheet = format!(
+            r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>가나다로 12</t></is></c></row><row r="2"><c r="C2" t="inlineStr"><is><t>{long}</t></is></c></row></sheetData></worksheet>"#
+        );
+        let bytes = build_custom_xlsx(&[("시트1", &sheet)], None);
+        let err = read_xlsx_rows(&bytes, None, 10)
+            .err()
+            .expect("overlong cell must fail");
+        assert!(
+            err.contains("2행") && err.contains("C2") && err.contains("셀 길이"),
+            "{err}"
+        );
+        // 결과에 담지 않는 행은 개수만 센다.
+        let counted = read_xlsx_rows(&bytes, None, 1).unwrap();
+        assert_eq!(counted.total_non_empty_rows, 2);
     }
 
     #[test]

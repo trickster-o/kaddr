@@ -13,6 +13,7 @@ use kaddr_core::{
     AddressDb, DbDiff, MatchResult, RoadQuery, Status, Suggestion, check_dir, parse_building_number,
 };
 
+mod audit;
 mod dict;
 mod excel;
 mod ui;
@@ -96,7 +97,7 @@ enum Command {
         /// `[자료건수]` 파일이 없거나 형식을 읽지 못해도 경고만 내고 계속 진행합니다
         #[arg(long)]
         force: bool,
-        /// 영향을 함께 점검할 로컬 사용자 사전 파일 (생략하면 캐시 옆의 kaddr-dict.tsv 자동 확인)
+        /// 영향을 함께 점검할 로컬 사용자 사전 파일 (생략하면 사용자 데이터 폴더의 kaddr-dict.tsv 자동 확인)
         #[arg(long)]
         dict: Option<PathBuf>,
     },
@@ -104,6 +105,9 @@ enum Command {
     Rollback {
         /// 되돌릴 캐시 파일 경로 (예: data/kaddr.idx)
         cache: PathBuf,
+        /// 되돌릴 백업 세대 (1: 직전 백업 .prev, 2: 그 전 백업 .prev2)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+        generation: u8,
     },
     /// 주소 문자열로 찾습니다. 약칭·옛 이름, 행정동, 붙여 쓰기, 지번, 건물명, 상세주소(동·층·호)를 읽습니다.
     ///
@@ -168,9 +172,15 @@ enum Command {
         /// 시작할 때 기본 브라우저를 자동으로 열지 않습니다
         #[arg(long)]
         no_open: bool,
-        /// 로컬 사용자 사전 파일 경로 (생략하면 DB 옆의 kaddr-dict.tsv 사용)
+        /// 로컬 사용자 사전 파일 경로 (생략하면 사용자 데이터 폴더의 kaddr-dict.tsv 사용. Windows는 %LOCALAPPDATA%\kaddr)
         #[arg(long)]
         dict: Option<PathBuf>,
+        /// 감사 기록(JSONL) 파일 경로 (생략하면 사용자 데이터 폴더의 kaddr-audit.jsonl)
+        #[arg(long, conflicts_with = "no_audit_log")]
+        audit_log: Option<PathBuf>,
+        /// 감사 기록을 남기지 않습니다
+        #[arg(long)]
+        no_audit_log: bool,
     },
 }
 
@@ -186,7 +196,7 @@ fn main() -> Result<()> {
             force,
             dict,
         } => update_cache(db, cache, preview, force, dict),
-        Command::Rollback { cache } => rollback_cmd(cache),
+        Command::Rollback { cache, generation } => rollback_cmd(cache, generation),
         Command::Search {
             db,
             address,
@@ -223,7 +233,16 @@ fn main() -> Result<()> {
             port,
             no_open,
             dict,
-        } => run_ui(db, host, port, !no_open, dict),
+            audit_log,
+            no_audit_log,
+        } => run_ui(
+            db,
+            host,
+            port,
+            !no_open,
+            dict,
+            (!no_audit_log).then_some(audit_log),
+        ),
     }
 }
 
@@ -233,6 +252,7 @@ fn run_ui(
     port: u16,
     open_browser: bool,
     dict_path: Option<PathBuf>,
+    audit_path: Option<Option<PathBuf>>,
 ) -> Result<()> {
     let started = Instant::now();
     let (db, from_cache) = load(&db_path, false)?;
@@ -241,7 +261,17 @@ fn run_ui(
         db.build_index();
         eprintln!("색인: {:.2}초", idx_started.elapsed().as_secs_f64());
     }
-    let resolved_dict = dict_path.unwrap_or_else(|| dict::UserDict::default_path_for(&db_path));
+    let resolved_dict = dict_path.unwrap_or_else(|| default_dict_path(&db_path));
+    // 감사 기록은 따로 정하지 않으면 사용자 데이터 폴더(없으면 사전 파일 옆)에 둔다.
+    let audit_log = audit_path.map(|explicit| {
+        let path = explicit.unwrap_or_else(|| {
+            dict::app_data_dir()
+                .or_else(|| resolved_dict.parent().map(Path::to_path_buf))
+                .unwrap_or_default()
+                .join(audit::AUDIT_FILE)
+        });
+        audit::AuditLog::new(path)
+    });
     let user_dict = dict::UserDict::load(resolved_dict)?;
     if let Some(warning) = dict::inactive_warning(&db, &user_dict) {
         eprintln!("{warning}");
@@ -263,8 +293,18 @@ fn run_ui(
             cache_path: from_cache.then_some(db_path),
             from_cache,
             load_ms,
+            audit_log,
         },
     )
+}
+
+/// `--dict`를 주지 않았을 때의 사전 경로(사용자 데이터 폴더). 안내문이 있으면 표준 오류로 알린다.
+fn default_dict_path(db_path: &Path) -> PathBuf {
+    let (path, note) = dict::resolve_default_path(db_path);
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    path
 }
 
 fn load(path: &Path, quiet: bool) -> Result<(AddressDb, bool)> {
@@ -366,7 +406,7 @@ fn update_cache(
     let resolved_dict = match dict_path {
         Some(p) => Some(dict::UserDict::load(p)?),
         None => {
-            let default_p = dict::UserDict::default_path_for(&cache);
+            let default_p = default_dict_path(&cache);
             if default_p.is_file() {
                 Some(dict::UserDict::load(default_p)?)
             } else {
@@ -411,8 +451,8 @@ fn update_cache(
     Ok(())
 }
 
-fn rollback_cmd(cache: PathBuf) -> Result<()> {
-    let (restored, backup_path) = update::rollback_cache(&cache)?;
+fn rollback_cmd(cache: PathBuf, generation: u8) -> Result<()> {
+    let (restored, backup_path) = update::rollback_cache_generation(&cache, generation)?;
     let s = restored.stats();
     println!(
         "되돌리기 완료: {} (기준일 {}, 캐시 v{})",

@@ -59,7 +59,7 @@ impl AddressDb {
     pub fn autocomplete(&self, input: &str, limit: usize) -> Vec<AddressEntry<'_>> {
         let trimmed = input.trim();
         let limit = limit.min(20);
-        if limit == 0 || trimmed.chars().count() < 2 {
+        if limit == 0 || trimmed.chars().count() < 2 || super::exceeds_input_limit(trimmed) {
             return Vec::new();
         }
 
@@ -387,7 +387,7 @@ impl AddressDb {
     /// 반환 목록은 자동 확정용이 아니라 사용자 선택·검토용 참고 후보다.
     /// 주소 단서가 부족하거나 `limit == 0`이면 빈 벡터를 돌려준다.
     pub fn suggest(&self, input: &str, limit: usize) -> Vec<Suggestion<'_>> {
-        if limit == 0 || input.trim().is_empty() {
+        if limit == 0 || input.trim().is_empty() || super::exceeds_input_limit(input) {
             return Vec::new();
         }
         let mut dummy_exp = Vec::new();

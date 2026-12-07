@@ -5,16 +5,25 @@
 //! 다음 단건 조회·일괄 정제(`kaddr search --dict`, `kaddr ui`)에서 자동으로 재사용한다.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kaddr_core::parse::decode;
 use kaddr_core::{AddressDb, AddressEntry, Detail, Status};
 
 const HEADER: &str = "pattern\tmgmt_no\troad_address\tdetail\tnote";
+/// 사전 파일 이름
+pub const DICT_FILE: &str = "kaddr-dict.tsv";
+/// 다른 프로세스가 잡은 사전 잠금을 기다리는 최대 시간
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// 이보다 오래된 잠금 파일은 비정상 종료로 남은 것으로 보고 지운다.
+/// 정상 잠금은 파일 하나를 다시 쓰는 동안(수 밀리초)만 유지된다.
+const LOCK_STALE: Duration = Duration::from_secs(60);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 사용자 사전 한 항목.
@@ -132,16 +141,16 @@ impl UserDict {
         Ok(dict)
     }
 
-    /// DB 경로를 기준으로 기본 사전 경로(`<폴더>/kaddr-dict.tsv`)를 계산한다.
-    pub fn default_path_for(db_path: &Path) -> PathBuf {
+    /// 이전 버전이 쓰던 사전 경로(주소DB 옆 `<폴더>/kaddr-dict.tsv`).
+    pub fn legacy_path_for(db_path: &Path) -> PathBuf {
         if db_path.is_dir() {
-            db_path.join("kaddr-dict.tsv")
+            db_path.join(DICT_FILE)
         } else {
             db_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
-                .join("kaddr-dict.tsv")
+                .join(DICT_FILE)
         }
     }
 
@@ -199,10 +208,22 @@ impl UserDict {
         }
     }
 
+    /// 메모리에서만 항목을 지운다. 지운 항목이 있으면 `true`.
+    fn remove_in_memory(&mut self, key: &str) -> bool {
+        let Some(idx) = self.by_key.remove(key) else {
+            return false;
+        };
+        self.entries.remove(idx);
+        self.by_key.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            self.by_key.insert(Self::normalize_key(&e.pattern), i);
+        }
+        true
+    }
+
     /// 항목을 추가하거나 같은 패턴을 갱신하고 디스크에 원자적으로 저장한다.
     /// 같은 패턴의 이전 항목이 있었으면 돌려준다(되돌리기용).
     ///
-    /// 바꾼 사본을 먼저 저장하고, 저장에 성공했을 때만 메모리 사전에 반영한다.
     /// 저장에 실패하면 현재 사전은 바뀌지 않는다.
     pub fn upsert(&mut self, entry: DictEntry) -> Result<Option<DictEntry>> {
         let key = Self::normalize_key(&entry.pattern);
@@ -212,31 +233,37 @@ impl UserDict {
         if entry.mgmt_no.is_empty() && entry.road_address.is_empty() {
             anyhow::bail!("연결할 표준 주소 또는 건물관리번호가 필요합니다");
         }
-        let mut next = self.clone();
-        let previous = next.insert_in_memory(entry);
-        next.save()?;
-        *self = next;
-        Ok(previous)
+        self.modify(|dict| {
+            let previous = dict.insert_in_memory(entry);
+            (previous, true)
+        })
     }
 
     /// 패턴에 해당하는 항목을 삭제하고 디스크에 저장한다. 삭제된 항목이 있으면 `true`.
     /// 저장에 실패하면 현재 사전은 바뀌지 않는다.
     pub fn remove(&mut self, pattern: &str) -> Result<bool> {
         let key = Self::normalize_key(pattern);
-        if !self.by_key.contains_key(&key) {
-            return Ok(false);
+        self.modify(|dict| {
+            let removed = dict.remove_in_memory(&key);
+            (removed, removed)
+        })
+    }
+
+    /// 사전을 고친다. 파일에 연결된 사전이면 잠금을 잡고 디스크에서 다시 읽은 뒤 바꾸고 저장하므로,
+    /// 다른 프로세스(다른 GUI 창, CLI)가 그사이 저장한 항목을 덮어쓰지 않는다.
+    /// `change`는 결과와 저장이 필요한지를 돌려준다. 저장에 성공했을 때만 메모리 사전을 바꾼다.
+    fn modify<T>(&mut self, change: impl FnOnce(&mut UserDict) -> (T, bool)) -> Result<T> {
+        let Some(path) = self.path.clone() else {
+            return Ok(change(self).0);
+        };
+        let _lock = DictLock::acquire(&path)?;
+        let mut next = Self::load(path)?;
+        let (out, changed) = change(&mut next);
+        if changed {
+            next.save()?;
         }
-        let mut next = self.clone();
-        if let Some(idx) = next.by_key.remove(&key) {
-            next.entries.remove(idx);
-        }
-        next.by_key.clear();
-        for (i, e) in next.entries.iter().enumerate() {
-            next.by_key.insert(Self::normalize_key(&e.pattern), i);
-        }
-        next.save()?;
         *self = next;
-        Ok(true)
+        Ok(out)
     }
 
     /// 입력 주소와 일치하는 사용자 사전 항목을 찾는다.
@@ -364,38 +391,218 @@ impl UserDict {
         out
     }
 
+    /// 사전 내용을 가리키는 짧은 버전 값(내용의 FNV-1a 64비트 해시, 16진수 16자리).
+    /// 내용이 같으면 같고, 항목이 하나라도 바뀌면 달라진다. 감사 기록에 쓴다.
+    pub fn revision(&self) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in self.to_tsv().bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+
     fn save(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("사전 폴더를 만들지 못했습니다: {}", parent.display()))?;
-        }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
-        let tmp_path = PathBuf::from(tmp_os);
+        write_private_atomic(path, self.to_tsv().as_bytes())
+            .with_context(|| format!("사용자 사전을 저장하지 못했습니다: {}", path.display()))
+    }
+}
 
-        let content = self.to_tsv();
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.flush()
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err)
-                .with_context(|| format!("사용자 사전을 저장하지 못했습니다: {}", path.display()));
+/// 사용자별 앱 데이터 폴더(`kaddr` 하위 폴더). 찾지 못하면 `None`.
+///
+/// - Windows: `%LOCALAPPDATA%\kaddr`
+/// - macOS: `~/Library/Application Support/kaddr`
+/// - 그 밖: `$XDG_DATA_HOME/kaddr` 또는 `~/.local/share/kaddr`
+pub fn app_data_dir() -> Option<PathBuf> {
+    app_data_dir_from(|key| std::env::var_os(key))
+}
+
+fn app_data_dir_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let abs = |key: &str| {
+        var(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = if cfg!(windows) {
+        abs("LOCALAPPDATA").or_else(|| abs("APPDATA"))
+    } else if cfg!(target_os = "macos") {
+        abs("HOME").map(|home| home.join("Library").join("Application Support"))
+    } else {
+        abs("XDG_DATA_HOME").or_else(|| abs("HOME").map(|home| home.join(".local").join("share")))
+    };
+    base.map(|b| b.join("kaddr"))
+}
+
+/// `--dict`를 주지 않았을 때 쓸 사전 경로와, 사용자에게 알릴 안내문을 정한다.
+///
+/// 사용자별 앱 데이터 폴더의 [`DICT_FILE`]을 쓴다. 이전 버전이 주소DB 옆에 둔 사전이 있고
+/// 새 위치에는 아직 없으면 새 위치로 복사한다. 이전 파일은 지우지 않고 안내만 한다.
+pub fn resolve_default_path(db_path: &Path) -> (PathBuf, Option<String>) {
+    resolve_default_path_in(app_data_dir().as_deref(), db_path)
+}
+
+fn resolve_default_path_in(app_dir: Option<&Path>, db_path: &Path) -> (PathBuf, Option<String>) {
+    let legacy = UserDict::legacy_path_for(db_path);
+    let Some(app_dir) = app_dir else {
+        let note = format!(
+            "참고: 사용자 데이터 폴더를 찾지 못해 주소DB 옆 사전 파일을 씁니다: {}",
+            legacy.display()
+        );
+        return (legacy, Some(note));
+    };
+    let path = app_dir.join(DICT_FILE);
+    if path == legacy || !legacy.is_file() {
+        return (path, None);
+    }
+    if path.exists() {
+        let note = format!(
+            "참고: 주소DB 옆의 이전 사전 파일은 쓰지 않습니다. 지금 쓰는 사전은 {}입니다. 이전 파일이 필요 없으면 지워도 됩니다: {}",
+            path.display(),
+            legacy.display()
+        );
+        return (path, Some(note));
+    }
+    let copied = fs::read(&legacy).and_then(|bytes| write_private_atomic(&path, &bytes));
+    match copied {
+        Ok(()) => {
+            let note = format!(
+                "사전 파일을 사용자 데이터 폴더로 복사했습니다: {} → {}. 이전 파일은 더 이상 쓰지 않으니 확인한 뒤 지워도 됩니다",
+                legacy.display(),
+                path.display()
+            );
+            (path, Some(note))
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err).with_context(|| {
-                format!("사용자 사전 파일을 교체하지 못했습니다: {}", path.display())
-            });
+        Err(err) => {
+            let note = format!(
+                "경고: 사전 파일을 사용자 데이터 폴더({})로 복사하지 못해 이전 위치를 계속 씁니다 ({err}): {}",
+                app_dir.display(),
+                legacy.display()
+            );
+            (legacy, Some(note))
+        }
+    }
+}
+
+/// 폴더를 만든다. Unix에서는 새로 만드는 폴더를 소유자만 열 수 있게(0700) 만든다.
+pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// 같은 폴더의 임시 파일에 쓴 뒤 `path`로 바꿔 넣는다. 쓰는 도중 실패해도 기존 파일은 그대로다.
+/// Unix에서 새 파일은 소유자만 읽고 쓸 수 있게(0600) 만들고, 이미 있던 파일은 원래 권한을 이어받는다.
+fn write_private_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let written = (|| -> io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            if let Ok(meta) = fs::metadata(path) {
+                file.set_permissions(meta.permissions())?;
+            }
         }
         Ok(())
+    })();
+    let result = written.and_then(|()| fs::rename(&tmp_path, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    result
+}
+
+/// 사전 파일 옆의 잠금 파일(`kaddr-dict.tsv.lock`). 여러 프로세스가 같은 사전을 고칠 때
+/// 한 번에 하나만 읽고-고치고-저장하게 한다. 놓으면(drop) 잠금 파일을 지운다.
+struct DictLock {
+    path: PathBuf,
+}
+
+impl DictLock {
+    fn acquire(dict_path: &Path) -> Result<Self> {
+        let mut lock_os = dict_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let path = PathBuf::from(lock_os);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_dir(parent)
+                .with_context(|| format!("사전 폴더를 만들지 못했습니다: {}", parent.display()))?;
+        }
+        let started = Instant::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
+                // Windows는 지우는 중인 파일을 다시 만들 때 권한 오류를 낼 수 있어 함께 기다린다.
+                Err(err)
+                    if err.kind() == io::ErrorKind::AlreadyExists
+                        || (err.kind() == io::ErrorKind::PermissionDenied && path.exists()) =>
+                {
+                    if lock_is_stale(&path) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if started.elapsed() >= LOCK_WAIT {
+                        anyhow::bail!(
+                            "다른 프로그램이 사용자 사전을 고치는 중입니다. 잠시 후 다시 시도해 주세요. \
+                             계속 실패하면 kaddr를 모두 끈 뒤 잠금 파일을 지워 주세요: {}",
+                            path.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("사전 잠금 파일을 만들지 못했습니다: {}", path.display())
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DictLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// 잠금 파일이 [`LOCK_STALE`]보다 오래되었는지.
+fn lock_is_stale(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > LOCK_STALE)
 }
 
 /// 첫 토큰이 `12`나 `15-3`처럼 숫자(와 하이픈)만으로 되어 있는지.
@@ -653,5 +860,132 @@ mod tests {
             Some("1199010100100020000000001".to_owned())
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kaddr-dict-{tag}-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_entry(pattern: &str, mgmt_no: &str) -> DictEntry {
+        DictEntry {
+            pattern: pattern.to_owned(),
+            mgmt_no: mgmt_no.to_owned(),
+            road_address: String::new(),
+            detail: String::new(),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn two_handles_on_one_file_keep_each_others_changes() {
+        let dir = scratch_dir("shared");
+        let path = dir.join(DICT_FILE);
+        // 같은 파일을 연 두 프로그램(예: GUI 창 두 개)이 번갈아 저장하는 상황
+        let mut first = UserDict::load(path.clone()).unwrap();
+        let mut second = UserDict::load(path.clone()).unwrap();
+        first
+            .upsert(sample_entry("가상구 본사", "1199010100100020000000001"))
+            .unwrap();
+        second
+            .upsert(sample_entry("누리구 창고", "1199010100100010000000001"))
+            .unwrap();
+        // 두 번째 저장이 첫 번째 항목을 지우지 않는다.
+        assert_eq!(UserDict::load(path.clone()).unwrap().entries().len(), 2);
+        assert_eq!(second.entries().len(), 2);
+
+        // 다른 쪽이 추가한 항목도 지울 수 있다.
+        assert!(first.remove("누리구 창고").unwrap());
+        let on_disk = UserDict::load(path.clone()).unwrap();
+        assert_eq!(on_disk.entries().len(), 1);
+        assert_eq!(on_disk.entries()[0].pattern, "가상구 본사");
+        // 잠금 파일은 남지 않는다.
+        assert!(!dir.join(format!("{DICT_FILE}.lock")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_lock_left_by_crash_is_cleared() {
+        let dir = scratch_dir("stale");
+        let path = dir.join(DICT_FILE);
+        let lock = dir.join(format!("{DICT_FILE}.lock"));
+        let file = fs::File::create(&lock).unwrap();
+        file.set_modified(std::time::SystemTime::now() - LOCK_STALE * 2)
+            .unwrap();
+        drop(file);
+
+        let mut dict = UserDict::load(path.clone()).unwrap();
+        dict.upsert(sample_entry("가상구 본사", "1199010100100020000000001"))
+            .unwrap();
+        assert_eq!(UserDict::load(path).unwrap().entries().len(), 1);
+        assert!(!lock.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_path_moves_to_app_data_and_copies_legacy_dict_once() {
+        let root = scratch_dir("migrate");
+        let db_dir = root.join("db");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("kaddr.idx");
+        let legacy = db_dir.join(DICT_FILE);
+
+        // 이전 사전이 없으면 새 위치만 정하고 아무 파일도 만들지 않는다.
+        let (path, note) = resolve_default_path_in(Some(&app_dir), &db_path);
+        assert_eq!(path, app_dir.join(DICT_FILE));
+        assert!(note.is_none());
+        assert!(!path.exists());
+
+        // 이전 사전이 있으면 새 위치로 복사하고, 이전 파일은 남긴다.
+        let mut old = UserDict::load(legacy.clone()).unwrap();
+        old.upsert(sample_entry("가상구 본사", "1199010100100020000000001"))
+            .unwrap();
+        let (path, note) = resolve_default_path_in(Some(&app_dir), &db_path);
+        assert_eq!(path, app_dir.join(DICT_FILE));
+        assert!(note.unwrap().contains("복사했습니다"));
+        assert!(legacy.is_file());
+        assert_eq!(UserDict::load(path.clone()).unwrap().entries().len(), 1);
+
+        // 이미 옮긴 뒤에는 다시 복사하지 않고(새 사전 내용 유지) 안내만 한다.
+        let mut current = UserDict::load(path.clone()).unwrap();
+        current
+            .upsert(sample_entry("누리구 창고", "1199010100100010000000001"))
+            .unwrap();
+        let (again, note) = resolve_default_path_in(Some(&app_dir), &db_path);
+        assert_eq!(again, path);
+        assert!(note.unwrap().contains("쓰지 않습니다"));
+        assert_eq!(UserDict::load(path).unwrap().entries().len(), 2);
+
+        // 사용자 데이터 폴더를 모르면 이전 위치를 그대로 쓴다.
+        let (fallback, note) = resolve_default_path_in(None, &db_path);
+        assert_eq!(fallback, legacy);
+        assert!(note.is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_data_dir_ignores_empty_and_relative_variables() {
+        let root = std::env::temp_dir();
+        let root_os = root.clone().into_os_string();
+        let only =
+            |key: &'static str, value: OsString| move |k: &str| (k == key).then(|| value.clone());
+        assert_eq!(app_data_dir_from(|_| None), None);
+        assert_eq!(app_data_dir_from(|_| Some(OsString::new())), None);
+        assert_eq!(app_data_dir_from(|_| Some("relative".into())), None);
+        let key = if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        };
+        let found = app_data_dir_from(only(key, root_os)).unwrap();
+        assert!(found.starts_with(&root));
+        assert!(found.ends_with("kaddr"));
     }
 }

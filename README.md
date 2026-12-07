@@ -90,6 +90,8 @@ $ kaddr ui data/kaddr.idx
 
 `kaddr ui`는 로컬 브라우저에서 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `kaddr search --dict kaddr-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
 
+내 사전(`kaddr-dict.tsv`)과 작업 기록(`kaddr-audit.jsonl`)은 사용자 데이터 폴더(Windows `%LOCALAPPDATA%\kaddr`, macOS `~/Library/Application Support/kaddr`, Linux `~/.local/share/kaddr`)에 저장되며, 예전처럼 주소DB 옆에 사전이 있으면 처음 실행할 때 새 위치로 복사합니다. 작업 기록에는 일괄 정제·수동 확정·사전 변경·내보내기를 작업 ID·행 번호·건물관리번호로만 남기고 입력 주소 원문은 남기지 않습니다(`--audit-log`로 위치 변경, `--no-audit-log`로 끄기). 일괄 정제는 한 번에 100,000행, 업로드 파일 32MB까지 처리합니다.
+
 `--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, 깨진 바이트(디코딩 오류)가 있으면 손상 행 수와 첫 위치를 알리고 중단합니다(`--encoding utf8|cp949`로 인코딩을 지정하거나 `--allow-lossy`로 손상 행만 오류 표시 후 계속 진행할 수 있습니다). `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`kaddr search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
 
 ## 현재 지원 기능
@@ -150,15 +152,18 @@ $ kaddr ui data/kaddr.idx
 # 1. 교체 전 건수 검증 + 건물 추가·폐지·변경 + 내 사전 영향 미리 보기
 $ kaddr update 202612_주소DB_전체분 data/kaddr.idx --preview
 
-# 2. 검증·임시 캐시 재로드 확인 후 안전하게 교체 (기존 캐시는 data/kaddr.idx.prev로 백업)
+# 2. 검증·임시 캐시 재로드 확인 후 안전하게 교체 (기존 캐시는 data/kaddr.idx.prev, 그 전 백업은 .prev2로 보관)
 $ kaddr update 202612_주소DB_전체분 data/kaddr.idx
 
 # 3. 문제가 있으면 백업 검증 후 한 번에 이전 DB로 되돌리기
 $ kaddr rollback data/kaddr.idx
+
+# (필요하면) 두 번 전 DB로 되돌리기
+$ kaddr rollback data/kaddr.idx --generation 2
 ```
 
 - `[자료건수]…txt`의 건수가 한 항목이라도 다르면 교체를 중단하고 항목별 차이를 알려 줍니다. `[자료건수]` 파일이 없거나 읽을 수 없을 때는 경고하며 `--force` 옵션을 준 경우에만 진행합니다.
-- `kaddr ui data/kaddr.idx` 화면의 **DB · 갱신** 탭에서도 폴더 경로 입력 → **검증 및 미리 보기** → **이 DB로 교체하기** / **이전 DB로 되돌리기**를 그대로 실행할 수 있으며, 빌드 중에도 기존 DB로 검색이 중단되지 않습니다.
+- `kaddr ui data/kaddr.idx` 화면의 **DB · 갱신** 탭에서도 폴더 경로 입력 → **검증 및 미리 보기** → **이 DB로 교체하기** / **이전 DB로 되돌리기**를 그대로 실행할 수 있으며, 빌드 중에도 기존 DB로 검색이 중단되지 않습니다. 진행 중인 검증·빌드는 **검증·빌드 취소** 버튼으로 멈출 수 있고, 검증이 끝나 교체를 기다리는 동안에는 새 DB를 메모리에 올려 두지 않습니다.
 
 **출처 및 고지**
 
@@ -168,7 +173,6 @@ $ kaddr rollback data/kaddr.idx
 
 ## 향후 계획
 
-- 로컬 사용자 사전(수동 확정·추천 채택 이력 및 사내 별칭 재사용), 변경이력 보강
 - 선택적 내비게이션용 DB 오버레이(오프라인 위경도 지오코딩·복합건물 동 검증·옆 단지 역추적) 및 월 변동분 증분 반영(`kaddr update`)
 - Python(PyO3)·WASM 언어 바인딩 및 사내 서버용 Docker 이미지
 
