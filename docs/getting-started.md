@@ -6,7 +6,7 @@
 
 1. 저장소의 **Releases** 페이지에서 내 운영체제에 맞는 압축 파일을 받습니다.
    - Windows: `barojuso-…-x86_64-pc-windows-msvc.zip`
-   - macOS: `barojuso-…-apple-darwin.tar.gz`
+   - macOS: `barojuso-…-apple-darwin.tar.gz` (Windows·Linux 파일보다 조금 늦게 올라올 수 있습니다)
    - Linux: `barojuso-…-unknown-linux-gnu.tar.gz`
 2. 원하는 폴더에 압축을 풉니다. 설치 과정은 없습니다.
 

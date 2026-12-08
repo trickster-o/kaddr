@@ -1,0 +1,71 @@
+name: Build release archive
+
+# release.yml에서 대상마다 불러 쓰는 빌드 단계다. 실행 파일을 빌드해 압축하고,
+# 압축 파일로 배포 확인 테스트를 한 뒤 `<prefix><target>` 이름의 아티팩트로 올린다.
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      archive:
+        required: true
+        type: string
+      artifact-prefix:
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ inputs.target }}
+    runs-on: ${{ inputs.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ inputs.target }}
+      - name: Build baro release binary
+        run: cargo build --release --locked -p barojuso --target ${{ inputs.target }}
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NAME="barojuso-${TAG}-${{ inputs.target }}"
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ inputs.target }}/release/baro" "dist/${NAME}/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE docs/getting-started.md "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          rm -rf "dist/${NAME}"
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $name = "barojuso-$tag-${{ inputs.target }}"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target/${{ inputs.target }}/release/baro.exe" $dir
+          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE, docs/getting-started.md $dir
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse -Force $dir
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Smoke test the archive
+        shell: bash
+        run: |
+          python scripts/release_smoke.py dist/barojuso-*.${{ inputs.archive }} crates/barojuso-core/tests/fixtures/sample
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}${{ inputs.target }}
+          path: dist/*

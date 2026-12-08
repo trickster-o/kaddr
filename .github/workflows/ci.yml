@@ -8,6 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# macOS는 GitHub 빌드 컴퓨터가 자주 모자라 작업이 취소되므로 여기서는 돌리지 않는다.
+# macOS 빌드와 배포 확인 테스트는 release.yml이 태그를 올릴 때 따로 한다.
 jobs:
   test:
     name: test (${{ matrix.os }})
@@ -15,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
