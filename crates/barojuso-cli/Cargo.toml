@@ -1,0 +1,26 @@
+[package]
+name = "barojuso"
+description = "Command-line tool for offline Korean road-name address (도로명주소) lookup and normalization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+include = ["src/**/*", "tests/**/*"]
+
+[[bin]]
+name = "baro"
+path = "src/main.rs"
+
+[dependencies]
+barojuso-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+flate2.workspace = true
+
+[lints]
+workspace = true

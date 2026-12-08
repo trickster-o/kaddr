@@ -45,10 +45,10 @@ jobs:
           node-version: '22'
       - name: syntax
         run: |
-          node --check crates/kaddr-cli/src/ui/assets/logic.js
-          node --check crates/kaddr-cli/src/ui/assets/app.js
+          node --check crates/barojuso-cli/src/ui/assets/logic.js
+          node --check crates/barojuso-cli/src/ui/assets/app.js
       - name: test
-        run: node --test crates/kaddr-cli/tests/gui/logic.test.js
+        run: node --test crates/barojuso-cli/tests/gui/logic.test.js
 
   msrv:
     name: minimum Rust version (1.85)

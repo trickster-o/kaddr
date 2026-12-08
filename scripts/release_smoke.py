@@ -44,7 +44,7 @@ def extract(archive, dest):
         with tarfile.open(archive) as t:
             kwargs = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
             t.extractall(dest, **kwargs)
-    exe_name = "kaddr.exe" if os.name == "nt" else "kaddr"
+    exe_name = "baro.exe" if os.name == "nt" else "baro"
     found = list(dest.rglob(exe_name))
     if len(found) != 1:
         fail(f"압축 안에서 {exe_name}을 하나만 찾아야 하는데 {len(found)}개입니다")
@@ -81,7 +81,7 @@ def run(env, *args):
 
 
 class Server:
-    """`kaddr ui`를 빈 포트로 띄우고 주소를 읽는다."""
+    """`baro ui`를 빈 포트로 띄우고 주소를 읽는다."""
 
     def __init__(self, env, exe, db, *extra):
         self.proc = subprocess.Popen(
@@ -138,7 +138,7 @@ def main():
     archive = Path(sys.argv[1]).resolve()
     data = Path(sys.argv[2]).resolve()
 
-    root = Path(tempfile.mkdtemp(prefix="kaddr smoke ")) / "배포 확인 폴더"
+    root = Path(tempfile.mkdtemp(prefix="barojuso smoke ")) / "배포 확인 폴더"
     install = root / "설치 위치 (읽기 전용)"
     user_home = root / "사용자 홈 폴더"
     work = root / "작업 폴더"
@@ -166,7 +166,7 @@ def main():
             fail(f"조회 결과에 주소가 없습니다\n{out}")
 
         # 2. 캐시를 만들고 캐시로 조회
-        cache = work / "캐시 파일" / "kaddr.idx"
+        cache = work / "캐시 파일" / "barojuso.idx"
         cache.parent.mkdir()
         run(env, str(exe), "build", str(data), str(cache), "--force")
         out = run(env, str(exe), "search", str(cache), ADDRESS)
@@ -203,7 +203,7 @@ def main():
         finally:
             server.stop()
 
-        dict_files = list(user_home.rglob("kaddr-dict.tsv"))
+        dict_files = list(user_home.rglob("barojuso-dict.tsv"))
         if len(dict_files) != 1:
             fail(f"사용자 데이터 폴더에 사전 파일이 없습니다: {snapshot(user_home)}")
 

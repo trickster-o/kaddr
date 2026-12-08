@@ -1,0 +1,21 @@
+[package]
+name = "barojuso-eval"
+description = "Accuracy measurement for barojuso (synthetic test sets, per-variant reports)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+barojuso-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+encoding_rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

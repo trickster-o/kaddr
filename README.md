@@ -1,4 +1,4 @@
-# kaddr
+# 바로주소 (barojuso)
 
 [![CI](https://github.com/trickster-o/kaddr/actions/workflows/ci.yml/badge.svg)](https://github.com/trickster-o/kaddr/actions/workflows/ci.yml)
 
@@ -6,24 +6,26 @@
 
 *An offline Korean road-name address lookup and normalization engine written in Rust.*
 
-행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 **1.0.0**입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`kaddr ui`)를 함께 제공합니다.
+예전 이름은 `kaddr`입니다. 명령은 `baro`입니다.
+
+행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 **1.1.0**입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`baro ui`)를 함께 제공합니다.
 
 ## 배경
 
-기존 한국 주소 라이브러리 대부분은 정부 API 래퍼 형태라 API 키와 네트워크가 필요하고, 고객 주소 데이터가 외부로 전송됩니다. `kaddr`는 공개된 주소DB 전체분을 로컬 메모리에 적재해 외부 전송 없이 대량 주소를 빠르게 정제하는 것을 목표로 합니다.
+기존 한국 주소 라이브러리 대부분은 정부 API 래퍼 형태라 API 키와 네트워크가 필요하고, 고객 주소 데이터가 외부로 전송됩니다. 바로주소는 공개된 주소DB 전체분을 로컬 메모리에 적재해 외부 전송 없이 대량 주소를 빠르게 정제하는 것을 목표로 합니다.
 
 후보가 여러 개로 갈리면 임의로 하나를 고르지 않고 `모호` 상태와 후보 목록·매칭 근거를 함께 반환합니다. 일괄 정제 시 `모호`와 `없음` 건만 추려 검토할 수 있습니다.
 
 ## 처음 쓰는 분
 
-개발 도구 없이 쓰려면 [처음 사용하기](docs/getting-started.md)를 따라 하세요. Releases에서 받은 `kaddr`를 더블클릭하면 브라우저 화면이 열리고, 처음 한 번만 내려받은 주소DB 폴더를 고르면 이후에는 실행하자마자 엑셀 주소를 정제할 수 있습니다.
+개발 도구 없이 쓰려면 [처음 사용하기](docs/getting-started.md)를 따라 하세요. Releases에서 받은 `baro`를 더블클릭하면 브라우저 화면이 열리고, 처음 한 번만 내려받은 주소DB 폴더를 고르면 이후에는 실행하자마자 엑셀 주소를 정제할 수 있습니다.
 
 ## 빠른 실행
 
 저장소에 포함된 가상 fixture 데이터로 바로 실행해 볼 수 있습니다.
 
 ```console
-$ cargo run -p kaddr -- lookup crates/kaddr-core/tests/fixtures/sample --road 가나다로 --number 15-3
+$ cargo run -p barojuso -- lookup crates/barojuso-core/tests/fixtures/sample --road 가나다로 --number 15-3
 도로명주소  서울특별시 가상구 가나다로 15-3 (가상동, 가상파크)
 지번주소    서울특별시 가상구 가상동 130
 우편번호    09902
@@ -32,7 +34,7 @@ $ cargo run -p kaddr -- lookup crates/kaddr-core/tests/fixtures/sample --road �
 실제 주소DB를 `data/`에 넣어 둔 경우:
 
 ```console
-$ kaddr check data/
+$ baro check data/
 ...
 건수
   도로명코드      372458
@@ -42,7 +44,7 @@ $ kaddr check data/
 ...
 문제 없음
 
-$ kaddr search data/ "서울특별시 종로구 세종대로 209, 3층 (세종로)"
+$ baro search data/ "서울특별시 종로구 세종대로 209, 3층 (세종로)"
 상태        확정
 신뢰도      0.9999
 처리 코드   road (도로명주소로 찾음)
@@ -57,7 +59,7 @@ $ kaddr search data/ "서울특별시 종로구 세종대로 209, 3층 (세종�
    지번 서울특별시 종로구 세종로 77-6
    우편번호 03171
 
-$ kaddr search data/ "부산광역시 세종대로 209"
+$ baro search data/ "부산광역시 세종대로 209"
 상태        없음
 처리 코드   not_in_region (적은 지역에 없음)
 이유        도로명과 건물번호는 있지만 적은 지역에 없습니다
@@ -69,7 +71,7 @@ $ kaddr search data/ "부산광역시 세종대로 209"
 주소를 적지 않으면 주소DB를 한 번만 읽은 뒤 주소를 한 줄씩 입력받습니다. `q`를 입력하면 끝납니다.
 
 ```console
-$ kaddr search data/
+$ baro search data/
 불러오기: 9.60초
 색인: 2.20초
 찾을 주소를 입력하세요. 끝내려면 q를 입력하거나 Ctrl+C를 누르세요.
@@ -86,30 +88,30 @@ $ kaddr search data/
 반복 조회나 일괄 처리를 할 때는 바이너리 캐시를 한 번 만들어 두면 0.5초 안에 바로 시작합니다. `stats`, `search`, `lookup` 모두 폴더와 캐시 파일을 동일하게 받습니다.
 
 ```console
-$ kaddr build data/ data/kaddr.idx
-$ kaddr search data/kaddr.idx "서울 종로구 세종대로209, 3층"
-$ kaddr search data/kaddr.idx --input 주소목록.txt --output 결과.tsv --format tsv --quiet
-$ kaddr ui data/kaddr.idx
+$ baro build data/ data/barojuso.idx
+$ baro search data/barojuso.idx "서울 종로구 세종대로209, 3층"
+$ baro search data/barojuso.idx --input 주소목록.txt --output 결과.tsv --format tsv --quiet
+$ baro ui data/barojuso.idx
 ```
 
-`kaddr ui`는 로컬 브라우저에서 쉬운 보기(기본: 쉬운 말 판정·말로 쓴 신뢰도·용어 도움말)와 자세히 보기(처리코드·신뢰도 숫자·정부 코드) 전환, 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 리퀴드 글래스 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `kaddr search --dict kaddr-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
+`baro ui`는 로컬 브라우저에서 쉬운 보기(기본: 쉬운 말 판정·말로 쓴 신뢰도·용어 도움말)와 자세히 보기(처리코드·신뢰도 숫자·정부 코드) 전환, 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `baro search --dict barojuso-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
 
-명령 없이 `kaddr`만 실행하면 사용자 데이터 폴더의 `kaddr.idx`(실행 파일 옆에 있으면 그 파일)로 같은 화면을 엽니다. 캐시가 아직 없으면 주소DB 폴더를 고르는 첫 설정 화면을 열고, 이미 실행 중이면 새로 띄우지 않고 열린 화면을 다시 엽니다. 일괄 정제 결과와 검토 내용은 브라우저(IndexedDB)에 자동 저장되어, 창을 닫았다 다시 열어도 7일 동안 이어서 할 수 있습니다.
+명령 없이 `baro`만 실행하면 사용자 데이터 폴더의 `barojuso.idx`(실행 파일 옆에 있으면 그 파일)로 같은 화면을 엽니다. 캐시가 아직 없으면 주소DB 폴더를 고르는 첫 설정 화면을 열고, 이미 실행 중이면 새로 띄우지 않고 열린 화면을 다시 엽니다. 일괄 정제 결과와 검토 내용은 브라우저(IndexedDB)에 자동 저장되어, 창을 닫았다 다시 열어도 7일 동안 이어서 할 수 있습니다.
 
-![kaddr 1.0.0 로컬 웹 GUI 미리 보기 (가상 fixture 데이터)](docs/ui-preview.png)
+![바로주소 로컬 웹 GUI 미리 보기 (가상 fixture 데이터)](docs/ui-preview.png)
 
-내 사전(`kaddr-dict.tsv`)과 작업 기록(`kaddr-audit.jsonl`)은 사용자 데이터 폴더(Windows `%LOCALAPPDATA%\kaddr`, macOS `~/Library/Application Support/kaddr`, Linux `~/.local/share/kaddr`)에 저장되며, 예전처럼 주소DB 옆에 사전이 있으면 처음 실행할 때 새 위치로 복사합니다. 작업 기록에는 일괄 정제·수동 확정·사전 변경·내보내기를 작업 ID·행 번호·건물관리번호로만 남기고 입력 주소 원문은 남기지 않습니다(`--audit-log`로 위치 변경, `--no-audit-log`로 끄기). 일괄 정제는 한 번에 100,000행, 업로드 파일 32MB까지 처리합니다.
+내 사전(`barojuso-dict.tsv`)과 작업 기록(`barojuso-audit.jsonl`)은 사용자 데이터 폴더(Windows `%LOCALAPPDATA%\barojuso`, macOS `~/Library/Application Support/barojuso`, Linux `~/.local/share/barojuso`)에 저장되며, 예전처럼 주소DB 옆에 사전이 있으면 처음 실행할 때 새 위치로 복사합니다. 작업 기록에는 일괄 정제·수동 확정·사전 변경·내보내기를 작업 ID·행 번호·건물관리번호로만 남기고 입력 주소 원문은 남기지 않습니다(`--audit-log`로 위치 변경, `--no-audit-log`로 끄기). 일괄 정제는 한 번에 100,000행, 업로드 파일 32MB까지 처리합니다.
 
-`--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, 깨진 바이트(디코딩 오류)가 있으면 손상 행 수와 첫 위치를 알리고 중단합니다(`--encoding utf8|cp949`로 인코딩을 지정하거나 `--allow-lossy`로 손상 행만 오류 표시 후 계속 진행할 수 있습니다). `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`kaddr search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
+`--input`은 UTF-8(BOM 포함)과 CP949 파일을 모두 읽으며, 깨진 바이트(디코딩 오류)가 있으면 손상 행 수와 첫 위치를 알리고 중단합니다(`--encoding utf8|cp949`로 인코딩을 지정하거나 `--allow-lossy`로 손상 행만 오류 표시 후 계속 진행할 수 있습니다). `--format`으로 `text`·`tsv`·`jsonl` 출력을 고를 수 있습니다(`tsv`·`jsonl`의 대표 주소 필드는 `확정`일 때만 채워지며, `tsv` 맨 끝 열과 `jsonl`의 `"confidence"`에 신뢰도 점수가 소수 넷째 자리까지 기록됩니다). 일괄 정제에서는 예를 들어 `status == "확정"`이면서 `confidence >= 0.99`인 행만 자동 승인하고 나머지를 검토 대상으로 분리할 수 있습니다. 표준 입력 파이프(`baro search data/ < 주소목록.txt`)로 넘길 수도 있으며, PowerShell 5.1에서 파이프를 쓸 때는 한글이 `?`로 바뀌지 않도록 `$OutputEncoding = [Text.Encoding]::UTF8`을 먼저 설정하거나 `--input`을 사용합니다.
 
 ## 라이브러리로 쓰기
 
-핵심 엔진은 `kaddr-core` crate로 따로 쓸 수 있습니다.
+핵심 엔진은 `barojuso-core` crate로 따로 쓸 수 있습니다.
 
 ```rust
-use kaddr_core::{AddressDb, Status};
+use barojuso_core::{AddressDb, Status};
 
-let db = AddressDb::load_cache("data/kaddr.idx")?;
+let db = AddressDb::load_cache("data/barojuso.idx")?;
 let result = db.search("서울특별시 종로구 세종대로 209, 3층");
 match result.confirmed_normalized() {
     Some(address) => println!("확정: {address}"),
@@ -122,19 +124,19 @@ match result.confirmed_normalized() {
 }
 ```
 
-확정 주소는 `confirmed`·`confirmed_normalized`로만 꺼냅니다. `best`·`preview_normalized`는 `모호` 결과에서도 첫 후보를 돌려주는 미리 보기용입니다. 자세한 내용은 [crates/kaddr-core/README.md](crates/kaddr-core/README.md)를 참고하세요.
+확정 주소는 `confirmed`·`confirmed_normalized`로만 꺼냅니다. `best`·`preview_normalized`는 `모호` 결과에서도 첫 후보를 돌려주는 미리 보기용입니다. 자세한 내용은 [crates/barojuso-core/README.md](crates/barojuso-core/README.md)를 참고하세요.
 
 ## 현재 지원 기능
 
-- **주소DB 파싱 및 무결성 검사 (`kaddr check`)**
+- **주소DB 파싱 및 무결성 검사 (`baro check`)**
   - UTF-8(BOM 포함)·CP949 인코딩 자동 판별, 파일명이 아닌 첫 줄 형식으로 테이블 종류 판별
   - 전체를 메모리에 올리지 않고 전국 데이터(약 1.4GB)의 형식·테이블 참조 무결성을 ~6초, 메모리 ~320MB로 검증
-- **압축 적재·바이너리 캐시 v4 및 월별 갱신 (`kaddr build`, `update`, `rollback`, `stats`, `lookup`, `search`)**
+- **압축 적재·바이너리 캐시 v4 및 월별 갱신 (`baro build`, `update`, `rollback`, `stats`, `lookup`, `search`)**
   - 문자열 인터닝 풀(`StrPool`)과 정수 키 배열 조인으로 전국 643만 주소·820만 지번을 약 1GB 메모리에 적재
   - 캐시 v4 헤더(기준일·빌드 시각·원본 건수 요약·XXH64 본문 체크섬), `[자료건수]…txt` 자동 검증, 교체 전 건물 추가·폐지·변경 및 사용자 사전 영향 미리 보기, `.prev` 백업과 한 번에 되돌리기 지원
   - 원본 텍스트 적재 ~10.8초 + 색인 ~2.5초, 캐시 v4 로드 **~0.6초**(체크섬 검증 포함), 초당 약 20만 건 조회
-  - CLI 일괄 입력(`--input`, `--output`, `--format tsv|jsonl`, `--quiet`), 대화형 검색, 로컬 웹 GUI·HTTP JSON API(`kaddr ui`) 지원
-- **주소 문자열 검색·정규화 (`kaddr search`, `AddressDb::search`)**
+  - CLI 일괄 입력(`--input`, `--output`, `--format tsv|jsonl`, `--quiet`), 대화형 검색, 로컬 웹 GUI·HTTP JSON API(`baro ui`) 지원
+- **주소 문자열 검색·정규화 (`baro search`, `AddressDb::search`)**
   - 공식 표기, 쉼표 구분 상세주소(`세종대로 209, 3층`), 도로명·건물번호 붙여 쓰기(`세종대로209`, `마바사길지하7`), 띄어 쓴 도로명(`세종대로 23길`, `중성로 32 번길`)
   - 시도·시군구까지 모두 붙여 쓴 입력(`서울특별시종로구세종대로209`)
   - 시군구 약칭과 일반구가 있는 시(`종로 세종대로 209`, `수원 팔달구`) — 동 이름과 겹치는 약칭(`하동`)은 두 가지로 읽어 둘 다 맞으면 `모호`
@@ -146,14 +148,14 @@ match result.confirmed_normalized() {
   - 행정동 입력(`역삼1동 123-4`) 처리 — 법정동·행정동 이름이 겹쳐 서로 다른 건물을 가리키면 `모호`로 반환
   - 건물명으로 후보 좁히기(`세종로 77-6 정부서울청사`)와 도로명·지번 없이 지역 + 건물명 조회(`종로구 정부서울청사`) — 시군구 건물명과 건축물대장 건물명을 함께 사용하고, 같은 이름이 여럿이거나 1자모 오타·부분 일치(`종로구 정부청사`)는 자동 확정하지 않고 `모호`로 반환
   - 건물번호 뒤 상세주소(`101동1203호`, `101-1203`, `지하 1층`, `지상2층`, `지층`, `3F`, `B1F`, `301호실`, `1002호 102동`, `2.0.8동 5.1.0.1호`, `2o8-5oo1호`, 전각 숫자·하이픈, `상가동`, `1층 114-2호`, 한글로 읽어 적은 번호 `이백팔동 오천백일호`, `에이동`, 건물명·참고항목) 분리 후 표준 표기로 재조합 — 여러 호·층(`102,103호`, `1~3층`)은 하나를 골라 넣지 않고 그대로 보존하며, `A동`↔`가동` 동일 세대 중복 묶기도 지원
-  - **옛 도로명주소 기억**: 월별 갱신 때 도로명이 바뀌거나 번호가 다시 매겨진 건물의 옛 주소를 캐시 옆 `kaddr-history.tsv`에 쌓아 두고, 옛 도로명주소로 적은 입력도 지금 주소로 찾음(`old_address`, 자동 승인 기준 아래로 두어 검토). 철거·폐지된 건물은 없어졌다고 알림
-  - **로컬 사용자 사전 (`--dict`, `/api/dict`, 웹 GUI `내 사전`)**: 자주 쓰는 약칭·거래처 주소나 검토 화면에서 수동 확정·추천 채택한 주소를 로컬 UTF-8 TSV 파일(`kaddr-dict.tsv`)에 기억해 두고 다음 단건 조회·일괄 정제에서 자동 적용(뒤에 붙은 상세주소도 자동 이어받기·정규화)
+  - **옛 도로명주소 기억**: 월별 갱신 때 도로명이 바뀌거나 번호가 다시 매겨진 건물의 옛 주소를 캐시 옆 `barojuso-history.tsv`에 쌓아 두고, 옛 도로명주소로 적은 입력도 지금 주소로 찾음(`old_address`, 자동 승인 기준 아래로 두어 검토). 철거·폐지된 건물은 없어졌다고 알림
+  - **로컬 사용자 사전 (`--dict`, `/api/dict`, 웹 GUI `내 사전`)**: 자주 쓰는 약칭·거래처 주소나 검토 화면에서 수동 확정·추천 채택한 주소를 로컬 UTF-8 TSV 파일(`barojuso-dict.tsv`)에 기억해 두고 다음 단건 조회·일괄 정제에서 자동 적용(뒤에 붙은 상세주소도 자동 이어받기·정규화)
   - 비주소 잡음 정리와 마스킹 가드 — 대괄호 태그(`[03171]`, `[배송지]`), 우편번호 접두, 연락처, 배송 메모(현관 비밀번호 포함)를 정리하고, `*` 마스킹 주소가 임의의 건물명으로 오확정되지 않게 차단
   - 주소DB에 없는 도로명·지역·지번 오타 교정 — 한 자모·`번길`/`길` 혼동·가지도로 `번길`/`길` 생략(`세종대로 23 5`), 한 글자 빠짐·겹침, 한 글자 자모 둘, 시군구 범위 정준 자모 열 거리 1–2(받침 밀림·두 음절 분산·미완성 자모·음절 자리 바꿈·끝 글자 생략)와 지번 동·리 및 시군구·시도 오타를 가까운 차이 우선으로 교정
   - 처리 코드 13종 — 어떻게 찾았는지(`road`, `jibun`, `building_name`, `corrected_road`), 모호하면 지역이 겹치는지 한 지역 안에 여럿인지(`multiple_regions`, `multiple_buildings`), 없으면 무엇이 빠졌는지(`not_in_region`, `no_such_number`, `missing_number`, `region_only`, `not_address` 등) → [코드 목록](docs/design.md#9-처리-코드)
   - 신뢰도 점수(`confidence`, 0~1) — 음식점·통신판매업·상가정보 다중 도메인 Dev로 보정한 1순위 정답 확률 추정치(`확정`·`모호`에 제공, `모호` 상한 `0.85`, 지번 확정 + 미해석 꼬리 상한 `0.985`, `없음`은 `None`) → [신뢰도 설계](docs/design.md#15-신뢰도-점수)
   - **영문 도로명주소 및 정부 코드**: `209, Sejong-daero, Jongno-gu, Seoul` 공식 영문 도로명주소와 건물관리번호(25자리)·도로명코드(12자리)·법정동코드(10자리)·지번 PNU(19자리) 조회 지원
-  - **2층 점수 기반 유연 추천 및 실시간 자동완성 (`kaddr search --suggest`, `AddressDb::suggest`, `AddressDb::autocomplete`)**
+  - **2층 점수 기반 유연 추천 및 실시간 자동완성 (`baro search --suggest`, `AddressDb::suggest`, `AddressDb::autocomplete`)**
     - 1층 엄격 조회 결과를 바꾸지 않고, 어순 뒤바뀜·도로명 접미사 생략·심한 오타·번호 누락 입력에 대해 참고용 상위 후보와 적합도 점수·근거를 제안 → [2층 추천 설계](docs/design.md#17-2층-점수-기반-유연-추천-addressdbsuggest)
 
 ## 성능 및 정확도
@@ -182,21 +184,21 @@ match result.confirmed_normalized() {
 
 ```console
 # 1. 교체 전 건수 검증 + 건물 추가·폐지·변경 + 내 사전 영향 미리 보기
-$ kaddr update 202612_주소DB_전체분 data/kaddr.idx --preview
+$ baro update 202612_주소DB_전체분 data/barojuso.idx --preview
 
-# 2. 검증·임시 캐시 재로드 확인 후 안전하게 교체 (기존 캐시는 data/kaddr.idx.prev, 그 전 백업은 .prev2로 보관)
-$ kaddr update 202612_주소DB_전체분 data/kaddr.idx
+# 2. 검증·임시 캐시 재로드 확인 후 안전하게 교체 (기존 캐시는 data/barojuso.idx.prev, 그 전 백업은 .prev2로 보관)
+$ baro update 202612_주소DB_전체분 data/barojuso.idx
 
 # 3. 문제가 있으면 백업 검증 후 한 번에 이전 DB로 되돌리기
-$ kaddr rollback data/kaddr.idx
+$ baro rollback data/barojuso.idx
 
 # (필요하면) 두 번 전 DB로 되돌리기
-$ kaddr rollback data/kaddr.idx --generation 2
+$ baro rollback data/barojuso.idx --generation 2
 ```
 
-- 교체할 때 도로명주소가 바뀌거나 없어진 건물의 옛 주소를 캐시 옆 `kaddr-history.tsv`에 더합니다. 그 뒤로는 옛 도로명주소로 적은 주소도 지금 주소로 찾습니다(처음 만든 캐시에는 기록이 없고, 다음 갱신부터 쌓입니다).
+- 교체할 때 도로명주소가 바뀌거나 없어진 건물의 옛 주소를 캐시 옆 `barojuso-history.tsv`에 더합니다. 그 뒤로는 옛 도로명주소로 적은 주소도 지금 주소로 찾습니다(처음 만든 캐시에는 기록이 없고, 다음 갱신부터 쌓입니다).
 - `[자료건수]…txt`의 건수가 한 항목이라도 다르면 교체를 중단하고 항목별 차이를 알려 줍니다. `[자료건수]` 파일이 없거나 읽을 수 없을 때는 경고하며 `--force` 옵션을 준 경우에만 진행합니다.
-- `kaddr ui data/kaddr.idx` 화면의 **DB · 갱신** 탭에서도 폴더 경로 입력 → **검증 및 미리 보기** → **이 DB로 교체하기** / **이전 DB로 되돌리기**를 그대로 실행할 수 있으며, 빌드 중에도 기존 DB로 검색이 중단되지 않습니다. 진행 중인 검증·빌드는 **검증·빌드 취소** 버튼으로 멈출 수 있고, 검증이 끝나 교체를 기다리는 동안에는 새 DB를 메모리에 올려 두지 않습니다.
+- `baro ui data/barojuso.idx` 화면의 **주소 자료 업데이트** 탭에서도 폴더 경로 입력 → **새 자료 확인하기** → **새 자료로 바꾸기** / **이전 자료로 되돌리기**를 그대로 실행할 수 있으며, 빌드 중에도 기존 DB로 검색이 중단되지 않습니다. 진행 중인 검증·빌드는 **검증·빌드 취소** 버튼으로 멈출 수 있고, 검증이 끝나 교체를 기다리는 동안에는 새 DB를 메모리에 올려 두지 않습니다.
 
 **출처 및 고지**
 
@@ -206,7 +208,7 @@ $ kaddr rollback data/kaddr.idx --generation 2
 
 ## 향후 계획
 
-- 선택적 내비게이션용 DB 오버레이(오프라인 위경도 지오코딩·복합건물 동 검증·옆 단지 역추적) 및 월 변동분 증분 반영(`kaddr update`)
+- 선택적 내비게이션용 DB 오버레이(오프라인 위경도 지오코딩·복합건물 동 검증·옆 단지 역추적) 및 월 변동분 증분 반영(`baro update`)
 - Python(PyO3)·WASM 언어 바인딩 및 사내 서버용 Docker 이미지
 
 ## 개발 및 검증
@@ -217,20 +219,20 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
-node --test crates/kaddr-cli/tests/gui/logic.test.js
+node --test crates/barojuso-cli/tests/gui/logic.test.js
 ```
 
 배포 압축 파일 확인(릴리스 워크플로가 자동 실행):
 
 ```console
-python scripts/release_smoke.py <kaddr-버전-대상.zip 또는 .tar.gz> crates/kaddr-core/tests/fixtures/sample
+python scripts/release_smoke.py <barojuso-버전-대상.zip 또는 .tar.gz> crates/barojuso-core/tests/fixtures/sample
 ```
 
 정확도 벤치마크(`data/`에 주소DB 필요):
 
 ```console
-cargo run --release -p kaddr-eval -- gen data/ --count 2000 --seed 42 --out data/eval/synthetic.tsv
-cargo run --release -p kaddr-eval -- run data/ data/eval/synthetic.tsv
+cargo run --release -p barojuso-eval -- gen data/ --count 2000 --seed 42 --out data/eval/synthetic.tsv
+cargo run --release -p barojuso-eval -- run data/ data/eval/synthetic.tsv
 ```
 
 ## 문서

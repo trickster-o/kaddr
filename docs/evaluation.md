@@ -1,38 +1,38 @@
 # 정확도 측정
 
-`kaddr-eval` 크레이트로 실제 주소DB에서 합성 테스트셋을 생성하고 변형별 정확도를 측정한다. 테스트셋 파일 자체는 원천 주소 데이터를 포함하므로 저장소에 커밋하지 않고, 생성·측정 코드와 결과 수치만 공개한다.
+`barojuso-eval` 크레이트로 실제 주소DB에서 합성 테스트셋을 생성하고 변형별 정확도를 측정한다. 테스트셋 파일 자체는 원천 주소 데이터를 포함하므로 저장소에 커밋하지 않고, 생성·측정 코드와 결과 수치만 공개한다.
 
 ## 측정 방법
 
 ```console
 # 1. 합성 테스트셋 생성 (주소 2,000개 × 변형 최대 39종)
-cargo run --release -p kaddr-eval -- gen data/ --count 2000 --seed 42 --out data/eval/synthetic.tsv
+cargo run --release -p barojuso-eval -- gen data/ --count 2000 --seed 42 --out data/eval/synthetic.tsv
 
 # 2. 평가 실행 (--examples N: 변형별 오답 예시 N건 출력, --classify-wrong: 확정 오답 자동 분류 집계. 주소DB 폴더·캐시 파일 모두 지원)
-cargo run --release -p kaddr-eval -- run data/ data/eval/synthetic.tsv --examples 3
+cargo run --release -p barojuso-eval -- run data/ data/eval/synthetic.tsv --examples 3
 
 # 3. 신뢰도 보정 표 생성 및 5-겹 교차 검증 (다중 도메인 Dev + 합성 사전확률)
-cargo run --release -p kaddr-eval -- calibrate data/kaddr.idx data/eval/real_dev.tsv data/eval/ecom_dev.tsv data/eval/sangga_dev.tsv --fallback data/eval/synthetic.tsv --folds 5 --out crates/kaddr-core/src/search/confidence_table.rs
+cargo run --release -p barojuso-eval -- calibrate data/barojuso.idx data/eval/real_dev.tsv data/eval/ecom_dev.tsv data/eval/sangga_dev.tsv --fallback data/eval/synthetic.tsv --folds 5 --out crates/barojuso-core/src/search/confidence_table.rs
 
 # 4. 2층 유연 추천 평가 (Hit@1·Hit@3·Hit@5, 1층 `없음` 구제율)
-cargo run --release -p kaddr-eval -- suggest data/kaddr.idx data/eval/suggest_dev.tsv
+cargo run --release -p barojuso-eval -- suggest data/barojuso.idx data/eval/suggest_dev.tsv
 
 # 5. 위험 입력 테스트셋 생성 (주소 2,000개, 11종)
-cargo run --release -p kaddr-eval -- gen-adv data/kaddr.idx --count 2000 --seed 20261208 --out data/eval/adversarial_dev.tsv
+cargo run --release -p barojuso-eval -- gen-adv data/barojuso.idx --count 2000 --seed 20261208 --out data/eval/adversarial_dev.tsv
 
 # 6. 손님 주소 모양 테스트셋 생성 (일반 주소 2,000개 + 이름 있는 공동주택 2,000개, 8종. Dev seed=20261212, Test seed=20261213)
-cargo run --release -p kaddr-eval -- gen-consumer data/kaddr.idx --count 2000 --seed 20261212 --out data/eval/consumer_dev.tsv
+cargo run --release -p barojuso-eval -- gen-consumer data/barojuso.idx --count 2000 --seed 20261212 --out data/eval/consumer_dev.tsv
 
 # 7. Dev 셋 분석: 확정 오답 사례집, 정답 표기 점검 (입력 문자열이 담기므로 저장소에 올리지 않음)
-cargo run --release -p kaddr-eval -- wrong data/kaddr.idx data/eval/real_dev.tsv data/eval/sangga_dev.tsv --out data/analysis/wrong.tsv
-cargo run --release -p kaddr-eval -- labels data/kaddr.idx data/eval/real_dev.tsv data/eval/sangga_dev.tsv --out data/analysis/labels.tsv
+cargo run --release -p barojuso-eval -- wrong data/barojuso.idx data/eval/real_dev.tsv data/eval/sangga_dev.tsv --out data/analysis/wrong.tsv
+cargo run --release -p barojuso-eval -- labels data/barojuso.idx data/eval/real_dev.tsv data/eval/sangga_dev.tsv --out data/analysis/labels.tsv
 
 # 8. 공공 인허가 CSV에서 실제 입력 테스트셋 생성 (도로명·지번 교차 검증)
-cargo run --release -p kaddr-eval -- build-real data/kaddr.idx 인허가.csv --prefix license --seed 42 --out data/eval/license_holdout.tsv
+cargo run --release -p barojuso-eval -- build-real data/barojuso.idx 인허가.csv --prefix license --seed 42 --out data/eval/license_holdout.tsv
 
 # 9. 일괄 정제 처음부터 끝까지 (CSV·xlsx → /api/batch → 사전 적용)
-KADDR_E2E_DB=data/kaddr.idx KADDR_E2E_SET=$PWD/data/eval/sangga_dev.tsv \
-  cargo test -p kaddr --release e2e_ -- --ignored --nocapture
+BAROJUSO_E2E_DB=data/barojuso.idx BAROJUSO_E2E_SET=$PWD/data/eval/sangga_dev.tsv \
+  cargo test -p barojuso --release e2e_ -- --ignored --nocapture
 ```
 
 - 동일한 주소DB와 `--seed`를 주면 같은 테스트셋이 생성된다.
@@ -319,7 +319,7 @@ Holdout은 릴리스 전 최종 검증 때만 측정한다. 아래 표는 가장
 | 세탁업·식품제조가공업 (분석용) | 17,651 | 84 (47.6) | 72 (40.8) | 10 | 2 (1) | 0.0077 | 통과 | 불합격 |
 | 숙박업·동물병원 (미열람, 상한 전) | 18,061 | 122 (67.5) | 117 (64.8) | 1 | 4 (4) | 0.0117 | 통과 | 불합격 |
 
-- 위 표의 `적힌 대로 읽음`·`공동주택/상가`·`엔진 의심`은 `kaddr-eval run --classify-wrong` 자동 분류 기준이다. 의원·미용업과 세탁업·식품제조가공업은 행 단위 수동 분류도 아래 소절에 함께 적는다. 숙박업·동물병원(미열람)은 1회 측정 결과를 그대로 유지하며, 지번 미해석 꼬리 신뢰도 상한(`0.985`) 적용 전 수치다.
+- 위 표의 `적힌 대로 읽음`·`공동주택/상가`·`엔진 의심`은 `barojuso-eval run --classify-wrong` 자동 분류 기준이다. 의원·미용업과 세탁업·식품제조가공업은 행 단위 수동 분류도 아래 소절에 함께 적는다. 숙박업·동물병원(미열람)은 1회 측정 결과를 그대로 유지하며, 지번 미해석 꼬리 신뢰도 상한(`0.985`) 적용 전 수치다.
 - 원본 두 주소의 불일치 비율은 업종마다 크게 다르다. 개발·검증에 쓴 음식점 인허가 Holdout(확정 57,589건 중 5건, 1만 건당 0.9건)과 비교하면, 의원·미용업(수동 원본 불일치 1만 건당 31.0건), 세탁업·식품제조가공업(수동 원본 불일치 41.9건), 숙박업·동물병원(자동 `적힌 대로 읽음` 64.8건)은 원본 불일치 비중이 수십 배 높다.
 
 #### 의원·미용업 인허가
