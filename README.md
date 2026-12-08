@@ -1,24 +1,47 @@
 # 바로주소 (barojuso)
 
 [![CI](https://github.com/trickster-o/kaddr/actions/workflows/ci.yml/badge.svg)](https://github.com/trickster-o/kaddr/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/trickster-o/kaddr?label=%EB%82%B4%EB%A0%A4%EB%B0%9B%EA%B8%B0)](https://github.com/trickster-o/kaddr/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#라이선스)
 
-오프라인 한국 도로명주소 검색·정규화 엔진 (Rust)
+**엑셀 속 주소를 인터넷 없이 표준 도로명주소로 한 번에 정리하는 무료 프로그램입니다.**
 
-*An offline Korean road-name address lookup and normalization engine written in Rust.*
+주문서·거래처 목록의 제각각인 주소(오타, 지번, 옛 주소, 배송 메모가 섞인 주소)를 넣으면 표준 도로명주소·지번주소·우편번호·영문 주소로 바꿔 줍니다. 손님 주소를 외부 서버로 보내지 않고 이 PC 안에서만 처리합니다.
 
-예전 이름은 `kaddr`입니다. 명령은 `baro`입니다.
+![여러 주소 정리 화면: 8건 중 6건은 바로 쓰고, 확인할 주소와 못 찾은 주소에는 고치는 방법을 보여 줍니다](docs/ui-preview.png)
 
-행정안전부 주소DB 파일을 로컬에 두고, 외부 API 호출이나 네트워크 연결 없이 주소를 조회하고 표준 도로명주소로 정규화합니다. 현재 버전은 **1.1.0**입니다. 도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`baro ui`)를 함께 제공합니다.
+- **인터넷 없이, 손님 주소는 밖으로 나가지 않습니다.** 행정안전부 주소DB를 내려받아 이 PC에서만 찾습니다. API 키도 필요 없습니다.
+- **엉망으로 적은 주소도 찾습니다.** `서울 종로구 세종대러209, 3F`처럼 오타가 있거나, 지번·옛 도로명·건물 이름만 적었거나, 우편번호·연락처·현관 비밀번호가 섞여 있어도 주소만 골라 읽습니다.
+- **확실하지 않으면 고르지 않습니다.** 후보가 여럿이면 임의로 하나를 고르지 않고 **확인할 주소**로 따로 모읍니다. 내려받은 엑셀에서는 확인할 줄을 노란색, 못 찾은 줄을 빨간색으로 칠해 둡니다.
+- **빠르고 가볍습니다.** 전국 643만 건을 1GB 메모리에 올려 1초에 약 20만 건을 찾습니다. 설치 없이 실행 파일 하나로 돌아갑니다.
+
+## 내려받아 쓰기 (개발 도구 필요 없음)
+
+1. [Releases](https://github.com/trickster-o/kaddr/releases/latest)에서 내 운영체제에 맞는 압축 파일을 받습니다. Windows는 `barojuso-…-x86_64-pc-windows-msvc.zip`입니다.
+2. [주소기반산업지원서비스](https://business.juso.go.kr)에서 **주소DB 전체분**(무료)을 받아 압축을 풉니다.
+3. `baro.exe`를 더블클릭하고, 처음 한 번만 주소DB 폴더를 고릅니다. 다음부터는 실행하자마자 씁니다.
+
+자세한 순서와 화면 설명은 [처음 사용하기](docs/getting-started.md)에 있습니다. 처음 실행할 때 "Windows의 PC 보호" 창이 뜨면 **추가 정보 → 실행**을 누릅니다(코드 서명을 하지 않은 오픈소스 프로그램이라 뜨는 경고입니다).
+
+주소 하나만 찾을 때는 **주소 찾기** 화면에 적으면 됩니다. 오타를 고쳐 찾은 경우에는 그렇다고 알려 줍니다.
+
+![주소 찾기 화면: 오타가 있는 주소를 표준 도로명주소·지번주소·우편번호·영문 주소로 보여 줍니다](docs/ui-search.png)
+
+## 이런 분께 맞습니다
+
+- 주문서·배송 목록의 주소를 택배 송장에 맞게 정리해야 하는 **온라인 판매자·쇼핑몰 운영자**
+- 거래처·회원 주소록을 표준 주소로 맞춰야 하는 **사무·고객 관리 담당자**
+- 고객 주소를 외부 API로 보낼 수 없는 환경에서 주소 정제가 필요한 **개발자** (Rust 라이브러리·CLI·로컬 HTTP API 제공)
+
+## English
+
+Barojuso is a free, offline Korean address normalizer. Load the official road-name address database from the Ministry of the Interior and Safety once, then clean up thousands of messy addresses (typos, old lot-number addresses, delivery notes) into standard road-name, lot-number, postal code and English addresses — without sending customer data anywhere. It ships as a single executable with a local web GUI, a CLI (`baro`) and a Rust library (`barojuso-core`). When a match is not certain, it returns `Ambiguous` with candidates instead of guessing.
 
 ## 배경
 
-기존 한국 주소 라이브러리 대부분은 정부 API 래퍼 형태라 API 키와 네트워크가 필요하고, 고객 주소 데이터가 외부로 전송됩니다. 바로주소는 공개된 주소DB 전체분을 로컬 메모리에 적재해 외부 전송 없이 대량 주소를 빠르게 정제하는 것을 목표로 합니다.
+기존 한국 주소 라이브러리 대부분은 정부 API 래퍼 형태라 API 키와 네트워크가 필요하고, 고객 주소 데이터가 외부로 전송됩니다. 바로주소는 공개된 주소DB 전체분을 로컬 메모리에 적재해 외부 전송 없이 대량 주소를 빠르게 정제하는 것을 목표로 합니다. 현재 버전은 **1.1.0**이며, 예전 이름은 `kaddr`입니다.
 
-후보가 여러 개로 갈리면 임의로 하나를 고르지 않고 `모호` 상태와 후보 목록·매칭 근거를 함께 반환합니다. 일괄 정제 시 `모호`와 `없음` 건만 추려 검토할 수 있습니다.
-
-## 처음 쓰는 분
-
-개발 도구 없이 쓰려면 [처음 사용하기](docs/getting-started.md)를 따라 하세요. Releases에서 받은 `baro`를 더블클릭하면 브라우저 화면이 열리고, 처음 한 번만 내려받은 주소DB 폴더를 고르면 이후에는 실행하자마자 엑셀 주소를 정제할 수 있습니다.
+도로명·지역·지번 오타(자모 열 Damerau-Levenshtein·음절 자리 바꿈·끝 글자 생략 포함)와 비주소 잡음·마스킹 입력을 처리하며, 1순위 후보의 다중 도메인 보정 신뢰도 점수(`confidence`), 2층 유연 추천(`suggest`), 로컬 웹 GUI(`baro ui`)를 함께 제공합니다. 후보가 여러 개로 갈리면 `모호` 상태와 후보 목록·매칭 근거를 함께 반환하며, 일괄 정제 시 `모호`와 `없음` 건만 추려 검토할 수 있습니다.
 
 ## 빠른 실행
 
@@ -97,8 +120,6 @@ $ baro ui data/barojuso.idx
 `baro ui`는 로컬 브라우저에서 쉬운 보기(기본: 쉬운 말 판정·말로 쓴 신뢰도·용어 도움말)와 자세히 보기(처리코드·신뢰도 숫자·정부 코드) 전환, 단건 조회(실시간 자동완성·하이라이트·영문 도로명주소·정부 코드 상세표)·2층 유연 추천·엑셀(`.xlsx`)/CSV/TSV 일괄 정제(원본 열 공백·줄바꿈 보존·출력 열 선택·같은 건물/같은 배송 지점 구분 묶기·UTF-8/CP949 판별 및 인코딩 직접 선택)·`모호` 후보 수동 확정 및 미매칭 추천 채택·로컬 사용자 사전(`내 사전` 탭 및 "다음에도 기억하기")·`.xlsx`/CSV/TSV/JSONL 내보내기를 제공하는 웹 GUI와 로컬 HTTP JSON API(`/api/info`, `/api/search`, `/api/autocomplete`, `/api/suggest`, `/api/decode`, `/api/batch`, `/api/export/xlsx`, `/api/sample/xlsx`, `/api/dict`)를 외부 네트워크 연결 없이 띄웁니다. `baro search --dict barojuso-dict.tsv`로 CLI에서도 같은 사전을 재사용할 수 있습니다.
 
 명령 없이 `baro`만 실행하면 사용자 데이터 폴더의 `barojuso.idx`(실행 파일 옆에 있으면 그 파일)로 같은 화면을 엽니다. 캐시가 아직 없으면 주소DB 폴더를 고르는 첫 설정 화면을 열고, 이미 실행 중이면 새로 띄우지 않고 열린 화면을 다시 엽니다. 일괄 정제 결과와 검토 내용은 브라우저(IndexedDB)에 자동 저장되어, 창을 닫았다 다시 열어도 7일 동안 이어서 할 수 있습니다.
-
-![바로주소 로컬 웹 GUI 미리 보기 (가상 fixture 데이터)](docs/ui-preview.png)
 
 내 사전(`barojuso-dict.tsv`)과 작업 기록(`barojuso-audit.jsonl`)은 사용자 데이터 폴더(Windows `%LOCALAPPDATA%\barojuso`, macOS `~/Library/Application Support/barojuso`, Linux `~/.local/share/barojuso`)에 저장되며, 예전처럼 주소DB 옆에 사전이 있으면 처음 실행할 때 새 위치로 복사합니다. 작업 기록에는 일괄 정제·수동 확정·사전 변경·내보내기를 작업 ID·행 번호·건물관리번호로만 남기고 입력 주소 원문은 남기지 않습니다(`--audit-log`로 위치 변경, `--no-audit-log`로 끄기). 일괄 정제는 한 번에 100,000행, 업로드 파일 32MB까지 처리합니다.
 

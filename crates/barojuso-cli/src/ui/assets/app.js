@@ -1161,7 +1161,7 @@ ${codeCells}
         <tr>
           <th>행</th>
           <th>입력 주소</th>
-          <th>정제된 도로명주소</th>
+          <th>정리한 도로명주소</th>
           <th>상태</th>
           <th>신뢰도</th>
         </tr>
